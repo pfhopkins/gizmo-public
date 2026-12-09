@@ -312,8 +312,7 @@ KOKKOS_INLINE_FUNCTION double CR_energy_spectrum_injection_fraction(
 }
 
 /* Apply a scaling factor to a CR transport flux within its final energy*speed bound. */
-template <typename T>
-KOKKOS_INLINE_FUNCTION void CR_scale_cooling_flux(Vec3<T> &flux, double factor, double energy, double speed)
+KOKKOS_INLINE_FUNCTION void CR_scale_and_limit_flux(Vec3<double> &flux, double factor, double energy, double speed)
 {
     if(!(energy > 0.) || !isfinite(energy) || !(speed > 0.) || !isfinite(speed) ||
        !(factor >= 0.) || !isfinite(factor) ||
@@ -325,16 +324,16 @@ KOKKOS_INLINE_FUNCTION void CR_scale_cooling_flux(Vec3<T> &flux, double factor, 
         flux = {};
         return;
     }
-    const double fx = (double)flux[0], fy = (double)flux[1], fz = (double)flux[2];
+    const double fx = flux[0], fy = flux[1], fz = flux[2];
     const double amplitude = DMAX(fabs(fx), DMAX(fabs(fy), fabs(fz)));
     if(amplitude == 0.) {return;}
     const double bound = energy * speed;
     const double amplified_amplitude = amplitude * factor;
     // Three components below half the bound are already inside the flux sphere.
     if(isfinite(bound) && bound > DBL_MIN && amplified_amplitude <= 0.5 * bound) {
-        flux[0] = (T)(fx * factor);
-        flux[1] = (T)(fy * factor);
-        flux[2] = (T)(fz * factor);
+        flux[0] = fx * factor;
+        flux[1] = fy * factor;
+        flux[2] = fz * factor;
         return;
     }
     // Normalize before squaring so finite extreme fluxes keep their direction.
@@ -343,13 +342,13 @@ KOKKOS_INLINE_FUNCTION void CR_scale_cooling_flux(Vec3<T> &flux, double factor, 
     const double component_bound = isfinite(bound) ? bound / norm : (energy / norm) * speed;
     const double amplitude_limit = DMIN(DBL_MAX, component_bound);
     if(amplified_amplitude > amplitude_limit) {
-        flux[0] = (T)(scaled[0] * amplitude_limit);
-        flux[1] = (T)(scaled[1] * amplitude_limit);
-        flux[2] = (T)(scaled[2] * amplitude_limit);
+        flux[0] = scaled[0] * amplitude_limit;
+        flux[1] = scaled[1] * amplitude_limit;
+        flux[2] = scaled[2] * amplitude_limit;
     } else {
-        flux[0] = (T)(fx * factor);
-        flux[1] = (T)(fy * factor);
-        flux[2] = (T)(fz * factor);
+        flux[0] = fx * factor;
+        flux[1] = fy * factor;
+        flux[2] = fz * factor;
     }
     // A subnormal product can round outward at component scale. Check the stored
     // vector in normal units and retreat by at most two representable amplitudes.
@@ -359,13 +358,13 @@ KOKKOS_INLINE_FUNCTION void CR_scale_cooling_flux(Vec3<T> &flux, double factor, 
         const double scaled_bound = ldexp(DMIN(energy, speed), shift) * DMAX(energy, speed);
         double projection_limit = amplitude_limit;
         for(int remaining=2; ; --remaining) {
-            const Vec3<double> stored = {ldexp((double)flux[0], shift), ldexp((double)flux[1], shift), ldexp((double)flux[2], shift)};
+            const Vec3<double> stored = {ldexp(flux[0], shift), ldexp(flux[1], shift), ldexp(flux[2], shift)};
             if(stored.norm() <= scaled_bound) {return;}
             if(remaining == 0) {flux = {}; return;}
             projection_limit = nextafter(projection_limit, 0.);
-            flux[0] = (T)(scaled[0] * projection_limit);
-            flux[1] = (T)(scaled[1] * projection_limit);
-            flux[2] = (T)(scaled[2] * projection_limit);
+            flux[0] = scaled[0] * projection_limit;
+            flux[1] = scaled[1] * projection_limit;
+            flux[2] = scaled[2] * projection_limit;
         }
     }
 }
@@ -509,33 +508,45 @@ KOKKOS_INLINE_FUNCTION double CR_compton_energy_integrand(double x, double tau, 
     return pow(x,slope+1.) / (1. + tau*x);
 }
 
-/* Limit-safe (exp(z) - 1) / z, strictly positive and finite for all moderate real z. */
-KOKKOS_INLINE_FUNCTION double CR_expm1_over_x(double z)
+/* Overflow-free, singularity-free log(sinh(u)/u) for any finite real u. */
+KOKKOS_INLINE_FUNCTION double CR_log_sinhc(double u)
 {
-    if(fabs(z) < 1.e-7) {return 1. + z * (0.5 + z * (1. / 6.));}
-    return expm1(z) / z;
+    const double a = fabs(u);
+    if(a < 1.e-4) {const double a2 = a * a; return a2 * ((1. / 6.) - a2 * (1. / 180.));}
+    if(a < 20.) {return log(sinh(a) / a);}
+    return a - log(2. * a) + log1p(-exp(-2. * a));
 }
 
 /* Donor-consistent specific number-to-energy ratio for spectral CR transport fluxes.
  * Returns 0 when the transported predicted energy is empty/nonfinite, preserves the
  * drift-conserved committed N/E slope when populated, and enforces the exact physical
- * rigidity-bin realizability bounds [1/E_max, 1/E_min]. */
+ * rigidity-bin realizability bounds [1/E_max, 1/E_min] with a single division on the
+ * common in-bounds pair path. */
 KOKKOS_INLINE_FUNCTION double CR_return_flux_number_to_energy_ratio(int target, int k_CRegy, const struct gas_cell_data *cell)
 {
     const double donor_energy_pred = cell[target].CosmicRayEnergyPred[k_CRegy];
     if(!(donor_energy_pred > 0.) || !isfinite(donor_energy_pred)) {return 0.;}
     const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy);
-    const double ratio_min = 1. / (E_GeV * All.CR_xp_e[k_CRegy]);
-    const double ratio_max = 1. / (E_GeV * All.CR_xm_e[k_CRegy]);
     double corr = cell[target].Flux_Number_to_Energy_Correction_Factor[k_CRegy];
     if(!isfinite(corr) || !(corr > 0.)) {corr = 1.;} else {corr = DMAX(0.5, DMIN(corr, 2.0));}
     const double e_comm = cell[target].CosmicRayEnergy[k_CRegy];
     const double n_comm = cell[target].CosmicRay_Number_in_Bin[k_CRegy];
-    double ratio = (e_comm > 0. && isfinite(e_comm) && n_comm > 0. && isfinite(n_comm))
-                 ? (corr * n_comm / e_comm)
-                 : (1. / E_GeV);
-    if(!isfinite(ratio)) {ratio = 1. / E_GeV;}
-    return DMAX(ratio_min, DMIN(ratio, ratio_max));
+    if(e_comm > 0. && isfinite(e_comm) && n_comm > 0. && isfinite(n_comm)) {
+        const double num = corr * n_comm;
+        const double num_E = num * E_GeV;
+        const double xm_e = All.CR_xm_e[k_CRegy];
+        const double xp_e = All.CR_xp_e[k_CRegy];
+        if(num_E > 0. && isfinite(num_E * xp_e)) {
+            if(num_E * xm_e >= e_comm) {return 1. / (E_GeV * xm_e);}
+            if(num_E * xp_e <= e_comm) {return 1. / (E_GeV * xp_e);}
+            return num / e_comm;
+        }
+        const double ratio_min = 1. / (E_GeV * xp_e);
+        const double ratio_max = 1. / (E_GeV * xm_e);
+        const double ratio = num / e_comm;
+        if(isfinite(ratio)) {return DMAX(ratio_min, DMIN(ratio, ratio_max));}
+    }
+    return 1. / E_GeV;
 }
 
 /* this routine does the CR cooling/losses and "heating"/re-acceleration for multi-bin CR spectra: i.e. exchanging CR number
@@ -1084,6 +1095,16 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     } // loop over time
 
     for(k=0; k<N_CR_PARTICLE_BINS; k++) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        if(!isfinite(Ucr[k]) || !isfinite(ntot_evolved[k])) {
+            static int cr_cool_nonfinite_warns = 0;
+            if(cr_cool_nonfinite_warns < 10) {
+                ++cr_cool_nonfinite_warns;
+                printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite state: task=%d ID=%llu bin=%d E_init=%.3e E_cool=%.3e N=%.3e\n",
+                       ThisTask, (unsigned long long)pp[target].ID, k, Ucr_i[k], Ucr[k], ntot_evolved[k]);
+            }
+        }
+#endif
         const double initial_energy = (isfinite(Ucr_i[k]) && Ucr_i[k] > 0.) ? Ucr_i[k] : 0.;
         const double cooled_energy = (isfinite(Ucr[k]) && Ucr[k] > 0.) ? Ucr[k] : 0.;
         if(Ucr[k] != cooled_energy) {Ucr[k] = cooled_energy;}
@@ -1105,12 +1126,20 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             // The preceding transport kick and cooling advance the same cell clock.
             predicted_energy = cooled_energy;
 #else
-            // Apply the additive cooling increment so unrelated predictor transport
-            // increments are never multiplicatively amplified by cooled/initial.
-            predicted_energy = DMAX(0., old_pred + (cooled_energy - initial_energy));
+            // Exact copy when synced; proportional for losses (avoids cancellation and
+            // over-draining); additive for gains (never amplifies unsynced predictor
+            // increments by cooled/initial), saturated to finite range.
+            if(old_pred == initial_energy) {
+                predicted_energy = cooled_energy;
+            } else if(initial_energy > 0. && cooled_energy <= initial_energy) {
+                predicted_energy = old_pred * (cooled_energy / initial_energy);
+            } else {
+                const double cand = old_pred + (cooled_energy - initial_energy);
+                predicted_energy = (cand > 0.) ? (isfinite(cand) ? cand : DBL_MAX) : 0.;
+            }
 #endif
             if(cooled_energy > 0. && initial_energy > 0.) {
-                CR_scale_cooling_flux(cell[target].CosmicRayFlux[k], flux_factor, cooled_energy, speed);
+                CR_scale_and_limit_flux(cell[target].CosmicRayFlux[k], flux_factor, cooled_energy, speed);
             } else {
                 cell[target].CosmicRayFlux[k] = {};
             }
@@ -1118,13 +1147,13 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                 const double pred_flux_factor = (initial_energy > 0.)
                                               ? DMAX(1.e-2, DMIN(1.e2, predicted_energy / old_pred))
                                               : 1.0;
-                CR_scale_cooling_flux(cell[target].CosmicRayFluxPred[k], pred_flux_factor, predicted_energy, speed);
+                CR_scale_and_limit_flux(cell[target].CosmicRayFluxPred[k], pred_flux_factor, predicted_energy, speed);
             } else {
                 cell[target].CosmicRayFluxPred[k] = {};
             }
         } else {
             if(cooled_energy > 0. && initial_energy > 0.) {
-                CR_scale_cooling_flux(cell[target].CosmicRayFluxPred[k], flux_factor, cooled_energy, speed);
+                CR_scale_and_limit_flux(cell[target].CosmicRayFluxPred[k], flux_factor, cooled_energy, speed);
             } else {
                 cell[target].CosmicRayFluxPred[k] = {};
             }
@@ -1345,7 +1374,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
             const double kappa_p = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_p]);
             if(xi_pm_sq > 0. && xi_pm_sq != 1. && beta_p > 0. && beta_m > 0. && kappa_m > 0. && kappa_p > 0. && isfinite(kappa_m) && isfinite(kappa_p)) {
                 const double alpha_nu_cand = 2.0 * log((beta_p*beta_p*kappa_m) / (beta_m*beta_m*kappa_p)) / log(xi_pm_sq); // numerically calculate the slope of the scattering-rate dependence for any functional form
-                if(isfinite(alpha_nu_cand)) {alpha_nu = DMAX(-10., DMIN(10., alpha_nu_cand));}
+                if(isfinite(alpha_nu_cand)) {alpha_nu = alpha_nu_cand;}
             }
         }
         if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {alpha_v=1.; alpha_qE=2.;} // correct to non-relativistic values as needed
@@ -1354,11 +1383,15 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         double alpha_mu = alpha_v - (alpha_nu + 0*alpha_L); // use value of alpha-mu for diffusive equilibrium, the regime where this term matters [alpha_L term zero'd here because we're taking really the ratio of omega_1 over omega_delta, more like omega_kappa in the reference]
         double flux_n_over_e_factor_approx = 1. + ((alpha_qN-alpha_qE)*(alpha_v+alpha_mu)/12.)*ln_xi*ln_xi; // approximate series expansion, should use full expressions here
         double c0_a=1.+DMAX(DMIN(alpha_f0,0.),-6.)-alpha_L, d_ab=2.*alpha_v-alpha_nu, c0_b=c0_a+d_ab, c0_a_e=c0_a+alpha_qE, c0_b_e=c0_b+alpha_qE; // define a bunch of the coefficients we'll need (alpha_qN == 0 so c0_a_n == c0_a, c0_b_n == c0_b)
-        const double exp_c = exp(ln_xi * (-0.5 * d_ab)); /* c0_c = -alpha_v + 0.5*alpha_nu = -0.5 * d_ab */
-        const double omega_k_e = (CR_expm1_over_x(ln_xi * c0_b_e) / CR_expm1_over_x(ln_xi * c0_a_e)) * exp_c; // exact singularity-free omega_e
-        const double omega_k_n = (CR_expm1_over_x(ln_xi * c0_b) / CR_expm1_over_x(ln_xi * c0_a)) * exp_c; // exact singularity-free omega_n
+        // Exact identity: ((exp(x_b)-1)/x_b) / ((exp(x_a)-1)/x_a) * exp(-0.5*(x_b-x_a)) == sinhc(x_b/2)/sinhc(x_a/2),
+        // evaluated in log-domain so both omega_e and omega_n/omega_e are singularity-free and overflow-free for any finite alpha_nu.
+        const double half_ln_xi = 0.5 * ln_xi;
+        const double log_omega_e = CR_log_sinhc(half_ln_xi * c0_b_e) - CR_log_sinhc(half_ln_xi * c0_a_e);
+        const double log_omega_n = CR_log_sinhc(half_ln_xi * c0_b)   - CR_log_sinhc(half_ln_xi * c0_a);
+        const double omega_k_e = isfinite(log_omega_e) ? exp(log_omega_e) : 0.;
         if(omega_k_e>0.1 && omega_k_e<2. && isfinite(omega_k_e)) {DtCosmicRayFlux *= omega_k_e;} // correct the energy flux (what we evolve by default) by its omega [this absolute correction is less important than the relative correction below, but since we have it, let's use it]
-        double flux_n_over_e_factor = omega_k_n / omega_k_e; // exact value
+        const double log_ratio = log_omega_n - log_omega_e;
+        double flux_n_over_e_factor = isfinite(log_ratio) ? exp(log_ratio) : 0.; // exact value
         if(!(flux_n_over_e_factor > 0.) || !isfinite(flux_n_over_e_factor)) {flux_n_over_e_factor = isfinite(flux_n_over_e_factor_approx) ? flux_n_over_e_factor_approx : 1.0;}
         double flux_n_over_e_factor_modulated = 1. + (flux_n_over_e_factor-1.) * frac_diff;
         if(!isfinite(flux_n_over_e_factor_modulated)) {flux_n_over_e_factor_modulated = 1.0;}
@@ -1384,7 +1417,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         dt_cr_dimless = DMIN(dt_cr_dimless , 0.1); // arbitrary limiter here for some additional numerical stability
         if((dt_cr_dimless > 0)&&(dt_cr_dimless < 20.)) {q_cr = exp(-dt_cr_dimless);} // factor for CR interpolation
         flux = q_cr*flux + (1.-q_cr)*DtCosmicRayFlux; // updated flux
-        CR_scale_cooling_flux(flux, 1.0, eCR, cr_m1_k); // limit flux to free-streaming speed without norm_sq overflow
+        CR_scale_and_limit_flux(flux, 1.0, eCR, cr_m1_k); // limit flux to free-streaming speed without norm_sq overflow
 
         /* update scalar CR energy. first update the CR energies from fluxes. since this is positive-definite, some additional care is needed */
         double dCR_dt = cell[i].DtCosmicRayEnergy[k_CRegy], eCR_tmp = eCR;
@@ -1394,12 +1427,25 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #endif
         if(dCR > dCRmax) {dCR=dCRmax;} // don't allow excessively large values
         if(dCR < -eCR_tmp) {dCR=-eCR_tmp;} // don't allow it to go negative
-        double eCR_0, eCR_00; eCR_00 = eCR_tmp; eCR_tmp += dCR; if(!(eCR_tmp > 0.) || !isfinite(eCR_tmp)) {eCR_tmp=0;} // check against energy going negative, nan, or inf
+        double eCR_0, eCR_00; eCR_00 = eCR_tmp; eCR_tmp += dCR;
+        if(!isfinite(eCR_tmp)) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            static int cr_dk_nonfinite_e_warns = 0;
+            if(cr_dk_nonfinite_e_warns < 10) {
+                ++cr_dk_nonfinite_e_warns;
+                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy: task=%d ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
+                       ThisTask, (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
+            }
+#endif
+            eCR_tmp = 0.;
+        } else if(!(eCR_tmp > 0.)) {
+            eCR_tmp = 0.;
+        }
         if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy]=eCR_tmp;} else {cell[i].CosmicRayEnergyPred[k_CRegy]=eCR_tmp;} // updated energy
         if(eCR_tmp == 0.) {
             flux = {}; // a drained bin cannot carry directed flux
         } else if(eCR_tmp < eCR) {
-            CR_scale_cooling_flux(flux, 1.0, eCR_tmp, cr_m1_k); // enforce |flux| <= c_red * eCR_tmp after energy drain
+            CR_scale_and_limit_flux(flux, 1.0, eCR_tmp, cr_m1_k); // enforce |flux| <= c_red * eCR_tmp after transport energy drain
         }
         if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
         eCR_0 = eCR_tmp; // save this value for below
@@ -1413,7 +1459,17 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
             if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {xm_e = xm*xm; xp_e = xp*xp;} // extra power of p in energy equation accounted for here, all that's needed
             double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at highest energy
             double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at lowest energy
-            if(!isfinite(n_new)) {n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;}
+            if(!isfinite(n_new)) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+                static int cr_dk_nonfinite_n_warns = 0;
+                if(cr_dk_nonfinite_n_warns < 10) {
+                    ++cr_dk_nonfinite_n_warns;
+                    printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: task=%d ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
+                           ThisTask, (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
+                }
+#endif
+                n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;
+            }
             n_new = DMIN(DMAX(n_new,N_min),N_max); if(!(n_new > 0.) || !isfinite(n_new)) {n_new=0;}
             cell[i].CosmicRay_Number_in_Bin[k_CRegy] = n_new; // alright, updated CR number for evolution equations
         }
@@ -1425,7 +1481,13 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         double uf = DMAX(u0 - dCR_div/pp[i].Mass , All.MinEgySpec); // final updated value of internal energy per above
         if(mode==0) {cell[i].InternalEnergy = uf;} else {cell[i].InternalEnergyPred = uf;} // update gas
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] += dCR_div;} else {cell[i].CosmicRayEnergyPred[k_CRegy] += dCR_div;} // update CRs: note if explicitly evolving spectrum, this is done separately below //
+        double eCR_post_ad = eCR_tmp + dCR_div;
+        if(!(eCR_post_ad > 0.) || !isfinite(eCR_post_ad)) {eCR_post_ad = 0.;}
+        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] = eCR_post_ad;} else {cell[i].CosmicRayEnergyPred[k_CRegy] = eCR_post_ad;} // update CRs: note if explicitly evolving spectrum, this is done separately below //
+        if(eCR_post_ad < eCR_tmp) {
+            CR_scale_and_limit_flux(flux, 1.0, eCR_post_ad, cr_m1_k);
+            if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
+        }
 #endif
 #endif
 
