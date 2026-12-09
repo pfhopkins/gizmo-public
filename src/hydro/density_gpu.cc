@@ -4385,8 +4385,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     local.CosmicRayFluxPhys[k] = kc[ii].CosmicRayFluxPred[k] * inv_V_i_phys;
 #ifdef CRFLUID_EVOLVE_SPECTRUM
                     local.CR_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
-                    local.CR_number_to_energy_ratio[k] = kc[ii].CosmicRay_Number_in_Bin[k] / (kc[ii].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
-                    local.CR_number_to_energy_ratio[k] *= kc[ii].Flux_Number_to_Energy_Correction_Factor[k];
+                    local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(ii, k, kc);
 #endif
                 }
 #endif
@@ -4789,8 +4788,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 for(int k2=0;k2<2;k2++) {local.CosmicRayAlfvenEnergy[k][k2] = kc[ii].CosmicRayAlfvenEnergyPred[k][k2];}
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
-                local.CR_number_to_energy_ratio[k] = kc[ii].CosmicRay_Number_in_Bin[k] / (kc[ii].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
-                local.CR_number_to_energy_ratio[k] *= kc[ii].Flux_Number_to_Energy_Correction_Factor[k];
+                local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(ii, k, kc);
 #endif
             }
 #endif

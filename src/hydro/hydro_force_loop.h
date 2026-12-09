@@ -467,8 +467,7 @@ struct HydroForceSpec
             for(int k2 = 0; k2 < 2; k2++) { local.CosmicRayAlfvenEnergy[k][k2] = kc[i].CosmicRayAlfvenEnergyPred[k][k2]; }
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
-            local.CR_number_to_energy_ratio[k] = kc[i].CosmicRay_Number_in_Bin[k] / (kc[i].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
-            local.CR_number_to_energy_ratio[k] *= kc[i].Flux_Number_to_Energy_Correction_Factor[k];
+            local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(i, k, kc);
 #endif
         }
 #endif
