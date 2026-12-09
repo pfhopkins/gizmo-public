@@ -9,6 +9,9 @@
 #pragma once
 
 #include <cfloat>
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include <atomic>
+#endif
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
@@ -311,6 +314,17 @@ KOKKOS_INLINE_FUNCTION double CR_energy_spectrum_injection_fraction(
     return f_bin;
 }
 
+/* Thread-safe rate-limiter for non-finite CR state repair warnings (never fires on healthy/empty bins). */
+KOKKOS_INLINE_FUNCTION bool CR_should_log_nonfinite_warning()
+{
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    static std::atomic<int> count{0};
+    return count.fetch_add(1, std::memory_order_relaxed) < 10;
+#else
+    return true;
+#endif
+}
+
 /* Apply a scaling factor to a CR transport flux within its final energy*speed bound. */
 KOKKOS_INLINE_FUNCTION void CR_scale_and_limit_flux(Vec3<double> &flux, double factor, double energy, double speed)
 {
@@ -514,14 +528,14 @@ KOKKOS_INLINE_FUNCTION double CR_log_sinhc(double u)
     const double a = fabs(u);
     if(a < 1.e-4) {const double a2 = a * a; return a2 * ((1. / 6.) - a2 * (1. / 180.));}
     if(a < 20.) {return log(sinh(a) / a);}
-    return a - log(2. * a) + log1p(-exp(-2. * a));
+    return a - log(2.) - log(a) + log1p(-exp(-2. * a));
 }
 
 /* Donor-consistent specific number-to-energy ratio for spectral CR transport fluxes.
  * Returns 0 when the transported predicted energy is empty/nonfinite, preserves the
  * drift-conserved committed N/E slope when populated, and enforces the exact physical
- * rigidity-bin realizability bounds [1/E_max, 1/E_min] with a single division on the
- * common in-bounds pair path. */
+ * rigidity-bin realizability bounds [1/E_max, 1/E_min] with a single division in the
+ * ratio clamp on the common in-bounds path. */
 KOKKOS_INLINE_FUNCTION double CR_return_flux_number_to_energy_ratio(int target, int k_CRegy, const struct gas_cell_data *cell)
 {
     const double donor_energy_pred = cell[target].CosmicRayEnergyPred[k_CRegy];
@@ -1095,23 +1109,28 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     } // loop over time
 
     for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-        if(!isfinite(Ucr[k]) || !isfinite(ntot_evolved[k])) {
-            static int cr_cool_nonfinite_warns = 0;
-            if(cr_cool_nonfinite_warns < 10) {
-                ++cr_cool_nonfinite_warns;
-                printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite state: task=%d ID=%llu bin=%d E_init=%.3e E_cool=%.3e N=%.3e\n",
-                       ThisTask, (unsigned long long)pp[target].ID, k, Ucr_i[k], Ucr[k], ntot_evolved[k]);
-            }
-        }
-#endif
         const double initial_energy = (isfinite(Ucr_i[k]) && Ucr_i[k] > 0.) ? Ucr_i[k] : 0.;
-        const double cooled_energy = (isfinite(Ucr[k]) && Ucr[k] > 0.) ? Ucr[k] : 0.;
+        double cooled_energy;
+        if(!isfinite(Ucr[k])) {
+            if(CR_should_log_nonfinite_warning()) {
+                printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite energy: ID=%llu bin=%d E_init=%.3e E_cool=%.3e\n",
+                       (unsigned long long)pp[target].ID, k, Ucr_i[k], Ucr[k]);
+            }
+            cooled_energy = initial_energy;
+        } else {
+            cooled_energy = (Ucr[k] > 0.) ? Ucr[k] : 0.;
+        }
         if(Ucr[k] != cooled_energy) {Ucr[k] = cooled_energy;}
-        if(cooled_energy == 0.) {
-            ntot_evolved[k] = 0.;
-        } else if(!(ntot_evolved[k] > 0.) || !isfinite(ntot_evolved[k])) {
-            ntot_evolved[k] = cooled_energy / return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+        if(mode_driftkick == 0) {
+            if(cooled_energy == 0.) {
+                ntot_evolved[k] = 0.;
+            } else if(!(ntot_evolved[k] > 0.) || !isfinite(ntot_evolved[k])) {
+                if(!isfinite(ntot_evolved[k]) && CR_should_log_nonfinite_warning()) {
+                    printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite CR number: ID=%llu bin=%d E_cool=%.3e N=%.3e\n",
+                           (unsigned long long)pp[target].ID, k, cooled_energy, ntot_evolved[k]);
+                }
+                ntot_evolved[k] = cooled_energy / return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+            }
         }
         const double speed = CRFLUID_REDUCED_C_CODE(k);
         double flux_factor = 0.;
@@ -1427,19 +1446,16 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #endif
         if(dCR > dCRmax) {dCR=dCRmax;} // don't allow excessively large values
         if(dCR < -eCR_tmp) {dCR=-eCR_tmp;} // don't allow it to go negative
-        double eCR_0, eCR_00; eCR_00 = eCR_tmp; eCR_tmp += dCR;
-        if(!isfinite(eCR_tmp)) {
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-            static int cr_dk_nonfinite_e_warns = 0;
-            if(cr_dk_nonfinite_e_warns < 10) {
-                ++cr_dk_nonfinite_e_warns;
-                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy: task=%d ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
-                       ThisTask, (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
+        double eCR_0, eCR_00; eCR_00 = eCR_tmp;
+        if(!isfinite(dCR) || !isfinite(eCR_tmp + dCR)) {
+            if(CR_should_log_nonfinite_warning()) {
+                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
+                       (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
             }
-#endif
-            eCR_tmp = 0.;
-        } else if(!(eCR_tmp > 0.)) {
-            eCR_tmp = 0.;
+            eCR_tmp = (isfinite(eCR) && eCR > 0.) ? eCR : 0.;
+        } else {
+            eCR_tmp += dCR;
+            if(!(eCR_tmp > 0.)) {eCR_tmp = 0.;}
         }
         if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy]=eCR_tmp;} else {cell[i].CosmicRayEnergyPred[k_CRegy]=eCR_tmp;} // updated energy
         if(eCR_tmp == 0.) {
@@ -1460,14 +1476,10 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
             double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at highest energy
             double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at lowest energy
             if(!isfinite(n_new)) {
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-                static int cr_dk_nonfinite_n_warns = 0;
-                if(cr_dk_nonfinite_n_warns < 10) {
-                    ++cr_dk_nonfinite_n_warns;
-                    printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: task=%d ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
-                           ThisTask, (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
+                if(CR_should_log_nonfinite_warning()) {
+                    printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
+                           (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
                 }
-#endif
                 n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;
             }
             n_new = DMIN(DMAX(n_new,N_min),N_max); if(!(n_new > 0.) || !isfinite(n_new)) {n_new=0;}
@@ -1478,6 +1490,10 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #if defined(COOLING_OPERATOR_SPLIT)
         /* now need to account for the adiabatic heating/cooling of the 'fluid', here, with gamma=GAMMA_COSMICRAY(k_CRegy) */
         double dCR_div = CR_calculate_adiabatic_gasCR_exchange_term(i, dt_entr, (GAMMA_COSMICRAY(k_CRegy)-1.)*eCR_tmp, mode, pp, cell); // this will handle the update below - separate subroutine b/c we want to allow it to appear in a couple different places
+#if !defined(CRFLUID_EVOLVE_SPECTRUM)
+        if(!isfinite(dCR_div)) {dCR_div = 0.;}
+        dCR_div = DMAX(dCR_div, -eCR_tmp);
+#endif
         double uf = DMAX(u0 - dCR_div/pp[i].Mass , All.MinEgySpec); // final updated value of internal energy per above
         if(mode==0) {cell[i].InternalEnergy = uf;} else {cell[i].InternalEnergyPred = uf;} // update gas
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
