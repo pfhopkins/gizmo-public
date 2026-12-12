@@ -2253,13 +2253,31 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     {
         first_bad = 0;
     }
+    /* Single-source-of-truth metadata teardown for an eliminated particle slot (shared by
+     * both the two-phase parallel compaction and the serial fallback loop below). */
+    auto elim_dead_particle_metadata = [&](int idx) {
+#ifdef GALSF_RESOLVEDISM_RECORDS
+        if(P[idx].StarIdx > 0) {single_star_record_free(P[idx].StarIdx); P[idx].StarIdx = 0;}
+#endif
+        P[idx].Mass = 0;
+        if(P[idx].Type == 0) {
+            CellP[idx].Mass = 0;
+            TimeBinCountGas[P[idx].TimeBin]--;
+            count_gaselim++;
+        } else if(P[idx].Type == 5) {
+            count_sink_elim++;
+        }
+        TimeBinCount[P[idx].TimeBin]--;
+        if(TimeBinActive[P[idx].TimeBin]) {NumForceUpdate--;}
+        count_elim++;
+    };
+
     int used_parallel_elim = 0;
 #if defined(_OPENMP) && !defined(CHIMES)
     if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
     {
-        /* Two-phase disjoint OpenMP compaction when many particles are eliminated (e.g. domain decomp
-         * cleanup of hundreds of thousands of dead cells): eliminates the 100% single-threaded 3 KB/cell
-         * copy loop while keeping Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */
+        /* Two-phase disjoint OpenMP compaction when many particles are eliminated: keeps
+         * Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */
         long long n_dead_gas = 0, n_dead_nongas = 0;
 #pragma omp parallel for schedule(static) reduction(+:n_dead_gas, n_dead_nongas)
         for(int k = first_bad; k < numpart_local; k++)
@@ -2286,21 +2304,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
             {
                 const int new_ngas = ngas_local - (int) n_dead_gas;
                 const int new_numpart = numpart_local - (int) n_dead_tot;
-                /* Metadata pass over dead slots only (serial: updates TimeBinCount / NumForceUpdate / StarIdx). */
                 for(int k = first_bad; k < numpart_local; k++)
                 {
-                    if(P[k].Mass <= 0 || !isfinite(P[k].Mass))
-                    {
-#ifdef GALSF_RESOLVEDISM_RECORDS
-                        if(P[k].StarIdx > 0) {single_star_record_free(P[k].StarIdx); P[k].StarIdx = 0;}
-#endif
-                        P[k].Mass = 0;
-                        if(k < ngas_local) {CellP[k].Mass = 0; TimeBinCountGas[P[k].TimeBin]--; count_gaselim++;}
-                        else if(P[k].Type == 5) {count_sink_elim++;}
-                        TimeBinCount[P[k].TimeBin]--;
-                        if(TimeBinActive[P[k].TimeBin]) {NumForceUpdate--;}
-                        count_elim++;
-                    }
+                    if(P[k].Mass <= 0 || !isfinite(P[k].Mass)) {elim_dead_particle_metadata(k);}
                 }
                 /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
                 {
@@ -2374,17 +2380,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {
-#ifdef GALSF_RESOLVEDISM_RECORDS
-            if(P[i].StarIdx > 0) {single_star_record_free(P[i].StarIdx); P[i].StarIdx = 0;}
-#endif
-            P[i].Mass = 0; if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
-            TimeBinCount[P[i].TimeBin]--;
-            if(TimeBinActive[P[i].TimeBin]) {NumForceUpdate--;}
+            const int is_gas = (P[i].Type == 0) ? 1 : 0;
+            elim_dead_particle_metadata(i);
 
-            if(P[i].Type == 0)
+            if(is_gas)
             {
-                TimeBinCountGas[P[i].TimeBin]--;
-
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
                 if(WakeupDirty && WakeupDirtyValid) {
@@ -2413,11 +2413,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
-                count_gaselim++; /* record that a BH was eliminated */
             }
             else
             {
-                if(P[i].Type == 5) {count_sink_elim++;} /* record elimination if BH */
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
@@ -2435,7 +2433,6 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
             numpart_local--;
             i--;
-            count_elim++;
         }
     if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */

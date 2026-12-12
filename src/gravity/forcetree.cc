@@ -1305,11 +1305,48 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
  *  level in the tree, even when the particle population is so sparse that
  *  some of these nodes are actually empty.
  */
+static inline int force_init_empty_child_node(int parent_no, int parent_top, int bits,
+                                              peano1D x, peano1D y, peano1D z,
+                                              int i, int j, int k, int child_no)
+{
+    const int sub = 7 & peano_hilbert_key((x << 1) + i, (y << 1) + j, (z << 1) + k, bits);
+    const int count = i + 2 * j + 4 * k;
+    const int child_top = TopNodes[parent_top].Daughter + sub;
+
+    Nodes[parent_no].u.suns[count] = child_no;
+
+    /* H0 (top-leaf router geometry SSOT): map this child topnode
+     * (PH offset Daughter+sub) to the physical Nodes[] slot (child_no)
+     * whose exact center/len is set just below. NOTE the topnode child
+     * offset `sub` is Peano-Hilbert while the Nodes suns index `count`
+     * is Morton i+2j+4k — they differ, so the router reads geometry via this map. */
+    TopNodeNodeIndex[child_top] = child_no;
+
+    const MyFloat lenhalf = 0.25 * Nodes[parent_no].len;
+    Nodes[child_no].len = 0.5 * Nodes[parent_no].len;
+    Nodes[child_no].center[0] = Nodes[parent_no].center[0] + (2 * i - 1) * lenhalf;
+    Nodes[child_no].center[1] = Nodes[parent_no].center[1] + (2 * j - 1) * lenhalf;
+    Nodes[child_no].center[2] = Nodes[parent_no].center[2] + (2 * k - 1) * lenhalf;
+
+    for(int n = 0; n < 8; n++) {Nodes[child_no].u.suns[n] = -1;}
+
+    if(TopNodes[child_top].Daughter == -1)
+    {
+        DomainNodeIndex[TopNodes[child_top].Leaf] = child_no;
+        if(TopNodeNodeIndex[child_top] != DomainNodeIndex[TopNodes[child_top].Leaf])
+        {
+            printf("force_create_empty_nodes: TopNodeNodeIndex/DomainNodeIndex mismatch "
+                   "(child topnode %d, leaf %d)\n", child_top, TopNodes[child_top].Leaf);
+            endrun(91560);
+        }
+    }
+    return child_top;
+}
+
 static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
                                            int *nextfree)
 {
-    int i, j, k, n, sub, count;
-    MyFloat lenhalf;
+    int i, j, k;
 
     if(TopNodes[topnode].Daughter >= 0)
     {
@@ -1317,45 +1354,8 @@ static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1
             for(j = 0; j < 2; j++)
                 for(k = 0; k < 2; k++)
                 {
-                    sub = 7 & peano_hilbert_key((x << 1) + i, (y << 1) + j, (z << 1) + k, bits);
-
-                    count = i + 2 * j + 4 * k;
-
-                    Nodes[no].u.suns[count] = *nextfree;
-
-                    /* H0 (top-leaf router geometry SSOT): map this child topnode
-                     * (PH offset Daughter+sub) to the physical Nodes[] slot
-                     * (*nextfree) whose exact center/len is set just below.  NOTE
-                     * the topnode child offset `sub` is Peano-Hilbert while the
-                     * Nodes suns index `count` is Morton i+2j+4k — they differ, so
-                     * the router MUST read geometry via this map, never derive it. */
-                    TopNodeNodeIndex[TopNodes[topnode].Daughter + sub] = *nextfree;
-
-                    lenhalf = 0.25 * Nodes[no].len;
-                    Nodes[*nextfree].len = 0.5 * Nodes[no].len;
-                    Nodes[*nextfree].center[0] = Nodes[no].center[0] + (2 * i - 1) * lenhalf;
-                    Nodes[*nextfree].center[1] = Nodes[no].center[1] + (2 * j - 1) * lenhalf;
-                    Nodes[*nextfree].center[2] = Nodes[no].center[2] + (2 * k - 1) * lenhalf;
-
-                    for(n = 0; n < 8; n++)
-                        Nodes[*nextfree].u.suns[n] = -1;
-
-                    if(TopNodes[TopNodes[topnode].Daughter + sub].Daughter == -1)
-                    {
-                        DomainNodeIndex[TopNodes[TopNodes[topnode].Daughter + sub].Leaf] = *nextfree;
-                        /* H0 SSOT consistency: a leaf topnode's router slot must equal
-                         * its DomainNodeIndex entry (both are *nextfree here). Guards
-                         * against future desync of the two maps. */
-                        if(TopNodeNodeIndex[TopNodes[topnode].Daughter + sub] !=
-                           DomainNodeIndex[TopNodes[TopNodes[topnode].Daughter + sub].Leaf])
-                        {
-                            printf("force_create_empty_nodes: TopNodeNodeIndex/DomainNodeIndex mismatch "
-                                   "(child topnode %d, leaf %d)\n",
-                                   TopNodes[topnode].Daughter + sub,
-                                   TopNodes[TopNodes[topnode].Daughter + sub].Leaf);
-                            endrun(91560);
-                        }
-                    }
+                    const int child_no = *nextfree;
+                    const int child_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i, j, k, child_no);
 
                     *nextfree = *nextfree + 1;
                     *nodecount = *nodecount + 1;
@@ -1374,7 +1374,7 @@ static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1
                         return -1; /* signal to caller to retry with larger TreeAllocFactor */
                     }
 
-                    if(force_create_empty_nodes_serial(*nextfree - 1, TopNodes[topnode].Daughter + sub,
+                    if(force_create_empty_nodes_serial(child_no, child_top,
                                                        bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
                         return -1;
                 }
@@ -1389,13 +1389,10 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
     /* Depth-2 parallel top-tree materialization: precompute exact TopNodes subtree sizes
      * so every depth-2 subtree (up to 64 independent branches) gets its exact deterministic
      * [nextfree_start, nodecount_start] offset — bit-for-bit identical Nodes[] slots to
-     * serial DFS while parallelizing 663k+ peano_hilbert_key() calls across OpenMP threads. */
+     * serial DFS while parallelizing peano_hilbert_key() across OpenMP threads. */
     if(topnode == 0 && bits == 1 && TopNodes[0].Daughter >= 0 && NTopnodes >= 4096
        && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
     {
-        /* Exact descendant count for each topnode (excluding itself): TopNodes children always
-         * have indices > parent (BFS/DFS allocation), so a single reverse pass computes exact
-         * descendant counts if valid; verify strictly in bounds and sum == NTopnodes - 1. */
         std::vector<int> desc_cnt;
         bool prep_ok = true;
         try { desc_cnt.assign((size_t) NTopnodes, 0); }
@@ -1427,35 +1424,13 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
             int cur_nc = *nodecount;
             int cur_nf = *nextfree;
 
-            auto init_child_node = [&](int parent_no, int parent_top, int b, peano1D px, peano1D py, peano1D pz,
-                                       int ci, int cj, int ck, int &child_no_out, int &child_top_out) {
-                const int sub = 7 & peano_hilbert_key((px << 1) + ci, (py << 1) + cj, (pz << 1) + ck, b);
-                const int count = ci + 2 * cj + 4 * ck;
-                const int child_no = cur_nf;
-                const int child_top = TopNodes[parent_top].Daughter + sub;
-                Nodes[parent_no].u.suns[count] = child_no;
-                TopNodeNodeIndex[child_top] = child_no;
-                const MyFloat lenhalf = 0.25 * Nodes[parent_no].len;
-                Nodes[child_no].len = 0.5 * Nodes[parent_no].len;
-                Nodes[child_no].center[0] = Nodes[parent_no].center[0] + (2 * ci - 1) * lenhalf;
-                Nodes[child_no].center[1] = Nodes[parent_no].center[1] + (2 * cj - 1) * lenhalf;
-                Nodes[child_no].center[2] = Nodes[parent_no].center[2] + (2 * ck - 1) * lenhalf;
-                for(int n = 0; n < 8; n++) {Nodes[child_no].u.suns[n] = -1;}
-                if(TopNodes[child_top].Daughter == -1) {
-                    DomainNodeIndex[TopNodes[child_top].Leaf] = child_no;
-                }
-                cur_nf++;
-                cur_nc++;
-                child_no_out = child_no;
-                child_top_out = child_top;
-            };
-
             for(int i1 = 0; i1 < 2; i1++)
                 for(int j1 = 0; j1 < 2; j1++)
                     for(int k1 = 0; k1 < 2; k1++)
                     {
-                        int c1_no = -1, c1_top = -1;
-                        init_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no, c1_top);
+                        const int c1_no = cur_nf++;
+                        cur_nc++;
+                        const int c1_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no);
                         if(TopNodes[c1_top].Daughter >= 0)
                         {
                             const peano1D x1 = 2 * x + i1, y1 = 2 * y + j1, z1 = 2 * z + k1;
@@ -1463,8 +1438,9 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                                 for(int j2 = 0; j2 < 2; j2++)
                                     for(int k2 = 0; k2 < 2; k2++)
                                     {
-                                        int c2_no = -1, c2_top = -1;
-                                        init_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no, c2_top);
+                                        const int c2_no = cur_nf++;
+                                        cur_nc++;
+                                        const int c2_top = force_init_empty_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no);
                                         const int sub_sz = desc_cnt[(size_t) c2_top];
                                         if(sub_sz > 0)
                                         {

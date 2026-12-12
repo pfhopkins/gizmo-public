@@ -471,6 +471,13 @@ gravity_walk_attempt:
         tend = my_second();
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
+        if(gizmo_controlled_stop_local_reason() != NULL) {
+            /* Device pre-pass requested a controlled stop (e.g., lazy foreign-SoA
+             * prefetch failure): skip host workspace allocation and fallback walk
+             * while still reaching the symmetric Allreduce + stop poll below. */
+            host_candidates = 0;
+            NextParticle = (int)ActiveParticleList.size();
+        }
         gravity_walk_workspace_allocate(host_candidates);
 
         do /* primary point-element loop */

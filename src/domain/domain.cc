@@ -1291,7 +1291,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int status = domain_check_memory_bound(multipledomains);
     if(status != 0 && stopped_early)
     {
-        /* Re-run full polish before concluding work-balanced mode violated memory bounds. */
+        /* Restore original split order before re-running full polish so tie-breaking matches
+         * the un-shortcutted work-balanced assignment before deciding on memory bounds. */
+        if(light_snap_all)
+        {
+            std::copy(fresh_start.begin(), fresh_start.end(), DomainStartList);
+            std::copy(fresh_end.begin(), fresh_end.end(), DomainEndList);
+        }
         domain_assign_load_or_work_balanced_impl(1, multipledomains, 0.0);
         stopped_early = 0;
         status = domain_check_memory_bound(multipledomains);
@@ -1310,6 +1316,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         status = domain_check_memory_bound(multipledomains);
         if(status != 0 && stopped_early)
         {
+            if(light_snap_all)
+            {
+                std::copy(fresh_start.begin(), fresh_start.end(), DomainStartList);
+                std::copy(fresh_end.begin(), fresh_end.end(), DomainEndList);
+            }
             domain_assign_load_or_work_balanced_impl(0, multipledomains, 0.0);
             stopped_early = 0;
             status = domain_check_memory_bound(multipledomains);
@@ -1338,11 +1349,25 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                                prev_owner.data(), prev_leaf_owner.data(),
                                                fresh_start.data(), fresh_end.data());
     }
-    /* If keep-owners declined and the fresh split stopped early at the 1.02x fair-share floor,
-     * finish full polish on the fresh split before installing it. */
+    /* If keep-owners declined and the fresh split stopped early at the fair-share floor,
+     * restore the saved split order, run full polish, and verify memory bounds (honoring the
+     * load-balanced fallback if needed) before installing the fresh split. */
     if(status == 0 && !give_way_to_full && !kept_owners && stopped_early)
     {
+        if(light_snap_all)
+        {
+            std::copy(fresh_start.begin(), fresh_start.end(), DomainStartList);
+            std::copy(fresh_end.begin(), fresh_end.end(), DomainEndList);
+        }
         domain_assign_load_or_work_balanced_impl(used_mode, multipledomains, 0.0);
+        status = domain_check_memory_bound(multipledomains);
+        if(status != 0 && used_mode == 1)
+        {
+            domain_findSplit_load_balanced(multipledomains * NTask, NTopleaves);
+            domain_assign_load_or_work_balanced_impl(0, multipledomains, 0.0);
+            status = domain_check_memory_bound(multipledomains);
+            if(status != 0) {if(ThisTask == 0) {printf("Lightweight repartition: memory bound violated.\n");}}
+        }
     }
     release_light_snaps();
 
@@ -4540,13 +4565,13 @@ void domain_exchange(void)
       /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
        * shift_window partner transfers concurrently while preserving exact tag/peer matching. Any rare
        * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv.
-       * For NTask <= 2048, use a single shift window covering all active peers in one MPI_Waitall
-       * (collapsing 8 sequential waves at 128N/1024 ranks into 1 wave while posting only non-zero peers). */
+       * Reserve the full per-window request bound upfront so push_back can never throw while MPI
+       * operations are in flight; fall back to the bounded 128-shift stack array on allocation failure. */
       const size_t max_nb_bytes = (size_t) cap_min;
       int shift_window = (NTask <= 2048) ? NTask : 256;
       std::vector<MPI_Request> reqs_vec;
       try {
-          reqs_vec.reserve((size_t) ((shift_window < 256) ? shift_window : 256) * 10ULL);
+          reqs_vec.reserve((size_t) shift_window * 10ULL);
       } catch(const std::bad_alloc &) {
           shift_window = 128;
       }
@@ -6695,36 +6720,49 @@ void domain_sumCost_ex(int skip_walk_toptree)
       int k_touched = 0;
       if(NTopleaves >= 32768)
       {
-        std::vector<int> thr_cnt((size_t) nth, 0);
-        std::vector<int> thr_off((size_t) nth, 0);
-        #pragma omp parallel num_threads(nth)
-        {
-          const int tid = omp_get_thread_num();
-          const int l0 = (int)(((long long) tid * NTopleaves) / nth);
-          const int l1 = (int)(((long long)(tid + 1) * NTopleaves) / nth);
-          int cnt = 0;
-          for(int l = l0; l < l1; l++) {if(leaf_touched[(size_t) l]) {cnt++;}}
-          thr_cnt[(size_t) tid] = cnt;
-        }
-        for(int t = 0; t < nth; t++) {thr_off[(size_t) t] = k_touched; k_touched += thr_cnt[(size_t) t];}
+        std::vector<int> thr_cnt, thr_off;
         try {
-          dense_to_leaf.resize((size_t) k_touched);
+          thr_cnt.assign((size_t) nth, 0);
+          thr_off.assign((size_t) nth, 0);
         } catch(const std::bad_alloc &) {
           compact_ok = false;
         }
         if(compact_ok)
         {
+          /* Single parallel region using actual team size omp_get_num_threads() for count,
+           * single-threaded prefix sum + resize, and scatter so reduced OpenMP teams never
+           * leave tail leaves unscanned. */
           #pragma omp parallel num_threads(nth)
           {
+            const int n_act = omp_get_num_threads();
             const int tid = omp_get_thread_num();
-            const int l0 = (int)(((long long) tid * NTopleaves) / nth);
-            const int l1 = (int)(((long long)(tid + 1) * NTopleaves) / nth);
-            int d_idx = thr_off[(size_t) tid];
-            for(int l = l0; l < l1; l++) {
-              if(leaf_touched[(size_t) l]) {
-                leaf_to_dense[(size_t) l] = d_idx;
-                dense_to_leaf[(size_t) d_idx] = l;
-                d_idx++;
+            const int l0 = (int)(((long long) tid * NTopleaves) / n_act);
+            const int l1 = (int)(((long long)(tid + 1) * NTopleaves) / n_act);
+            int cnt = 0;
+            for(int l = l0; l < l1; l++) {if(leaf_touched[(size_t) l]) {cnt++;}}
+            if(tid < nth) {thr_cnt[(size_t) tid] = cnt;}
+            #pragma omp barrier
+            #pragma omp single
+            {
+              int tot = 0;
+              const int nt_use = (n_act < nth) ? n_act : nth;
+              for(int t = 0; t < nt_use; t++) {thr_off[(size_t) t] = tot; tot += thr_cnt[(size_t) t];}
+              k_touched = tot;
+              try {
+                dense_to_leaf.resize((size_t) k_touched);
+              } catch(const std::bad_alloc &) {
+                compact_ok = false;
+              }
+            }
+            if(compact_ok && tid < nth)
+            {
+              int d_idx = thr_off[(size_t) tid];
+              for(int l = l0; l < l1; l++) {
+                if(leaf_touched[(size_t) l]) {
+                  leaf_to_dense[(size_t) l] = d_idx;
+                  dense_to_leaf[(size_t) d_idx] = l;
+                  d_idx++;
+                }
               }
             }
           }
@@ -6751,6 +6789,14 @@ void domain_sumCost_ex(int skip_walk_toptree)
             }
           }
         }
+      }
+      if(!compact_ok)
+      {
+        /* Discard all three retained vectors on any allocation failure so stale marks
+         * in leaf_touched can never persist into a subsequent call. */
+        std::vector<unsigned char>().swap(leaf_touched);
+        std::vector<int>().swap(leaf_to_dense);
+        std::vector<int>().swap(dense_to_leaf);
       }
       if(compact_ok)
       {
