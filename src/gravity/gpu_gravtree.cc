@@ -2936,6 +2936,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
         return 1;
     }
+    gpu_gravity_tree_ensure_foreign_soa_prefetched();
+    if(gizmo_controlled_stop_local_reason() != NULL) {
+        myfree(idx_host);
+        return 1;
+    }
 
     int treeBase = All.TreeNodeIndexBase;
     int treeParticleSlots_snap = All.TreeParticleSlots;
@@ -3748,6 +3753,8 @@ extern "C" int gpu_ewald_walk_primary(void)
     gpu_gravity_tree_acquire(min_nodes, Nodes_base, Extnodes_base);
     const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return 0;}
+    gpu_gravity_tree_ensure_foreign_soa_prefetched();
+    if(gizmo_controlled_stop_local_reason() != NULL) {return 1;}
 
     gpu_particles_arena_set_site("gpu_gravtree_walk_ewald");
     gpu_particles_arena_acquire(NumPart, P, CellP);

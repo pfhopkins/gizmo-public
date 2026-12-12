@@ -270,6 +270,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
             gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
         }
         node_bound_invalid_report(&bound_invalid_host, "gpu_force_drift_nodes");
+        if(n_foreign_nodes > 0) {gpu_gravity_tree_mark_foreign_soa_dirty(0, n_foreign_nodes);}
         gpu_gravity_soa_mark_drift_certified(time1);
         if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
         return 0;

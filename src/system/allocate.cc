@@ -248,18 +248,51 @@ int allocate_memory(int do_collective_preflight)
  *  Zero new_bytes is a legitimate request (the array does not exist at the new capacity) and
  *  leaves the slot NULL. Returns nonzero only on a real allocation failure, in which case the
  *  slot still holds the old buffer. */
+static void parallel_copy_bytes(void *dst, const void *src, size_t nbytes)
+{
+  if(!dst || !src || nbytes == 0) {return;}
+  const size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+  const size_t nchunks = (nbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+  for(size_t c = 0; c < nchunks; c++)
+  {
+    const size_t off = c * kChunk;
+    const size_t len = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
+    memcpy((char *) dst + off, (const char *) src + off, len);
+  }
+}
+
+static void parallel_zero_bytes(void *dst, size_t nbytes)
+{
+  if(!dst || nbytes == 0) {return;}
+  const size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+  const size_t nchunks = (nbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+  for(size_t c = 0; c < nchunks; c++)
+  {
+    const size_t off = c * kChunk;
+    const size_t len = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
+    memset((char *) dst + off, 0, len);
+  }
+}
+
 static int resize_migrate_uvm(void **slot, size_t new_bytes, size_t copy_bytes, const char *label,
                               size_t particle_arena_bytes)
 {
-  void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc(new_bytes, label, particle_arena_bytes) : NULL;
+  const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc_zero_tail(new_bytes, prefix, label, particle_arena_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
-  if(fresh && *slot && copy_bytes > 0) {memcpy(fresh, *slot, copy_bytes);}
+  if(fresh && *slot && prefix > 0) {parallel_copy_bytes(fresh, *slot, prefix);}
   if(*slot) {gpu_particles_uvm_free(*slot);}
   *slot = fresh;
   return 0;
 }
 
-/*! As above for a host-malloc buffer. The whole new buffer is zeroed before the prefix copy so
+/*! As above for a host-malloc buffer. The tail beyond the preserved prefix is zeroed so
  *  that tail slots look exactly like a fresh allocation (the CHIMES sub-array pointers in
  *  particular must start NULL); the copied prefix carries ownership of anything the live slots
  *  own, which is why those entries are never released here. */
@@ -267,8 +300,9 @@ static int resize_migrate_host(void **slot, size_t new_bytes, size_t copy_bytes)
 {
   void *fresh = (new_bytes > 0) ? malloc(new_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
-  if(fresh) {memset(fresh, 0, new_bytes);}
-  if(fresh && *slot && copy_bytes > 0) {memcpy(fresh, *slot, copy_bytes);}
+  const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  if(fresh && prefix > 0) {parallel_copy_bytes(fresh, *slot, prefix);}
+  if(fresh && new_bytes > prefix) {parallel_zero_bytes((char *) fresh + prefix, new_bytes - prefix);}
   if(*slot) {free(*slot);}
   *slot = fresh;
   return 0;

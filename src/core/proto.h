@@ -720,6 +720,8 @@ extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *s
 struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
 extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
 extern "C" void  gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign); /* bulk-migrates host-written foreign SoA slices to GPU HBM on HIP before treewalk */
+extern "C" void  gpu_gravity_tree_mark_foreign_soa_dirty(int foreign_start, int n_foreign); /* defers HIP foreign SoA prefetch until a GPU gravity walk runs */
+extern "C" void  gpu_gravity_tree_ensure_foreign_soa_prefetched(void); /* executes pending HIP foreign SoA prefetch once before GPU gravity walk */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */

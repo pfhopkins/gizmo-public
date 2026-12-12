@@ -2253,6 +2253,124 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     {
         first_bad = 0;
     }
+    int used_parallel_elim = 0;
+#if defined(_OPENMP) && !defined(CHIMES)
+    if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+    {
+        /* Two-phase disjoint OpenMP compaction when many particles are eliminated (e.g. domain decomp
+         * cleanup of hundreds of thousands of dead cells): eliminates the 100% single-threaded 3 KB/cell
+         * copy loop while keeping Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */
+        long long n_dead_gas = 0, n_dead_nongas = 0;
+#pragma omp parallel for schedule(static) reduction(+:n_dead_gas, n_dead_nongas)
+        for(int k = first_bad; k < numpart_local; k++)
+        {
+            if(P[k].Mass <= 0 || !isfinite(P[k].Mass))
+            {
+                if(k < ngas_local) {n_dead_gas++;} else {n_dead_nongas++;}
+            }
+        }
+        const long long n_dead_tot = n_dead_gas + n_dead_nongas;
+        if(n_dead_tot >= 64)
+        {
+            std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
+            bool vec_ok = true;
+            try {
+                gas_dst.reserve((size_t) n_dead_gas);
+                gas_src.reserve((size_t) n_dead_gas);
+                ng_dst.reserve((size_t) n_dead_tot);
+                ng_src.reserve((size_t) n_dead_tot);
+            } catch(const std::bad_alloc &) {
+                vec_ok = false;
+            }
+            if(vec_ok)
+            {
+                const int new_ngas = ngas_local - (int) n_dead_gas;
+                const int new_numpart = numpart_local - (int) n_dead_tot;
+                /* Metadata pass over dead slots only (serial: updates TimeBinCount / NumForceUpdate / StarIdx). */
+                for(int k = first_bad; k < numpart_local; k++)
+                {
+                    if(P[k].Mass <= 0 || !isfinite(P[k].Mass))
+                    {
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                        if(P[k].StarIdx > 0) {single_star_record_free(P[k].StarIdx); P[k].StarIdx = 0;}
+#endif
+                        P[k].Mass = 0;
+                        if(k < ngas_local) {CellP[k].Mass = 0; TimeBinCountGas[P[k].TimeBin]--; count_gaselim++;}
+                        else if(P[k].Type == 5) {count_sink_elim++;}
+                        TimeBinCount[P[k].TimeBin]--;
+                        if(TimeBinActive[P[k].TimeBin]) {NumForceUpdate--;}
+                        count_elim++;
+                    }
+                }
+                /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
+                {
+                    int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
+                    int hi = ngas_local - 1;
+                    while(lo < new_ngas)
+                    {
+                        if(P[lo].Mass > 0 && isfinite(P[lo].Mass)) {lo++; continue;}
+                        while(hi >= new_ngas && (P[hi].Mass <= 0 || !isfinite(P[hi].Mass))) {hi--;}
+                        if(hi < new_ngas) {break;}
+                        gas_dst.push_back(lo);
+                        gas_src.push_back(hi);
+                        lo++; hi--;
+                    }
+                }
+                const int n_gas_mv = (int) gas_dst.size();
+                for(int q = 0; q < n_gas_mv; q++) {force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);}
+                const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_gas_mv))
+                for(int q = 0; q < n_gas_mv; q++)
+                {
+                    const int d = gas_dst[q], s = gas_src[q];
+                    P[d] = P[s];
+                    CellP[d] = CellP[s];
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                /* Phase 2 pairing: free slots in [new_ngas, new_numpart) (all [new_ngas, ngas_local) plus dead
+                 * non-gas in [ngas_local, new_numpart)) <- live non-gas slots in [max(new_numpart, ngas_local), numpart_local). */
+                {
+                    const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                    int hi = numpart_local - 1;
+                    for(int lo = new_ngas; lo < new_numpart; lo++)
+                    {
+                        if(lo >= ngas_local && P[lo].Mass > 0 && isfinite(P[lo].Mass)) {continue;}
+                        while(hi >= ng_src_min && (P[hi].Mass <= 0 || !isfinite(P[hi].Mass))) {hi--;}
+                        if(hi < ng_src_min) {break;}
+                        ng_dst.push_back(lo);
+                        ng_src.push_back(hi);
+                        hi--;
+                    }
+                }
+                const int n_ng_mv = (int) ng_dst.size();
+                for(int q = 0; q < n_ng_mv; q++) {force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);}
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ng_mv))
+                for(int q = 0; q < n_ng_mv; q++)
+                {
+                    const int d = ng_dst[q], s = ng_src[q];
+                    P[d] = P[s];
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                if(has_wakeup) {
+#pragma omp parallel for schedule(static) if((numpart_local - new_numpart) >= 4096)
+                    for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
+                }
+                ngas_local = new_ngas;
+                numpart_local = new_numpart;
+                used_parallel_elim = 1;
+            }
+        }
+    }
+#endif
+    if(!used_parallel_elim)
     for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {

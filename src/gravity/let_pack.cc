@@ -4613,6 +4613,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
+    gpu_gravity_tree_mark_foreign_soa_dirty(0, 0);
     g_let_malformed_singleton = 0; g_let_malformed_singleton_first = -1;
     g_let_kicked_records = 0;      g_let_kicked_records_first = -1;
     g_let_leaves_plain = 0; g_let_leaves_rt = 0; g_let_leaves_compact = 0; g_let_leaves_full = 0;
@@ -5299,11 +5300,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(g_let_pack_oom) return LET_PACK_OOM;
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     /* On discrete-HBM builds (HIP), host OpenMP decoded foreign nodes into shared SoA pages;
-     * bulk-migrate only the newly populated foreign SoA range to GPU HBM now so treewalk hits
-     * HBM instead of faulting across xGMI page-by-page (~20% faster treewalk + treeimbal). */
+     * defer bulk HBM prefetch until a GPU gravity walk actually executes (avoiding wasted H2D
+     * migrations on treebuilds served purely by tiny-N host walks while keeping 100% of the
+     * GPU treewalk+treeimbal win). */
     if(exch_status == LET_OK && Numforeignnodes > 0) {
-        gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);
-        if(gizmo_controlled_stop_local_reason() != NULL) {exch_status = LET_UNPACK_INTERNAL;}
+        gpu_gravity_tree_mark_foreign_soa_dirty(0, Numforeignnodes);
     }
 #endif
     return exch_status;
@@ -5902,7 +5903,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     }
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     if(w_rtot > 0 && Numforeignnodes >= w_rtot) {
-        gpu_gravity_tree_prefetch_foreign_soa(Numforeignnodes - w_rtot, w_rtot);
+        gpu_gravity_tree_mark_foreign_soa_dirty(Numforeignnodes - w_rtot, w_rtot);
     }
 #endif
 
@@ -5911,9 +5912,6 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
     if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    gizmo_exit_bad_stop_if_requested("let_patch_shortfalls:prefetch");
-#endif
     return 1;
 }
 

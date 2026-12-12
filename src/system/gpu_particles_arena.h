@@ -238,6 +238,10 @@ void gpu_particles_arena_release(void);
  * gpu_particles_arena.cc for what is chosen and why. Passing 0 leaves the allocation with
  * whatever placement the runtime would give it. */
 void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes);
+/* Variant that zeroes only [zero_from, nbytes) when explicit zeroing is needed (e.g. during
+ * resize_migrate_uvm, which immediately copies [0, zero_from) from the old buffer). On
+ * GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY bulk buffers, preserves demand-zeroed mmap untouched. */
+void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes);
 
 /* Release a buffer from gpu_particles_uvm_alloc. Paired with it so a capacity change can hold
  * the old and the new buffer at once and roll back cleanly. NULL is a no-op. */

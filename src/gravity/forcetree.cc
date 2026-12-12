@@ -1305,8 +1305,8 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
  *  level in the tree, even when the particle population is so sparse that
  *  some of these nodes are actually empty.
  */
-int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
-                              int *nextfree)
+static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
+                                           int *nextfree)
 {
     int i, j, k, n, sub, count;
     MyFloat lenhalf;
@@ -1374,12 +1374,128 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                         return -1; /* signal to caller to retry with larger TreeAllocFactor */
                     }
 
-                    if(force_create_empty_nodes(*nextfree - 1, TopNodes[topnode].Daughter + sub,
-                                             bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
+                    if(force_create_empty_nodes_serial(*nextfree - 1, TopNodes[topnode].Daughter + sub,
+                                                       bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
                         return -1;
                 }
     }
     return 0;
+}
+
+int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
+                              int *nextfree)
+{
+#ifdef _OPENMP
+    /* Depth-2 parallel top-tree materialization: precompute exact TopNodes subtree sizes
+     * so every depth-2 subtree (up to 64 independent branches) gets its exact deterministic
+     * [nextfree_start, nodecount_start] offset — bit-for-bit identical Nodes[] slots to
+     * serial DFS while parallelizing 663k+ peano_hilbert_key() calls across OpenMP threads. */
+    if(topnode == 0 && bits == 1 && TopNodes[0].Daughter >= 0 && NTopnodes >= 4096
+       && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+    {
+        /* Exact descendant count for each topnode (excluding itself): TopNodes children always
+         * have indices > parent (BFS/DFS allocation), so a single reverse pass computes exact
+         * descendant counts if valid; verify strictly in bounds and sum == NTopnodes - 1. */
+        std::vector<int> desc_cnt;
+        bool prep_ok = true;
+        try { desc_cnt.assign((size_t) NTopnodes, 0); }
+        catch(const std::bad_alloc &) { prep_ok = false; }
+        if(prep_ok)
+        {
+            for(int t = NTopnodes - 1; t >= 0; t--)
+            {
+                const int d = TopNodes[t].Daughter;
+                if(d >= 0)
+                {
+                    if(d <= t || d + 7 >= NTopnodes) {prep_ok = false; break;}
+                    int sum = 8;
+                    for(int s = 0; s < 8; s++) {sum += desc_cnt[(size_t)(d + s)];}
+                    desc_cnt[(size_t) t] = sum;
+                }
+            }
+        }
+        /* Only take parallel path when entire top-tree strictly fits below MaxNodes (so any
+         * MaxNodes overflow runs the exact serial path with identical diagnostic & retry). */
+        if(prep_ok && desc_cnt[0] == NTopnodes - 1 && (long long)(*nodecount) + (long long) desc_cnt[0] < (long long) MaxNodes)
+        {
+            struct EmptySubtreeTask {
+                int no, topnode, bits, nc_start, nf_start;
+                peano1D x, y, z;
+            };
+            EmptySubtreeTask tasks[64];
+            int ntasks = 0;
+            int cur_nc = *nodecount;
+            int cur_nf = *nextfree;
+
+            auto init_child_node = [&](int parent_no, int parent_top, int b, peano1D px, peano1D py, peano1D pz,
+                                       int ci, int cj, int ck, int &child_no_out, int &child_top_out) {
+                const int sub = 7 & peano_hilbert_key((px << 1) + ci, (py << 1) + cj, (pz << 1) + ck, b);
+                const int count = ci + 2 * cj + 4 * ck;
+                const int child_no = cur_nf;
+                const int child_top = TopNodes[parent_top].Daughter + sub;
+                Nodes[parent_no].u.suns[count] = child_no;
+                TopNodeNodeIndex[child_top] = child_no;
+                const MyFloat lenhalf = 0.25 * Nodes[parent_no].len;
+                Nodes[child_no].len = 0.5 * Nodes[parent_no].len;
+                Nodes[child_no].center[0] = Nodes[parent_no].center[0] + (2 * ci - 1) * lenhalf;
+                Nodes[child_no].center[1] = Nodes[parent_no].center[1] + (2 * cj - 1) * lenhalf;
+                Nodes[child_no].center[2] = Nodes[parent_no].center[2] + (2 * ck - 1) * lenhalf;
+                for(int n = 0; n < 8; n++) {Nodes[child_no].u.suns[n] = -1;}
+                if(TopNodes[child_top].Daughter == -1) {
+                    DomainNodeIndex[TopNodes[child_top].Leaf] = child_no;
+                }
+                cur_nf++;
+                cur_nc++;
+                child_no_out = child_no;
+                child_top_out = child_top;
+            };
+
+            for(int i1 = 0; i1 < 2; i1++)
+                for(int j1 = 0; j1 < 2; j1++)
+                    for(int k1 = 0; k1 < 2; k1++)
+                    {
+                        int c1_no = -1, c1_top = -1;
+                        init_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no, c1_top);
+                        if(TopNodes[c1_top].Daughter >= 0)
+                        {
+                            const peano1D x1 = 2 * x + i1, y1 = 2 * y + j1, z1 = 2 * z + k1;
+                            for(int i2 = 0; i2 < 2; i2++)
+                                for(int j2 = 0; j2 < 2; j2++)
+                                    for(int k2 = 0; k2 < 2; k2++)
+                                    {
+                                        int c2_no = -1, c2_top = -1;
+                                        init_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no, c2_top);
+                                        const int sub_sz = desc_cnt[(size_t) c2_top];
+                                        if(sub_sz > 0)
+                                        {
+                                            tasks[ntasks++] = {c2_no, c2_top, bits + 2, cur_nc, cur_nf,
+                                                               2 * x1 + i2, 2 * y1 + j2, 2 * z1 + k2};
+                                            cur_nc += sub_sz;
+                                            cur_nf += sub_sz;
+                                        }
+                                    }
+                        }
+                    }
+
+            int any_err = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:any_err)
+            for(int ti = 0; ti < ntasks; ti++)
+            {
+                int loc_nc = tasks[ti].nc_start;
+                int loc_nf = tasks[ti].nf_start;
+                if(force_create_empty_nodes_serial(tasks[ti].no, tasks[ti].topnode, tasks[ti].bits,
+                                                   tasks[ti].x, tasks[ti].y, tasks[ti].z, &loc_nc, &loc_nf) < 0)
+                {
+                    any_err = 1;
+                }
+            }
+            *nodecount = cur_nc;
+            *nextfree  = cur_nf;
+            return any_err ? -1 : 0;
+        }
+    }
+#endif
+    return force_create_empty_nodes_serial(no, topnode, bits, x, y, z, nodecount, nextfree);
 }
 
 
@@ -4836,34 +4952,49 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     };
 
     /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
-     * a physical reallocation, ranks whose headroom has narrowed below 1.25x (hysteresis)
-     * proactively grow to ~1.35x in parallel during the same barrier, subject to a strict
-     * non-trimming host+device memory headroom check. Any failure silently preserves existing storage. */
+     * a physical reallocation, ranks whose headroom has narrowed below 1.40x (hysteresis)
+     * proactively grow to ~1.75x (falling back cleanly through 1.35x -> skip if headroom is tight)
+     * in parallel during the same barrier, subject to strict non-trimming host+device headroom check. */
     int speculative_only = 0;
     long long alloc_foreign_ll = 0;
     if(already_fits_pref)
     {
         if(!sync_grow_any) {return 0;}
-        const long long tight_thresh = foreign_needed + foreign_needed / 4;          /* 1.25x hysteresis */
+        const long long tight_thresh = foreign_needed + (foreign_needed * 2LL) / 5LL; /* 1.40x hysteresis */
         if((long long) AllocatedForeignNodes >= tight_thresh) {return 0;}
-        long long spec_ll = foreign_needed + (foreign_needed * 7LL) / 20LL;          /* 1.35x target */
-        if((long long) n_foreign_pref > spec_ll) {spec_ll = (long long) n_foreign_pref;}
-        if(spec_ll > (long long) MaxForeignNodes) {spec_ll = (long long) MaxForeignNodes;}
-        if(spec_ll <= (long long) AllocatedForeignNodes + 65536LL) {return 0;}
-        const long long spec_slots = local_slots + spec_ll;
-        if(!spec_grow_fits_checked(spec_slots, spec_ll)) {return 0;}
+        long long spec_175 = foreign_needed + (foreign_needed * 3LL) / 4LL;           /* 1.75x target */
+        if((long long) n_foreign_pref > spec_175) {spec_175 = (long long) n_foreign_pref;}
+        if(spec_175 > (long long) MaxForeignNodes) {spec_175 = (long long) MaxForeignNodes;}
+        long long spec_ll = 0;
+        if(spec_175 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_175, spec_175)) {
+            spec_ll = spec_175;
+        } else {
+            long long spec_135 = foreign_needed + (foreign_needed * 7LL) / 20LL;      /* 1.35x fallback */
+            if((long long) n_foreign_pref > spec_135) {spec_135 = (long long) n_foreign_pref;}
+            if(spec_135 > (long long) MaxForeignNodes) {spec_135 = (long long) MaxForeignNodes;}
+            if(spec_135 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_135, spec_135)) {
+                spec_ll = spec_135;
+            }
+        }
+        if(spec_ll == 0) {return 0;}
         speculative_only = 1;
         alloc_foreign_ll = spec_ll;
     }
     else
     {
-        /* Slow path: physically grow foreign storage with ~1.35x (if ample headroom) or 1.25x
-         * geometric headroom, clamped to MaxForeignNodes; falls back cleanly to retained buffers
-         * (if they fit foreign_needed) or exact foreign_needed. */
+        /* Slow path: physically grow foreign storage with a headroom ladder
+         * 1.75x -> 1.35x -> 1.25x -> exact, clamped to MaxForeignNodes and gated by
+         * spec_grow_fits_checked so tight-memory runs never OOM while roomy 128N runs stop
+         * triggering cascading single-rank grow stalls every few steps. */
+        long long target_175 = (long long) n_foreign_req + ((long long) n_foreign_req * 3LL) / 4LL;
+        if((long long) n_foreign_pref > target_175) {target_175 = (long long) n_foreign_pref;}
+        if(target_175 > (long long) MaxForeignNodes) {target_175 = (long long) MaxForeignNodes;}
         long long target_135 = (long long) n_foreign_req + ((long long) n_foreign_req * 7LL) / 20LL;
         if((long long) n_foreign_pref > target_135) {target_135 = (long long) n_foreign_pref;}
         if(target_135 > (long long) MaxForeignNodes) {target_135 = (long long) MaxForeignNodes;}
-        if(spec_grow_fits_checked(local_slots + target_135, target_135)) {
+        if(spec_grow_fits_checked(local_slots + target_175, target_175)) {
+            alloc_foreign_ll = target_175;
+        } else if(spec_grow_fits_checked(local_slots + target_135, target_135)) {
             alloc_foreign_ll = target_135;
         } else {
             alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
