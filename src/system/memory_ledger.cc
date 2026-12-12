@@ -10,7 +10,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
-#include <string>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
@@ -103,67 +102,115 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
 
 /* Whether every node can hold this many more bytes outside the working pool, for an optional
    allocation whose only fallback is the path the run takes without it. Collective. Each node's
-   total must fit in a quarter of the smaller of its physical headroom (MemAvailable) and its
-   commit headroom (CommitLimit - Committed_AS) where the node enforces it: a heap allocation can
-   be granted under overcommit and fail only when its pages are touched, so physical headroom
-   always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
-   figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
-   whose memory cannot be read answers no. */
-/* Cgroup v1/v2 headroom in bytes along /proc/self/cgroup (mirrors hbt_subfind.cc); returns -1 if none/unbounded. */
-static long long gizmo_cgroup_headroom_bytes(void)
+   total must fit in a quarter of the smaller of its physical headroom (MemAvailable), its commit
+   headroom (CommitLimit - Committed_AS, where vm.overcommit_memory = 2 enforces strict commit),
+   and any cgroup v1/v2 memory limit above this task (with reclaimable inactive file pages counted
+   as free). A heap allocation can be granted under overcommit and fail only when its pages are
+   touched, so physical and cgroup headrooms always bound it. Unknown memory answers no. */
+static int gizmo_csv_has_token(const char *s, size_t len, const char *tok)
+{
+    const size_t tlen = strlen(tok);
+    size_t i = 0;
+    while(i < len) {
+        size_t j = i;
+        while(j < len && s[j] != ',') {j++;}
+        if(j - i == tlen && memcmp(s + i, tok, tlen) == 0) {return 1;}
+        i = j + 1;
+    }
+    return 0;
+}
+
+/* Stack-only (non-throwing) cgroup v1/v2 headroom in bytes along /proc/self/cgroup, resolving
+   controller mount points from /proc/self/mountinfo when available. Shared SSOT for both
+   gizmo_node_physical_headroom_ok() and hbt_node_free_bytes(). Returns >= 0 if bounded, -1 if unbounded/none. */
+long long gizmo_cgroup_headroom_bytes(void)
 {
     FILE *fs = fopen("/proc/self/cgroup", "r");
     if(!fs) {return -1;}
-    char line[512];
-    std::string cg1, cg2;
-    bool has1 = false, has2 = false;
+    char line[1024], cg1[512], cg2[512];
+    cg1[0] = '\0'; cg2[0] = '\0';
+    int has1 = 0, has2 = 0;
     while(fgets(line, sizeof(line), fs)) {
-        const char *c1 = strchr(line, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        const char *c1 = strchr(line, ':');
+        const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
         if(!c2) {continue;}
-        const std::string ctl(c1 + 1, (size_t)(c2 - c1 - 1));
-        if(!strncmp(line, "0::", 3)) {cg2 = c2 + 1; has2 = true;}
-        else if(("," + ctl + ",").find(",memory,") != std::string::npos) {cg1 = c2 + 1; has1 = true;}
+        if(strncmp(line, "0::", 3) == 0) {
+            snprintf(cg2, sizeof(cg2), "%s", c2 + 1);
+            has2 = 1;
+        } else if(gizmo_csv_has_token(c1 + 1, (size_t)(c2 - (c1 + 1)), "memory")) {
+            snprintf(cg1, sizeof(cg1), "%s", c2 + 1);
+            has1 = 1;
+        }
     }
     fclose(fs);
     if(!has2 && !has1) {return -1;}
-    const bool v2 = has2 && !has1;
-    std::string cg = v2 ? cg2 : cg1;
-    const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
-    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
+
+    const int v2 = (has2 && !has1) ? 1 : 0;   /* hybrid hosts: memory controller is in v1 */
+    char p[512];
+    snprintf(p, sizeof(p), "%s", v2 ? cg2 : cg1);
+    size_t plen = strlen(p);
+    while(plen > 0 && (p[plen - 1] == '\n' || p[plen - 1] == '\r' || p[plen - 1] == '/')) {p[--plen] = '\0';}
+
+    char root[512];
+    snprintf(root, sizeof(root), "%s", v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory");
+    if((fs = fopen("/proc/self/mountinfo", "r"))) {
+        while(fgets(line, sizeof(line), fs)) {
+            const char *sep = strstr(line, " - ");
+            if(!sep) {continue;}
+            char fstype[64], msrc[128], sopts[512];
+            if(sscanf(sep + 3, "%63s %127s %511s", fstype, msrc, sopts) < 3) {continue;}
+            const int match = v2 ? (strcmp(fstype, "cgroup2") == 0)
+                                 : (strcmp(fstype, "cgroup") == 0 && gizmo_csv_has_token(sopts, strlen(sopts), "memory"));
+            if(!match) {continue;}
+            char f0[32], f1[32], f2[32], mroot[512], mp[512];
+            if(sscanf(line, "%31s %31s %31s %511s %511s", f0, f1, f2, mroot, mp) == 5) {
+                snprintf(root, sizeof(root), "%s", mp);
+                size_t rlen = strlen(root);
+                while(rlen > 1 && root[rlen - 1] == '/') {root[--rlen] = '\0';}
+                break;
+            }
+        }
+        fclose(fs);
+    }
+
     long long min_free = -1;
-    for(std::string p = cg;;) {
-        const std::string d = root + p;
+    char fpath[1100];
+    for(;;) {
         double mx = -1.0, cur = -1.0, inact = 0.0;
-        if((fs = fopen((d + (v2 ? "/memory.max" : "/memory.limit_in_bytes")).c_str(), "r"))) {
-            if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);}
+        snprintf(fpath, sizeof(fpath), "%s%s/%s", root, p, v2 ? "memory.max" : "memory.limit_in_bytes");
+        if((fs = fopen(fpath, "r"))) {
+            if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3) != 0) {mx = atof(line);}
             fclose(fs);
         }
         if(mx >= 1e18) {mx = -1.0;}
-        if(mx > 0.0 && (fs = fopen((d + (v2 ? "/memory.current" : "/memory.usage_in_bytes")).c_str(), "r"))) {
-            if(fgets(line, sizeof(line), fs)) {cur = atof(line);}
-            fclose(fs);
-        }
-        const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
-        const size_t il = strlen(ik);
-        if(mx > 0.0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {
-            while(fgets(line, sizeof(line), fs)) {
-                if(!strncmp(line, ik, il)) {inact = atof(line + il);}
+        if(mx >= 0.0) {
+            snprintf(fpath, sizeof(fpath), "%s%s/%s", root, p, v2 ? "memory.current" : "memory.usage_in_bytes");
+            if((fs = fopen(fpath, "r"))) {
+                if(fgets(line, sizeof(line), fs)) {cur = atof(line);}
+                fclose(fs);
             }
-            fclose(fs);
+            const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
+            const size_t il = strlen(ik);
+            snprintf(fpath, sizeof(fpath), "%s%s/memory.stat", root, p);
+            if((fs = fopen(fpath, "r"))) {
+                while(fgets(line, sizeof(line), fs)) {
+                    if(strncmp(line, ik, il) == 0) {inact = atof(line + il);}
+                }
+                fclose(fs);
+            }
+            if(cur >= 0.0) {
+                const double rem = mx - cur + inact;
+                const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
+                if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
+            }
         }
-        if(mx > 0.0 && cur >= 0.0) {
-            const double rem = mx - cur + inact;
-            const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
-            if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
-        }
-        const size_t sl = p.rfind('/');
-        if(p.empty() || sl == std::string::npos) {break;}
-        p = p.substr(0, sl);
+        char *sl = strrchr(p, '/');
+        if(p[0] == '\0' || !sl) {break;}
+        *sl = '\0';
     }
     return min_free;
 }
 
-/* Rank-local physical + strict-overcommit + cgroup headroom check against an already-summed node_bytes. */
 int gizmo_node_physical_headroom_ok(long long node_bytes)
 {
     long long avail_kb = 0, commit_headroom_kb = 0;

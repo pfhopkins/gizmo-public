@@ -913,12 +913,13 @@ static const std::string g_let_install_recover_lbl("let_install_err_recover");
  * Persistent device staging slot for LET install.
  *
  * - On discrete-HBM GPUs (!GPU_TREE_PASSES_ON_DEVICE): gpu_let_install_soa_enqueue()
- *   batches wire + block metadata + sentinel uploads through GIZMO's existing SSOT
- *   pinned staging ring (gizmo_gpu_copy_to_device_staged_batch, zero extra pinned
- *   memory) into a persistent <= 64 MiB HBM slot, then decodes foreign SoA fields
- *   directly in HBM via let_install_soa_blocks (eliminating CPU->HBM xGMI page faults
- *   during treewalk). Windows > 64 MiB are chunked along block boundaries through
- *   cached host DDR4.
+ *   synchronously uploads wire + block metadata + sentinel into a persistent <= 64 MiB
+ *   HBM slot (using GIZMO's SSOT double-buffered pinned staging ring for >= 1 MiB
+ *   transfers, or single-stream direct copies behind one fence for < 1 MiB transfers),
+ *   then decodes foreign SoA fields directly in HBM via let_install_soa_blocks before
+ *   returning (eliminating CPU->HBM xGMI page faults during treewalk and avoiding
+ *   concurrent KFD/HMM SVM lock contention with host AoS decode). Windows > 64 MiB
+ *   are chunked along block boundaries through cached host DDR4.
  * - On unified/device-AoS GPUs (GPU_TREE_PASSES_ON_DEVICE=1): gpu_let_install_blocks()
  *   reuses the same persistent device slot synchronously to avoid per-window alloc/free.
  * - Released explicitly by gpu_let_install_ring_release() BEFORE Kokkos::finalize().
@@ -926,30 +927,28 @@ static const std::string g_let_install_recover_lbl("let_install_err_recover");
 namespace {
 
 static constexpr size_t GIZMO_LET_RING_SLOT_WIRE_CAP = 64ULL * 1024ULL * 1024ULL;
-static const std::string g_let_ring_fence_lbl("let_install_soa_ring");
-static const std::string g_let_ring_recover_lbl("let_install_soa_ring_recover");
+static constexpr size_t GIZMO_LET_STAGED_MIN_BYTES   = 1ULL  * 1024ULL * 1024ULL;
+static const std::string g_let_ring_fence_lbl("let_install_soa_slot");
+static const std::string g_let_ring_recover_lbl("let_install_soa_slot_recover");
 
 struct LetDevRingSlot {
-    unsigned char            *dev_wire         = nullptr;
-    size_t                    dev_wire_cap     = 0;
-    unsigned char            *host_wire        = nullptr;   /* cached host DDR4 staging, used ONLY when win_bytes > cap */
-    size_t                    host_wire_cap    = 0;
+    unsigned char            *dev_wire      = nullptr;
+    size_t                    dev_wire_cap  = 0;
+    unsigned char            *host_wire     = nullptr;   /* cached host DDR4 staging, used ONLY when win_bytes > cap */
+    size_t                    host_wire_cap = 0;
 
-    struct let_install_block *dev_blk          = nullptr;
-    size_t                    dev_blk_cap      = 0;
-    struct let_install_block *host_blk         = nullptr;   /* cached host DDR4 staging, used ONLY when win_bytes > cap */
-    size_t                    host_blk_cap     = 0;
+    struct let_install_block *dev_blk       = nullptr;
+    size_t                    dev_blk_cap   = 0;
+    struct let_install_block *host_blk      = nullptr;   /* cached host DDR4 staging, used ONLY when win_bytes > cap */
+    size_t                    host_blk_cap  = 0;
 
-    long long                *dev_bad          = nullptr;
-
-    int                       in_flight        = 0;
-    int                       sync_borrowed    = 0;
-    long long                 nblocks_launched = 0;
+    long long                *dev_bad       = nullptr;
+    int                       in_flight     = 0;         /* kept 0 when idle; guards sync_borrowed check */
+    int                       sync_borrowed = 0;
 };
 
 struct LetDevRingState {
     LetDevRingSlot slot[1];
-    int            any_in_flight = 0;
     int            acquiring = 0;
     int            closed = 0;
 };
@@ -965,70 +964,9 @@ static void let_ring_free_slot_bufs_unfenced(LetDevRingSlot &s)
     if(s.host_blk)  {free(s.host_blk);  s.host_blk  = nullptr; s.host_blk_cap  = 0;}
     s.in_flight = 0;
     s.sync_borrowed = 0;
-    s.nblocks_launched = 0;
 }
 
-/* Fence and validate the in-flight slot. Returns 0 on success, -3 on failure. */
-static int let_ring_wait_slot(int idx)
-{
-    LetDevRingSlot &s = g_let_ring.slot[idx];
-    if(!s.in_flight) {return 0;}
-    long long bad_val = s.nblocks_launched;
-    try {
-        Kokkos::DefaultExecutionSpace exec;
-        if(s.dev_bad) {
-            Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad(&bad_val);
-            Kokkos::View<const long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad(s.dev_bad);
-            Kokkos::deep_copy(exec, h_bad, d_bad);
-        }
-        exec.fence(g_let_ring_fence_lbl);
-    } catch(const std::exception &e) {
-        try { Kokkos::fence(g_let_ring_recover_lbl); }
-        catch(const std::exception &re) {
-            char fmsg[256];
-            snprintf(fmsg, sizeof(fmsg), "gpu_let_install_soa_finish: recovery fence failed: %s", re.what());
-            gizmo_fatal_hard_exit_reviewed(7712, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(7712, "gpu_let_install_soa_finish: recovery fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        s.in_flight = 0;
-        s.nblocks_launched = 0;
-        g_let_ring.any_in_flight = 0;
-        char emsg[256];
-        snprintf(emsg, sizeof(emsg), "gpu_let_install_soa_finish: stream fence failed: %s", e.what());
-        gizmo_request_controlled_stop(7712, emsg, __FILE__, __LINE__, __FUNCTION__);
-        return -3;
-    } catch(...) {
-        try { Kokkos::fence(g_let_ring_recover_lbl); }
-        catch(...) {
-            gizmo_fatal_hard_exit_reviewed(7712, "gpu_let_install_soa_finish: recovery fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        s.in_flight = 0;
-        s.nblocks_launched = 0;
-        g_let_ring.any_in_flight = 0;
-        gizmo_request_controlled_stop(7712, "gpu_let_install_soa_finish: stream fence failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return -3;
-    }
-    const long long n_launched = s.nblocks_launched;
-    s.in_flight = 0;
-    s.nblocks_launched = 0;
-    g_let_ring.any_in_flight = 0;
-    if(gizmo_gpu_check_last_error("let_install_soa_blocks", (int) n_launched) != 0) {
-        return -3;
-    }
-    if(bad_val < n_launched) {
-        gizmo_request_controlled_stop(7712, "gpu_let_install_soa_blocks: device wire decode/link failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return -3;
-    }
-    return 0;
-}
-
-/* Ensure ring slot `idx` holds at least wire_bytes and nblocks (plus dev_bad).
- * Caller must have already waited on slot `idx` if it was in_flight.
+/* Ensure slot `idx` holds at least wire_bytes and nblocks (plus dev_bad).
  * Returns 1 on success, 0 on decline (allocation unavailable), -3 if controlled stop requested. */
 static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int need_host_stage)
 {
@@ -1120,14 +1058,13 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 
 extern "C" int gpu_let_install_soa_finish(void)
 {
-    if(!g_let_ring.any_in_flight) {return 0;}
-    return let_ring_wait_slot(0);
+    /* gpu_let_install_soa_enqueue() now completes synchronously before returning; kept as a no-op for API stability. */
+    return 0;
 }
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
-    if(g_let_ring.acquiring || g_let_ring.any_in_flight ||
-       g_let_ring.slot[0].in_flight || g_let_ring.slot[0].sync_borrowed) {
+    if(g_let_ring.acquiring || g_let_ring.slot[0].in_flight || g_let_ring.slot[0].sync_borrowed) {
         return 0;
     }
     const bool any_alloc =
@@ -1145,10 +1082,8 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
 
 extern "C" void gpu_let_install_ring_release(void)
 {
-    (void) gpu_let_install_soa_finish();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
-    g_let_ring.any_in_flight = 0;
 }
 
 extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
@@ -1168,8 +1103,8 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
     }
 
     /* Validate all blocks (kinds_off already includes j0). Windows <= 64 MiB upload directly
-     * through GIZMO's SSOT double-buffered pinned staging ring (gizmo_gpu_copy_to_device_staged_batch);
-     * giant > 64 MiB windows partition into cached host DDR4 chunks along block boundaries. */
+     * (>= 1 MiB via GIZMO's pinned staging ring; < 1 MiB via single-stream direct copies behind
+     * one fence); giant > 64 MiB windows chunk along block boundaries through cached host DDR4. */
     const int direct_window = (win_bytes <= GIZMO_LET_RING_SLOT_WIRE_CAP) ? 1 : 0;
     struct ChunkSpan { int b0, b1; size_t bytes; };
     std::vector<ChunkSpan> chunks;
@@ -1222,11 +1157,8 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
 
     const int need_host_stage = direct_window ? 0 : 1;
 
-    /* Drain slot 0 if needed and ensure it fits the largest chunk BEFORE writing any SoA slots,
-     * so any memory decline returns -2 cleanly with zero partial GPU writes. */
-    if(g_let_ring.slot[0].in_flight) {
-        if(let_ring_wait_slot(0) != 0) {return -3;}
-    }
+    /* Ensure slot 0 fits the largest chunk BEFORE writing any SoA slots, so any memory decline
+     * returns -2 cleanly with zero partial GPU writes. */
     const int rc_s0 = let_ring_ensure_slot(0, max_chunk_bytes, max_chunk_blks, need_host_stage);
     if(rc_s0 == -3) {return -3;}
     if(rc_s0 == 0)  {return -2;}
@@ -1235,14 +1167,17 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
     const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes;
     const struct gpu_gravity_tree_soa_t mirror = *soa;
     LetDevRingSlot &sl = g_let_ring.slot[0];
+    struct BusyGuard {
+        int &flag;
+        explicit BusyGuard(int &f) : flag(f) {flag = 1;}
+        ~BusyGuard() {flag = 0;}
+    } busy_guard(sl.in_flight);
 
+    Kokkos::DefaultExecutionSpace exec;
     for(size_t ci = 0; ci < chunks.size(); ci++) {
         const ChunkSpan &ch = chunks[ci];
         const int n_c = ch.b1 - ch.b0;
         const size_t cbytes = ch.bytes;
-        if(sl.in_flight) {
-            if(let_ring_wait_slot(0) != 0) {return -3;}
-        }
 
         const unsigned char *src_wire = win_buf;
         const struct let_install_block *src_blk = blocks_host;
@@ -1270,18 +1205,37 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
         }
 
         const long long bad_init = (long long) n_c;
-        const struct gizmo_gpu_copy_region regs[3] = {
-            { sl.dev_wire, src_wire, cbytes },
-            { sl.dev_blk,  src_blk,  (size_t) n_c * sizeof(struct let_install_block) },
-            { sl.dev_bad,  &bad_init, sizeof(long long) }
-        };
-        if(!gizmo_gpu_copy_to_device_staged_batch(regs, 3)) {return -3;}
+        const size_t blk_bytes = (size_t) n_c * sizeof(struct let_install_block);
+        const int use_staged_batch = (cbytes + blk_bytes + sizeof(long long) >= GIZMO_LET_STAGED_MIN_BYTES) ? 1 : 0;
+        if(use_staged_batch) {
+            const struct gizmo_gpu_copy_region regs[3] = {
+                { sl.dev_wire, src_wire,  cbytes },
+                { sl.dev_blk,  src_blk,   blk_bytes },
+                { sl.dev_bad,  &bad_init, sizeof(long long) }
+            };
+            if(!gizmo_gpu_copy_to_device_staged_batch(regs, 3)) {return -3;}
+        }
 
+        long long bad_val = bad_init;
         try {
+            if(!use_staged_batch) {
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw(sl.dev_wire, cbytes);
+                Kokkos::View<const unsigned char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw(src_wire, cbytes);
+                Kokkos::deep_copy(exec, dw, hw);
+
+                Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> db(sl.dev_blk, (size_t) n_c);
+                Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hb(src_blk, (size_t) n_c);
+                Kokkos::deep_copy(exec, db, hb);
+
+                Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad_in(sl.dev_bad);
+                Kokkos::View<const long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad_in(&bad_init);
+                Kokkos::deep_copy(exec, d_bad_in, h_bad_in);
+            }
+
             const unsigned char *buf = sl.dev_wire;
             const struct let_install_block *blk = sl.dev_blk;
             long long *bad = sl.dev_bad;
-            Kokkos::parallel_for("let_install_soa_blocks", Kokkos::TeamPolicy<>(n_c, Kokkos::AUTO),
+            Kokkos::parallel_for("let_install_soa_blocks", Kokkos::TeamPolicy<>(exec, n_c, Kokkos::AUTO),
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                 const struct let_install_block b = blk[team.league_rank()];
                 const unsigned char *kinds = buf + b.kinds_off;
@@ -1305,9 +1259,10 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
                 if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
             });
 
-            sl.in_flight = 1;
-            sl.nblocks_launched = (long long) n_c;
-            g_let_ring.any_in_flight = 1;
+            Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad(&bad_val);
+            Kokkos::View<const long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad(sl.dev_bad);
+            Kokkos::deep_copy(exec, h_bad, d_bad);
+            exec.fence(g_let_ring_fence_lbl);
         } catch(const std::exception &e) {
             try { Kokkos::fence(g_let_ring_recover_lbl); }
             catch(...) {
@@ -1325,6 +1280,14 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
                                                __FILE__, __LINE__, __FUNCTION__);
             }
             gizmo_request_controlled_stop(7712, "gpu_let_install_soa_enqueue: device copy/launch failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return -3;
+        }
+        if(gizmo_gpu_check_last_error("let_install_soa_blocks", n_c) != 0) {
+            return -3;
+        }
+        if(bad_val < bad_init) {
+            gizmo_request_controlled_stop(7712, "gpu_let_install_soa_blocks: device wire decode/link failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             return -3;
         }

@@ -4517,10 +4517,10 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 }
                 if(bad == -3) {return LET_UNPACK_INTERNAL;}
 #else
-                /* Discrete-HBM heterogeneous install: enqueue compact wire window onto the GPU SoA
-                 * ring (writing HBM soa_* at full HBM bandwidth with zero host-AoS xGMI traffic and
-                 * zero pinned-host staging copies for <= 64 MiB windows), then decode host-DDR4 AoS
-                 * concurrently on CPU OpenMP threads with mirror=NULL. */
+                /* Discrete-HBM heterogeneous install: install foreign SoA directly in HBM via the
+                 * persistent GPU staging slot (synchronous before host AoS decode so GPU and CPU
+                 * never contend on KFD/HMM SVM range locks, while keeping foreign SoA pages in HBM),
+                 * then decode host-DDR4 AoS on CPU OpenMP threads with mirror=NULL. */
                 int gpu_soa_enqueued = 0;
                 std::vector<struct let_install_block> dev_blocks_soa;
                 if(allow_async_soa && total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
@@ -4543,15 +4543,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                                                                        (int) dev_blocks_soa.size(),
                                                                        (integertime) All.Ti_Current, kind_sizes);
                         if(rc_soa == -3) {return LET_UNPACK_INTERNAL;}
-                        if(rc_soa == 0)
-                        {
-                            /* Drain the fast (~0.3 ms) GPU SoA install BEFORE host OpenMP decodes
-                             * hipMallocManaged Nodes_base/Extnodes_base so GPU and CPU never contend
-                             * on the same KFD/HMM SVM range lock, while keeping foreign SoA pages
-                             * resident in GPU HBM (-20% treewalk+treeimbal) and skipping host mirror writes. */
-                            if(gpu_let_install_soa_finish() != 0) {return LET_UNPACK_INTERNAL;}
-                            gpu_soa_enqueued = 1;
-                        }
+                        if(rc_soa == 0)  {gpu_soa_enqueued = 1;}
                     }
                     catch(const std::bad_alloc &)
                     {
@@ -4571,16 +4563,6 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     let_install_sink sink = {mirror};
 #endif
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-                    /* Drain any in-flight GPU SoA install before Pass 2 writes local topleaf
-                     * soa->nextnode[] entries from the host, guaranteeing safety even on GPU
-                     * platforms without concurrentManagedAccess (while still overlapping the
-                     * GPU SoA decode with the full host AoS OpenMP decode above). */
-                    if(gpu_soa_enqueued && gpu_let_install_soa_finish() != 0)
-                    {
-                        return LET_UNPACK_INTERNAL;
-                    }
-#endif
                 }
                 if(bad >= 0)
                 {

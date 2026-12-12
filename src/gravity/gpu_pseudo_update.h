@@ -56,18 +56,17 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
-/* Async SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
- * uploads <= 64 MiB windows directly from cached host DDR4 (or chunks > 64 MiB windows
- * along block boundaries across a 2-slot device ring), issues H2D + SoA-only decode/mirror
- * kernel on dedicated streams so host CPU threads can concurrently decode host AoS with
- * zero CPU->HBM xGMI writes.
+/* Synchronous SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
+ * uploads <= 64 MiB windows (>= 1 MiB via GIZMO's pinned staging ring; < 1 MiB via
+ * single-stream direct copies behind one fence; > 64 MiB chunked along block boundaries)
+ * into a persistent HBM slot and decodes foreign SoA fields directly in HBM before
+ * returning, avoiding CPU->HBM xGMI page faults during treewalk and avoiding concurrent
+ * HMM/SVM lock contention with host AoS decode.
  * Contract:
  *   - Unlike gpu_let_install_blocks() (where blocks[i].kinds_off is the sender's kind-array
  *     base), gpu_let_install_soa_enqueue() expects blocks[i].kinds_off to already include j0
  *     (i.e. offset of this block's first kind byte within win_buf).
- *   - Caller MUST keep win_buf and blocks alive and unmodified until gpu_let_install_soa_finish()
- *     completes for this window.
- * Returns 0 = enqueued cleanly, -2 = declined (nothing written; caller runs host SoA publish),
+ * Returns 0 = installed cleanly, -2 = declined (nothing written; caller runs host SoA publish),
  * -3 = device/decode failure (controlled stop requested; caller must not fall back). */
 int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
                                 const struct let_install_block *blocks, int nblocks,

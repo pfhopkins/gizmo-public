@@ -59,7 +59,7 @@ static int hbt_sf_err = 0;   /* first failure of this call (0: none) */
    not show: a batch job's limit can lie well below the node's free memory; -1 if unknown */
 static double hbt_node_free_bytes(void)
 {
-    double fr = -1; char line[4096]; std::string cg2, cg1; bool has2 = false, has1 = false; FILE *fs;
+    double fr = -1; FILE *fs;
     {
         long long avail_kb = 0, commit_kb = 0; int strict = 0;
         if(report_node_memory_headroom(&avail_kb, &commit_kb))
@@ -68,34 +68,8 @@ static double hbt_node_free_bytes(void)
             fr = 1024. * (double)((strict == 2 && commit_kb < avail_kb) ? commit_kb : avail_kb);
         }
     }
-    if((fs = fopen("/proc/self/cgroup", "r")))
-    {
-        while(fgets(line, sizeof(line), fs))
-        {
-            const char *c1 = strchr(line, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL; if(!c2) {continue;}
-            const std::string ctl(c1 + 1, c2 - c1 - 1);
-            if(!strncmp(line, "0::", 3)) {cg2 = c2 + 1; has2 = true;}
-            else if(("," + ctl + ",").find(",memory,") != std::string::npos) {cg1 = c2 + 1; has1 = true;}
-        }
-        fclose(fs);
-    }
-    if(!has2 && !has1) {return fr;}
-    const bool v2 = has2 && !has1;   /* hybrid hosts: the memory controller is in v1 */
-    std::string cg = v2 ? cg2 : cg1; const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
-    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
-    for(std::string p = cg;;)
-    {
-        const std::string d = root + p; double mx = -1, cur = -1, inact = 0;
-        if((fs = fopen((d + (v2 ? "/memory.max" : "/memory.limit_in_bytes")).c_str(), "r"))) {if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);} fclose(fs);}
-        if(mx >= 1e18) {mx = -1;}   /* v1 without a limit */
-        if(mx > 0 && (fs = fopen((d + (v2 ? "/memory.current" : "/memory.usage_in_bytes")).c_str(), "r"))) {if(fgets(line, sizeof(line), fs)) {cur = atof(line);} fclose(fs);}
-        const char *ik = v2 ? "inactive_file " : "total_inactive_file "; const size_t il = strlen(ik);
-        if(mx > 0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, ik, il)) {inact = atof(line + il);}} fclose(fs);}
-        if(mx > 0 && cur >= 0) {const double r = mx - cur + inact; if(fr < 0 || r < fr) {fr = r;}}
-        const size_t sl = p.rfind('/');
-        if(p.empty() || sl == std::string::npos) {break;}
-        p = p.substr(0, sl);
-    }
+    const long long cg = gizmo_cgroup_headroom_bytes();
+    if(cg >= 0 && (fr < 0 || (double) cg < fr)) {fr = (double) cg;}
     return fr;
 }
 
