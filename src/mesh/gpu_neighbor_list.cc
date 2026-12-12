@@ -3306,6 +3306,197 @@ void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_de
     Kokkos::deep_copy(h, d);
 }
 
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out)
+{
+    if(!out) {return;}
+    if(out->offsets) {std::free(out->offsets); out->offsets = NULL;}
+    if(out->cands)   {std::free(out->cands);   out->cands   = NULL;}
+    out->total_cands = 0;
+}
+
+int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
+                                  const struct particle_data *P_shared,
+                                  const struct gas_cell_data *CellP_shared,
+                                  int local_count,
+                                  const double *src_pos_host,
+                                  const double *src_radii_host,
+                                  int num_src,
+                                  double uion,
+                                  gpu_hii_filtered_cands_t *out)
+{
+    if(!out) {return 0;}
+    out->offsets = NULL;
+    out->cands = NULL;
+    out->total_cands = 0;
+
+    constexpr bool has_device_backend =
+        !std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value;
+    if(!has_device_backend || !gnl || !gnl->offsets || !gnl->neighbors ||
+       !P_shared || !CellP_shared || !src_pos_host || !src_radii_host ||
+       num_src <= 0 || gnl->total_pairs < 4096) {
+        return 0;
+    }
+
+    const size_t est_dev_bytes = (size_t)num_src * (4 * sizeof(double) + 2 * sizeof(int64_t)) +
+                                 (size_t)gnl->total_pairs * sizeof(int);
+    if(!gizmo_device_has_room(est_dev_bytes, 0.5)) {return 0;}
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    int64_t *out_offsets = NULL;
+    int     *out_cands   = NULL;
+    try {
+        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_pos("hii_src_pos", (size_t)num_src * 3);
+        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_r2("hii_src_r2", (size_t)num_src);
+        {
+            Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_pos(src_pos_host, (size_t)num_src * 3);
+            Kokkos::deep_copy(d_src_pos, h_pos);
+
+            std::vector<double> r2_host((size_t)num_src);
+            for(int aa = 0; aa < num_src; aa++) {
+                const double r = src_radii_host[aa];
+                r2_host[(size_t)aa] = r * r * (1.0 + 1.0e-12); /* conservative FMA margin; host checks exact r^2 */
+            }
+            Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_r2(r2_host.data(), (size_t)num_src);
+            Kokkos::deep_copy(d_src_r2, h_r2);
+        }
+
+        const int64_t *d_offsets = gnl->offsets;
+        const int     *d_neighbors = gnl->neighbors;
+        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_counts("hii_counts", (size_t)num_src);
+
+        using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+        using MemberType = typename TeamPolicy::member_type;
+
+        Kokkos::parallel_for("hii_filter_count", TeamPolicy(num_src, Kokkos::AUTO()),
+            KOKKOS_LAMBDA(const MemberType &team) {
+                const int aa = team.league_rank();
+                const int64_t nl_start = d_offsets[aa];
+                const int64_t nl_end   = d_offsets[aa + 1];
+                const int nl_n = (int)(nl_end - nl_start);
+                if(nl_n <= 0) {
+                    if(team.team_rank() == 0) {d_counts(aa) = 0;}
+                    return;
+                }
+                const double sx = d_src_pos((size_t)aa * 3 + 0);
+                const double sy = d_src_pos((size_t)aa * 3 + 1);
+                const double sz = d_src_pos((size_t)aa * 3 + 2);
+                const double rmax2_tol = d_src_r2(aa);
+
+                int row_count = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, nl_n),
+                    [&](const int idx, int &lcount) {
+                        const int j = d_neighbors[nl_start + idx];
+                        if(j < 0 || j >= local_count) {return;}
+                        if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P_shared, CellP_shared)) {return;}
+                        double dx = sx - P_shared[j].Pos[0];
+                        double dy = sy - P_shared[j].Pos[1];
+                        double dz = sz - P_shared[j].Pos[2];
+                        NEAREST_XYZ(dx, dy, dz, 1);
+                        const double r2 = dx * dx + dy * dy + dz * dz;
+                        if(r2 <= rmax2_tol) {lcount += 1;}
+                    }, row_count);
+                if(team.team_rank() == 0) {d_counts(aa) = (int64_t)row_count;}
+            });
+
+        auto h_counts = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_counts);
+
+        out_offsets = (int64_t *)std::malloc((size_t)(num_src + 1) * sizeof(int64_t));
+        if(!out_offsets) {return 0;}
+        int64_t running = 0;
+        for(int aa = 0; aa < num_src; aa++) {
+            out_offsets[aa] = running;
+            running += h_counts(aa);
+        }
+        out_offsets[num_src] = running;
+
+        if(running <= 0) {
+            out->offsets = out_offsets;
+            out->cands = NULL;
+            out->total_cands = 0;
+            return 1;
+        }
+
+        out_cands = (int *)std::malloc((size_t)running * sizeof(int));
+        if(!out_cands) {
+            std::free(out_offsets);
+            return 0;
+        }
+
+        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_offsets("hii_out_offsets", (size_t)(num_src + 1));
+        {
+            Kokkos::View<const int64_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_off(out_offsets, (size_t)(num_src + 1));
+            Kokkos::deep_copy(d_out_offsets, h_off);
+        }
+        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_cands("hii_out_cands", (size_t)running);
+
+        Kokkos::parallel_for("hii_filter_compact", TeamPolicy(num_src, Kokkos::AUTO()),
+            KOKKOS_LAMBDA(const MemberType &team) {
+                const int aa = team.league_rank();
+                const int64_t out_base = d_out_offsets(aa);
+                const int64_t out_end  = d_out_offsets(aa + 1);
+                const int out_n = (int)(out_end - out_base);
+                if(out_n <= 0) {return;}
+
+                const int64_t nl_start = d_offsets[aa];
+                const int64_t nl_end   = d_offsets[aa + 1];
+                const int nl_n = (int)(nl_end - nl_start);
+                if(out_n == nl_n) {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nl_n),
+                        [&](const int idx) {
+                            d_out_cands(out_base + idx) = d_neighbors[nl_start + idx];
+                        });
+                    return;
+                }
+
+                const double sx = d_src_pos((size_t)aa * 3 + 0);
+                const double sy = d_src_pos((size_t)aa * 3 + 1);
+                const double sz = d_src_pos((size_t)aa * 3 + 2);
+                const double rmax2_tol = d_src_r2(aa);
+
+                Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, nl_n),
+                    [&](const int idx, int &update, const bool final_pass) {
+                        const int j = d_neighbors[nl_start + idx];
+                        int keep = 0;
+                        if(j >= 0 && j < local_count &&
+                           hii_cell_is_eligible_and_un_ionized_impl(j, uion, P_shared, CellP_shared)) {
+                            double dx = sx - P_shared[j].Pos[0];
+                            double dy = sy - P_shared[j].Pos[1];
+                            double dz = sz - P_shared[j].Pos[2];
+                            NEAREST_XYZ(dx, dy, dz, 1);
+                            const double r2 = dx * dx + dy * dy + dz * dz;
+                            if(r2 <= rmax2_tol) {keep = 1;}
+                        }
+                        if(final_pass && keep) {
+                            d_out_cands(out_base + update) = j;
+                        }
+                        update += keep;
+                    });
+            });
+
+        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            h_out(out_cands, (size_t)running);
+        Kokkos::deep_copy(h_out, d_out_cands);
+
+        out->offsets = out_offsets;
+        out->cands = out_cands;
+        out->total_cands = running;
+        return 1;
+    } catch(const std::exception &) {
+        if(out_cands) {std::free(out_cands);}
+        if(out_offsets) {std::free(out_offsets);}
+        out->offsets = NULL;
+        out->cands = NULL;
+        out->total_cands = 0;
+        return 0;
+    }
+}
+#endif
+
 
 /* Build a symmetric neighbor list on GPU and return it in the mymalloc-based
    neighbor_list_t format expected by gradient/hydro (declared in gpu_neighbor_list.h).

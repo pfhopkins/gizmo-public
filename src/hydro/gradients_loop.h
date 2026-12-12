@@ -918,6 +918,7 @@ struct GradientsIterSpec
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
     static constexpr bool           mode_a_hbm_ro_mirror       = true;
+    static constexpr ModeAHbmMirrorPatch mode_a_hbm_mirror_patch = ModeAHbmMirrorPatch::MhdCgIter;
     /* apply_active_writeback writes only passer[i].FaceDotB (+ passer[i].PhiGrad),
      * disjoint from every CellP[j] field read by gradient_iter_accumulate_neighbor. */
     static constexpr bool           mode_a_chunked_active_staging = true;

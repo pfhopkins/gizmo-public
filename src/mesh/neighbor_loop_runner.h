@@ -547,6 +547,12 @@ inline constexpr bool nlr_spec_modeb_allow_self_overlap_v =
  * managed placement), run_mode_a may stage the live gas slices of P[] and CellP[]
  * into device HBM for the duration of the pair kernel while keeping ctx.P_write
  * bound to canonical P[] for any side-channel particle writes (e.g. wakeup). */
+enum class ModeAHbmMirrorPatch : int {
+    Full           = 0,  /* refresh both P[] and CellP[] slices into HBM */
+    MhdCgIter      = 1,  /* reuse P[] and CellP[] in HBM; patch only MHD-CG between-iter fields */
+    KeepPCopyCellP = 2,  /* reuse P[] in HBM (unchanged since grad_iter=0); stream CellP[] only */
+};
+
 template <typename Spec, typename = void>
 struct nlr_spec_mode_a_hbm_ro_mirror : std::false_type {};
 
@@ -557,6 +563,20 @@ struct nlr_spec_mode_a_hbm_ro_mirror<
 template <typename Spec>
 inline constexpr bool nlr_spec_mode_a_hbm_ro_mirror_v =
     nlr_spec_mode_a_hbm_ro_mirror<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_hbm_mirror_patch {
+    static constexpr ModeAHbmMirrorPatch value = ModeAHbmMirrorPatch::Full;
+};
+
+template <typename Spec>
+struct nlr_spec_mode_a_hbm_mirror_patch<Spec, std::void_t<decltype(Spec::mode_a_hbm_mirror_patch)>> {
+    static constexpr ModeAHbmMirrorPatch value = Spec::mode_a_hbm_mirror_patch;
+};
+
+template <typename Spec>
+inline constexpr ModeAHbmMirrorPatch nlr_spec_mode_a_hbm_mirror_patch_v =
+    nlr_spec_mode_a_hbm_mirror_patch<Spec>::value;
 
 /* ============================================================================
  * ModeAPairAssignment — how a Mode-A pair kernel divides one CSR row.

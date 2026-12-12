@@ -780,24 +780,27 @@ void do_turb_driving_step_second_half(void) {turb_driving_energy_half_kick(1);}
 void log_turb_temp(void)
 {
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
-    int i; double dudt_drive = 0, dudt_diss = 0, mass = 0, ekin = 0, ethermal = 0;
-    for(i = 0; i < NumPart; i++)
+    double dudt_drive = 0, dudt_diss = 0, mass = 0, ekin = 0, ethermal = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:dudt_drive,dudt_diss,mass,ekin,ethermal) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)N_gas))
+#endif
+    for(int i = 0; i < N_gas; i++)
     {
         if(P[i].Type == 0)
         {
-            dudt_drive += P[i].Mass * CellP[i].DuDt_drive;
-            dudt_diss += P[i].Mass * CellP[i].DuDt_diss;
-            ekin += 0.5 * P[i].Mass * P[i].Vel.norm_sq();
-            ethermal += P[i].Mass * CellP[i].InternalEnergy;
-            mass += P[i].Mass;
+            const double mi = P[i].Mass;
+            dudt_drive += mi * CellP[i].DuDt_drive;
+            dudt_diss += mi * CellP[i].DuDt_diss;
+            ekin += 0.5 * mi * P[i].Vel.norm_sq();
+            ethermal += mi * CellP[i].InternalEnergy;
+            mass += mi;
         }
     }
-    double glob_mass, glob_dudt_drive, glob_dudt_diss, glob_ekin, glob_ethermal;
-    MPI_Allreduce(&mass, &glob_mass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&dudt_drive, &glob_dudt_drive, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&dudt_diss, &glob_dudt_diss, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&ekin, &glob_ekin, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&ethermal, &glob_ethermal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double loc_stats[5] = {mass, dudt_drive, dudt_diss, ekin, ethermal};
+    double glob_stats[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(loc_stats, glob_stats, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const double glob_mass = glob_stats[0], glob_dudt_drive = glob_stats[1], glob_dudt_diss = glob_stats[2],
+                 glob_ekin = glob_stats[3], glob_ethermal = glob_stats[4];
     double mach = sqrt(2.*glob_ekin / (GAMMA_DEFAULT*(GAMMA_DEFAULT-1)*glob_ethermal));
     
     if(ThisTask == 0)

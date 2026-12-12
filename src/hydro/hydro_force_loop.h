@@ -165,8 +165,11 @@ struct HydroForceSpec
     static constexpr bool           uses_ghost_write_detector  = true;
 #if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
     /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
-     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage. */
-    static constexpr bool           mode_a_hbm_ro_mirror       = true;
+     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage.
+     * P[] fields read by HydroForceSpec are unchanged since grad_iter=0, so reuse
+     * the corridor's HBM P[] slice when its freshness tuple matches and stream CellP[] only. */
+    static constexpr bool                mode_a_hbm_ro_mirror    = true;
+    static constexpr ModeAHbmMirrorPatch mode_a_hbm_mirror_patch = ModeAHbmMirrorPatch::KeepPCopyCellP;
 #endif
 
     /* Broad active predicate matching the legacy GPU walker's row source

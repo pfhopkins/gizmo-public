@@ -2247,6 +2247,35 @@ static size_t                g_nlr_hbm_mirror_cap_p  = 0;
 static size_t                g_nlr_hbm_mirror_cap_c  = 0;
 static int                   g_nlr_hbm_mirror_in_use = 0;
 
+static struct NlrHbmMirrorMeta {
+    bool                        valid             = false;
+    unsigned long long          provenance_epoch  = 0;
+    uint64_t                    drift_counter     = 0;
+    int                         num_local         = 0;
+    int                         n_local_gas       = 0;
+    int                         num_total         = 0;
+    const struct particle_data *host_p            = nullptr;
+    const struct gas_cell_data *host_c            = nullptr;
+    bool                        copied_contiguous = false;
+} g_nlr_hbm_mirror_meta;
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+struct NlrHbmPatchMhdCgIterFunctor {
+    struct gas_cell_data       *dst;
+    const struct gas_cell_data *src;
+    int                         n_local_gas;
+    int                         num_local;
+    KOKKOS_INLINE_FUNCTION void operator()(const int k) const {
+        const int idx = (k < n_local_gas) ? k : (num_local + (k - n_local_gas));
+        dst[idx].Gradients.B = src[idx].Gradients.B;
+        dst[idx].FlagForConstrainedGradients = src[idx].FlagForConstrainedGradients;
+#if defined(DIVBCLEANING_DEDNER) && defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+        dst[idx].Gradients.Phi = src[idx].Gradients.Phi;
+#endif
+    }
+};
+#endif
+
 template <size_t ChunkBytes>
 struct NlrHbmStreamCopyFunctor {
     unsigned char       *dst;
@@ -2303,6 +2332,7 @@ extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
     if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
     g_nlr_hbm_mirror_cap_p = 0;
     g_nlr_hbm_mirror_cap_c = 0;
+    g_nlr_hbm_mirror_meta  = NlrHbmMirrorMeta{};
     return 1;
 }
 
@@ -2972,6 +3002,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             const size_t bytes_c = (size_t)args.num_total * sizeof(struct gas_cell_data);
             const size_t need_bytes = bytes_p + bytes_c;
             const bool in_corridor = (gizmo_hydro_corridor_get_mode() != GizmoHydroCorridorMode::UNSET);
+            const unsigned long long prov_epoch = ghost_provenance_epoch();
             const bool reuse_cached = in_corridor && (g_nlr_hbm_mirror_in_use == 0) &&
                 g_nlr_hbm_mirror_p != nullptr && g_nlr_hbm_mirror_c != nullptr &&
                 g_nlr_hbm_mirror_cap_p >= bytes_p && g_nlr_hbm_mirror_cap_c >= bytes_c;
@@ -2981,13 +3012,18 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                gnl.total_pairs >= (int64_t)n_gas_copy * NLR_HBM_MIRROR_MIN_PAIRS_PER_COPY) {
                 /* If non-gas hole [n_local_gas, num_local) is <=10% of gas+ghost,
                  * stream [0, num_total) contiguously (skips 2 reductions & avoids
-                 * hole aborts); otherwise validate no active/neighbor falls in the hole. */
+                 * hole aborts); otherwise validate no active/neighbor falls in the hole
+                 * unless using the bounds-checked gas-only corridor external CSR. */
                 const bool copy_contiguous = (n_local_gas >= num_local) ||
                     ((n_ghost > 0 || args.num_total <= All.MaxPartGas) &&
                      ((long long)(num_local - n_local_gas) * 10LL <= n_gas_copy));
+                const bool corridor_gas_csr = in_corridor && gnl_borrowed &&
+                    (Spec::neighbor_type_mask == (1u << 0)) &&
+                    (args.external_csr != nullptr) &&
+                    (args.external_csr == gizmo_hydro_corridor_external_csr());
                 int hole_hit = 0;
                 try {
-                    if(!copy_contiguous) {
+                    if(!copy_contiguous && !corridor_gas_csr) {
                         const int lo = n_local_gas, hi = num_local, ntot = args.num_total;
                         int act_hit = 0, ngb_hit = 0;
                         Kokkos::parallel_reduce("nlr_hbm_check_act", Kokkos::RangePolicy<>(0, N),
@@ -3027,6 +3063,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                                         g_nlr_hbm_mirror_c     = c_dev;
                                         g_nlr_hbm_mirror_cap_p = bytes_p;
                                         g_nlr_hbm_mirror_cap_c = bytes_c;
+                                        g_nlr_hbm_mirror_meta  = NlrHbmMirrorMeta{};
                                     } else {
                                         own_here = true;
                                     }
@@ -3044,17 +3081,60 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                             _nlr_hbm_mirror_guard.d_P_hbm     = p_dev;
                             _nlr_hbm_mirror_guard.d_CellP_hbm = c_dev;
                             _nlr_hbm_mirror_guard.owns_alloc  = own_here;
-                            if(copy_contiguous) {
-                                nlr_stream_copy_hbm(p_dev, P_gpu, bytes_p);
-                                nlr_stream_copy_hbm(c_dev, CellP_gpu, bytes_c);
-                            } else {
-                                if(n_local_gas > 0) {
-                                    nlr_stream_copy_hbm(p_dev, P_gpu, (size_t)n_local_gas * sizeof(struct particle_data));
-                                    nlr_stream_copy_hbm(c_dev, CellP_gpu, (size_t)n_local_gas * sizeof(struct gas_cell_data));
+                            const bool meta_fresh = reuse_cached &&
+                                g_nlr_hbm_mirror_meta.valid &&
+                                g_nlr_hbm_mirror_meta.provenance_epoch == prov_epoch &&
+                                g_nlr_hbm_mirror_meta.drift_counter == g_global_drift_counter &&
+                                g_nlr_hbm_mirror_meta.num_local == num_local &&
+                                g_nlr_hbm_mirror_meta.n_local_gas == n_local_gas &&
+                                g_nlr_hbm_mirror_meta.num_total == args.num_total &&
+                                g_nlr_hbm_mirror_meta.host_p == P_gpu &&
+                                g_nlr_hbm_mirror_meta.host_c == CellP_gpu &&
+                                (!copy_contiguous || g_nlr_hbm_mirror_meta.copied_contiguous);
+                            constexpr ModeAHbmMirrorPatch patch_mode = nlr_spec_mode_a_hbm_mirror_patch_v<Spec>;
+                            if(meta_fresh && patch_mode == ModeAHbmMirrorPatch::MhdCgIter) {
+#ifdef MHD_CONSTRAINED_GRADIENT
+                                if(n_gas_copy > 0) {
+                                    Kokkos::parallel_for("nlr_hbm_patch_mhd_cg_iter",
+                                        Kokkos::RangePolicy<int>(0, (int)n_gas_copy),
+                                        NlrHbmPatchMhdCgIterFunctor{c_dev, CellP_gpu, n_local_gas, num_local});
                                 }
-                                if(n_ghost > 0) {
-                                    nlr_stream_copy_hbm(p_dev + num_local, P_gpu + num_local, (size_t)n_ghost * sizeof(struct particle_data));
-                                    nlr_stream_copy_hbm(c_dev + num_local, CellP_gpu + num_local, (size_t)n_ghost * sizeof(struct gas_cell_data));
+#endif
+                            } else if(meta_fresh && patch_mode == ModeAHbmMirrorPatch::KeepPCopyCellP) {
+                                if(copy_contiguous) {
+                                    nlr_stream_copy_hbm(c_dev, CellP_gpu, bytes_c);
+                                } else {
+                                    if(n_local_gas > 0) {
+                                        nlr_stream_copy_hbm(c_dev, CellP_gpu, (size_t)n_local_gas * sizeof(struct gas_cell_data));
+                                    }
+                                    if(n_ghost > 0) {
+                                        nlr_stream_copy_hbm(c_dev + num_local, CellP_gpu + num_local, (size_t)n_ghost * sizeof(struct gas_cell_data));
+                                    }
+                                }
+                            } else {
+                                if(copy_contiguous) {
+                                    nlr_stream_copy_hbm(p_dev, P_gpu, bytes_p);
+                                    nlr_stream_copy_hbm(c_dev, CellP_gpu, bytes_c);
+                                } else {
+                                    if(n_local_gas > 0) {
+                                        nlr_stream_copy_hbm(p_dev, P_gpu, (size_t)n_local_gas * sizeof(struct particle_data));
+                                        nlr_stream_copy_hbm(c_dev, CellP_gpu, (size_t)n_local_gas * sizeof(struct gas_cell_data));
+                                    }
+                                    if(n_ghost > 0) {
+                                        nlr_stream_copy_hbm(p_dev + num_local, P_gpu + num_local, (size_t)n_ghost * sizeof(struct particle_data));
+                                        nlr_stream_copy_hbm(c_dev + num_local, CellP_gpu + num_local, (size_t)n_ghost * sizeof(struct gas_cell_data));
+                                    }
+                                }
+                                if(!own_here) {
+                                    g_nlr_hbm_mirror_meta.valid             = true;
+                                    g_nlr_hbm_mirror_meta.provenance_epoch  = prov_epoch;
+                                    g_nlr_hbm_mirror_meta.drift_counter     = g_global_drift_counter;
+                                    g_nlr_hbm_mirror_meta.num_local         = num_local;
+                                    g_nlr_hbm_mirror_meta.n_local_gas       = n_local_gas;
+                                    g_nlr_hbm_mirror_meta.num_total         = args.num_total;
+                                    g_nlr_hbm_mirror_meta.host_p            = P_gpu;
+                                    g_nlr_hbm_mirror_meta.host_c            = CellP_gpu;
+                                    g_nlr_hbm_mirror_meta.copied_contiguous = copy_contiguous;
                                 }
                             }
                             ctx.P       = p_dev;
