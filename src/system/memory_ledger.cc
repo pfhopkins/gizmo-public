@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <errno.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
@@ -154,6 +155,7 @@ static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int
     for(;;) {
         const int fn = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "memory.max" : "memory.limit_in_bytes");
         if(fn < 0 || (size_t)fn >= sizeof(fpath)) {return -2;}
+        errno = 0;
         FILE *fs = fopen(fpath, "r");
         if(fs) {
             *resolved_out = 1;
@@ -192,6 +194,17 @@ static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int
                 const double rem = mx - cur + inact;
                 const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
                 if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
+            }
+        } else {
+            const int open_err = errno;
+            if(open_err != ENOENT) {return -2;}   /* unreadable limit (e.g. EACCES) must never fall back to a looser ancestor */
+            if(v2 && rel[0] == '\0') {
+                /* Cgroup v2 hierarchy root has no memory.max; confirm the mount itself is readable. */
+                const int cn = snprintf(fpath, sizeof(fpath), "%s/cgroup.controllers", mp);
+                if(cn < 0 || (size_t)cn >= sizeof(fpath)) {return -2;}
+                errno = 0;
+                if((fs = fopen(fpath, "r"))) {fclose(fs); *resolved_out = 1;}
+                else if(errno != ENOENT) {return -2;}
             }
         }
         if(rel[0] == '\0') {break;}
@@ -246,7 +259,23 @@ long long gizmo_cgroup_headroom_bytes(void)
         char mroot_raw[4096], mp_raw[4096], mroot[4096], mp[4096], sopts[4096];
         char fstype[64], msrc[256], f0[32], f1[32], f2[32];
         while(fgets(line, sizeof(line), fs)) {
-            if(!strchr(line, '\n') && !feof(fs)) {fclose(fs); return -2;}
+            if(!strchr(line, '\n') && !feof(fs)) {
+                /* Drain the rest of an overlong mountinfo line; only flag an error if it could be
+                 * a relevant cgroup mount (unrelated long overlay/NFS mount lines are skipped). */
+                int ch;
+                while((ch = fgetc(fs)) != '\n' && ch != EOF) {}
+                const char *sep_t = strstr(line, " - ");
+                if(!sep_t) {
+                    any_error = 1;
+                } else {
+                    char ft_t[64];
+                    if(sscanf(sep_t + 3, "%63s", ft_t) != 1
+                       || strcmp(ft_t, v2 ? "cgroup2" : "cgroup") == 0) {
+                        any_error = 1;
+                    }
+                }
+                continue;
+            }
             const char *sep = strstr(line, " - ");
             if(!sep) {continue;}
             if(sscanf(sep + 3, "%63s %255s %4095s", fstype, msrc, sopts) < 3) {continue;}

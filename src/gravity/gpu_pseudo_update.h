@@ -57,9 +57,9 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
 /* Synchronous SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
- * uploads <= 64 MiB windows (>= 1 MiB via GIZMO's pinned staging ring; < 1 MiB via
- * single-stream direct copies behind one fence; > 64 MiB chunked along block boundaries)
- * into a persistent HBM slot and decodes foreign SoA fields directly in HBM before
+ * uploads <= 64 MiB windows (via GIZMO's pinned staging ring when combined wire+block+status
+ * bytes >= gizmo_gpu_copy_staging_min_bytes(), or single-stream direct copies behind one fence
+ * below that cutoff; > 64 MiB chunked along block boundaries) into a persistent HBM slot and decodes foreign SoA fields directly in HBM before
  * returning, avoiding CPU->HBM xGMI page faults during treewalk and avoiding concurrent
  * HMM/SVM lock contention with host AoS decode.
  * Contract:

@@ -69,6 +69,7 @@ static double hbt_node_free_bytes(void)
         }
     }
     const long long cg = gizmo_cgroup_headroom_bytes();
+    if(cg == -2) {return 0.0;}   /* cgroup controller present but unreadable: decline optional replication safely */
     if(cg >= 0 && (fr < 0 || (double) cg < fr)) {fr = (double) cg;}
     return fr;
 }

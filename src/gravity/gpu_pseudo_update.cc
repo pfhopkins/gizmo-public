@@ -914,9 +914,9 @@ static const std::string g_let_install_recover_lbl("let_install_err_recover");
  *
  * - On discrete-HBM GPUs (!GPU_TREE_PASSES_ON_DEVICE): gpu_let_install_soa_enqueue()
  *   synchronously uploads wire + block metadata + sentinel into a persistent <= 64 MiB
- *   HBM slot (using GIZMO's SSOT double-buffered pinned staging ring for >= 1 MiB
- *   transfers, or single-stream direct copies behind one fence for < 1 MiB transfers),
- *   then decodes foreign SoA fields directly in HBM via let_install_soa_blocks before
+ *   HBM slot (using GIZMO's SSOT double-buffered pinned staging ring when combined
+ *   upload bytes >= gizmo_gpu_copy_staging_min_bytes(), or single-stream direct copies
+ *   behind one fence below that cutoff), then decodes foreign SoA fields directly in HBM via let_install_soa_blocks before
  *   returning (eliminating CPU->HBM xGMI page faults during treewalk and avoiding
  *   concurrent KFD/HMM SVM lock contention with host AoS decode). Windows > 64 MiB
  *   are chunked along block boundaries through cached host DDR4.
@@ -1096,8 +1096,9 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
     }
 
     /* Validate all blocks (kinds_off already includes j0). Windows <= 64 MiB upload directly
-     * (>= 1 MiB via GIZMO's pinned staging ring; < 1 MiB via single-stream direct copies behind
-     * one fence); giant > 64 MiB windows chunk along block boundaries through cached host DDR4. */
+     * (via GIZMO's pinned staging ring when combined wire+block+status bytes >=
+     * gizmo_gpu_copy_staging_min_bytes(), or single-stream direct copies behind one fence below
+     * that cutoff); giant > 64 MiB windows chunk along block boundaries through cached host DDR4. */
     const int direct_window = (win_bytes <= GIZMO_LET_RING_SLOT_WIRE_CAP) ? 1 : 0;
     struct ChunkSpan { int b0, b1; size_t bytes; };
     std::vector<ChunkSpan> chunks;
