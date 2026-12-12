@@ -56,26 +56,10 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
-/* Synchronous SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
- * uploads <= 64 MiB windows (selecting gizmo_gpu_copy_to_device_staged_batch(), which uses
- * the pinned staging ring when available, when combined wire+block+status bytes >=
- * gizmo_gpu_copy_staging_min_bytes(), or single-stream direct copies behind one fence below
- * that cutoff; > 64 MiB chunked along block boundaries) into a persistent HBM slot and decodes foreign SoA fields directly in HBM before
- * returning, avoiding CPU->HBM xGMI page faults during treewalk and avoiding concurrent
- * HMM/SVM lock contention with host AoS decode.
- * Contract:
- *   - Unlike gpu_let_install_blocks() (where blocks[i].kinds_off is the sender's kind-array
- *     base), gpu_let_install_soa_enqueue() expects blocks[i].kinds_off to already include j0
- *     (i.e. offset of this block's first kind byte within win_buf).
- * Returns 0 = installed cleanly, -2 = declined (nothing written; caller runs host SoA publish),
- * -3 = device/decode failure (controlled stop requested; caller must not fall back). */
-int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
-                                const struct let_install_block *blocks, int nblocks,
-                                integertime ti_build, struct let_wire_kind_sizes kind_sizes);
-/* Release persistent LET install slot buffers before Kokkos::finalize(). */
+/* Release persistent LET install slot buffers (used by gpu_let_install_blocks()) before Kokkos::finalize(). */
 void gpu_let_install_ring_release(void);
-/* OOM reclaim hook: frees persistent ring buffers only when no slot is in flight, acquiring,
- * or synchronously borrowed by gpu_let_install_blocks(). */
+/* OOM reclaim hook: frees persistent LET install slot buffers only when idle (not acquiring
+ * or synchronously borrowed by gpu_let_install_blocks()). */
 int gpu_let_install_ring_trim_if_idle(void);
 
 /* Mirror a single AoS field write into the corresponding SoA

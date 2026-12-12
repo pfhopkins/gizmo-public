@@ -657,6 +657,101 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     return 1;
 }
 
+extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign)
+{
+    if(n_foreign <= 0 || foreign_start < 0 || !soa_.center || MaxNodes < 0) {return;}
+    const long long start_slot = (long long) MaxNodes + (long long) foreign_start;
+    if(start_slot >= (long long) soa_capacity_) {return;}
+    long long count = (long long) n_foreign;
+    if(start_slot + count > (long long) soa_capacity_) {count = (long long) soa_capacity_ - start_slot;}
+    if(count <= 0) {return;}
+
+    void *ptrs[40];
+    size_t lens[40];
+    int nr = 0;
+    auto push_rng = [&](void *base, size_t elem_sz, long long elem_off, long long elem_cnt) {
+        if(!base || elem_cnt <= 0 || nr >= 40) {return;}
+        ptrs[nr] = (void *)((char *) base + (size_t) elem_off * elem_sz);
+        lens[nr] = (size_t) elem_cnt * elem_sz;
+        nr++;
+    };
+
+    push_rng(soa_.center,   sizeof(Vec3<MyFloat>),     start_slot, count);
+    push_rng(soa_.len,      sizeof(MyFloat),           start_slot, count);
+    push_rng(soa_.s,        sizeof(Vec3<MyGravFloat>), start_slot, count);
+    push_rng(soa_.mass,     sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.sibling,  sizeof(int),               start_slot, count);
+    push_rng(soa_.nextnode, sizeof(int),               start_slot, count);
+    push_rng(soa_.father,   sizeof(int),               start_slot, count);
+    push_rng(soa_.bitflags, sizeof(unsigned int),      start_slot, count);
+    push_rng(soa_.maxsoft,  sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.N_part,   sizeof(long),              start_slot, count);
+    push_rng(soa_.node_vs,  sizeof(Vec3<MyGravFloat>), start_slot, count);
+    push_rng(soa_.hmax,     sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.vmax,     sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.divVmax,  sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.node_ti,  sizeof(integertime),       start_slot, count);
+
+    if(soa_.foreign_leaf_cap > foreign_start) {
+        long long fcnt = (long long) n_foreign;
+        if(foreign_start + fcnt > (long long) soa_.foreign_leaf_cap) {
+            fcnt = (long long) soa_.foreign_leaf_cap - foreign_start;
+        }
+        push_rng(soa_.foreign_leaf_tag,  sizeof(int),     foreign_start, fcnt);
+        push_rng(soa_.foreign_leaf_type, sizeof(int),     foreign_start, fcnt);
+        push_rng(soa_.foreign_leaf_zeta, sizeof(MyFloat), foreign_start, fcnt);
+        push_rng(soa_.foreign_leaf_soft, sizeof(MyFloat), foreign_start, fcnt);
+    }
+
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    push_rng(soa_.gasmass, sizeof(MyGravFloat), start_slot, count);
+#endif
+#ifdef RT_USE_GRAVTREE
+    push_rng(soa_.stellar_lum, (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat), start_slot, count);
+#ifdef CHIMES_STELLAR_FLUXES
+    push_rng(soa_.chimes_stellar_lum_G0,  (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double), start_slot, count);
+    push_rng(soa_.chimes_stellar_lum_ion, (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double), start_slot, count);
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    push_rng(soa_.rt_source_lum_s,  sizeof(Vec3<MyGravFloat>), start_slot, count);
+    push_rng(soa_.rt_source_lum_vs, sizeof(Vec3<MyGravFloat>), start_slot, count);
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    push_rng(soa_.sink_lum,      sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.sink_lum_grad, sizeof(Vec3<MyGravFloat>), start_slot, count);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    push_rng(soa_.cr_injection, sizeof(MyGravFloat), start_slot, count);
+#endif
+#ifdef SINK_CALC_DISTANCES
+    push_rng(soa_.sink_mass, sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.sink_pos,  sizeof(Vec3<MyGravFloat>), start_slot, count);
+#if defined(SINK_NODE_MOTION_TRACKED)
+    push_rng(soa_.sink_vel, sizeof(Vec3<MyGravFloat>), start_slot, count);
+    push_rng(soa_.N_SINK,   sizeof(int),               start_slot, count);
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    push_rng(soa_.sink_acc, sizeof(Vec3<MyGravFloat>), start_slot, count);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    push_rng(soa_.MaxFeedbackVel, sizeof(MyGravFloat), start_slot, count);
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    push_rng(soa_.tidal_tensorps, 6ULL * sizeof(MyGravFloat), start_slot, count);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    push_rng(soa_.mass_dm, sizeof(MyGravFloat),       start_slot, count);
+    push_rng(soa_.s_dm,    sizeof(Vec3<MyGravFloat>), start_slot, count);
+    push_rng(soa_.vs_dm,   sizeof(Vec3<MyGravFloat>), start_slot, count);
+#endif
+
+    if(nr > 0) {
+        gizmo_gpu_prefetch_shared_to_device(nr, ptrs, lens, "foreign gravity tree SoA");
+    }
+}
+
 extern "C" void gpu_gravity_tree_release(void)
 {
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */

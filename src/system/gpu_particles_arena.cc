@@ -1295,11 +1295,6 @@ static const size_t COPY_STAGING_SLOT_BYTES  = (size_t) 32 << 20;
 static const size_t COPY_STAGING_MIN_BYTES   = (size_t)  1 << 20;
 static const size_t COPY_STAGING_PIECE_BYTES = (size_t)  1 << 20;
 
-extern "C" size_t gizmo_gpu_copy_staging_min_bytes(void)
-{
-    return COPY_STAGING_MIN_BYTES;
-}
-
 static int gizmo_gpu_copy_staging_ensure(void)
 {
     if(gizmo_gpu_default_space_is_host()) {return 0;}

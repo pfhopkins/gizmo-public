@@ -265,13 +265,14 @@ long long gizmo_cgroup_headroom_bytes(void)
     int any_resolved = 0;
     int any_error = 0;
 
+    errno = 0;
     if((fs = fopen("/proc/self/mountinfo", "r"))) {
         char mroot_raw[4096], mp_raw[4096], mroot[4096], mp[4096], sopts[4096];
         char fstype[64], msrc[256], f0[32], f1[32], f2[32];
         while(fgets(line, sizeof(line), fs)) {
             if(!strchr(line, '\n') && !feof(fs)) {
                 /* Drain the rest of an overlong mountinfo line; only skip when a complete,
-                 * whitespace-terminated filesystem-type token proves it is not a cgroup mount. */
+                 * whitespace-terminated filesystem-type token proves it is not the active cgroup mount. */
                 int ch;
                 while((ch = fgetc(fs)) != '\n' && ch != EOF) {}
                 const char *sep_t = strstr(line, " - ");
@@ -283,8 +284,7 @@ long long gizmo_cgroup_headroom_bytes(void)
                     const char *after = sep_t + 3;
                     if(sscanf(after, "%63s%n", ft_t, &nread) != 1
                        || (after[nread] != ' ' && after[nread] != '\t')
-                       || strcmp(ft_t, "cgroup") == 0
-                       || strcmp(ft_t, "cgroup2") == 0) {
+                       || strcmp(ft_t, v2 ? "cgroup2" : "cgroup") == 0) {
                         any_error = 1;
                     }
                 }
@@ -307,8 +307,9 @@ long long gizmo_cgroup_headroom_bytes(void)
             size_t mplen = strlen(mp);
             while(mplen > 1 && mp[mplen - 1] == '/') {mp[--mplen] = '\0';}
 
+            const int is_root_mount = (strcmp(mroot, "/") == 0);
             const char *rel = NULL;
-            if(strcmp(mroot, "/") == 0) {
+            if(is_root_mount) {
                 rel = p;
             } else if(strncmp(p, mroot, mrlen) == 0 && (p[mrlen] == '\0' || p[mrlen] == '/')) {
                 rel = p + mrlen;
@@ -320,13 +321,14 @@ long long gizmo_cgroup_headroom_bytes(void)
             const long long val = gizmo_cgroup_walk_mount(mp, rel, v2, &res);
             if(val == -2) {any_error = 1;}
             else if(res) {
-                any_resolved = 1;
+                if(is_root_mount) {any_resolved = 1;}
                 if(val >= 0 && (min_free < 0 || val < min_free)) {min_free = val;}
             }
         }
         if(ferror(fs)) {any_error = 1;}
         fclose(fs);
     } else {
+        if(errno != ENOENT) {return -2;}
         int res = 0;
         const long long val = gizmo_cgroup_walk_mount(v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory", p, v2, &res);
         if(val == -2) {any_error = 1;}
