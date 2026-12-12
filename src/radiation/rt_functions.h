@@ -1457,7 +1457,8 @@ struct dust_dE_cooling_context dust_dE_cooling_make_context(int i, double Tgas, 
 
 static KOKKOS_INLINE_FUNCTION
 double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Tdust_fixedpoint_1, double* Tdust_fixedpoint_2,
-                                    struct particle_data *pp, struct gas_cell_data *cell, const struct dust_dE_cooling_context &ctx)
+                                    struct particle_data *pp, struct gas_cell_data *cell, const struct dust_dE_cooling_context &ctx,
+                                    double *T_IR_final_out = nullptr)
 {
     const double fdust_ratio = return_dust_to_metals_ratio_vs_solar(i, Tdust, pp, cell);
     double alpha_gd = 0;
@@ -1486,7 +1487,13 @@ double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Td
     double T_IR_final = e_IR_final / (DMAX(e_IR_0/T_IR_0,0) + DMAX(de_IR_gas / Tgas,0) + DMAX(de_IR_dust / Tdust,0) + MIN_REAL_NUMBER); // the gas-phase IR component is emitted at Tgas
     T_IR_final = DMAX(Tmin, DMIN(T_IR_final, Tmax)); // limiters for edge-cases above //
 #ifdef COOLING
-    cell[i].Radiation_Temperature_CoolingWeighted = T_IR_final; // set whether or not dust is present: radiation-gas interactions (Compton, Kramers) also set the radiation temperature
+    if(T_IR_final_out) {
+        *T_IR_final_out = T_IR_final;
+    } else {
+        cell[i].Radiation_Temperature_CoolingWeighted = T_IR_final; // set whether or not dust is present: radiation-gas interactions (Compton, Kramers) also set the radiation temperature
+    }
+#else
+    (void)T_IR_final_out;
 #endif
     double dust_absorption = ctx.dust_absorption_nonIR;
     dust_absorption += e_IR_final * rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio) * ctx.ir_abs_prefac;
@@ -1515,12 +1522,13 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
 {
     double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
     double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
+    double last_T_IR_final = cell[i].Radiation_Temperature;
     const struct dust_dE_cooling_context cool_ctx = inv_opt
         ? dust_dE_cooling_make_context_from_invariants(i, T, pp, cell, *inv_opt)
         : dust_dE_cooling_make_context(i, T, pp, cell);
     auto dust_dE_rootfn = [&](double dTdust) {
         const double Tdust_eval = DMIN(MAX_DUST_TEMP, DMAX(T + dTdust, MIN_REAL_NUMBER));
-        return dust_dE_cooling_with_context(i, T, Tdust_eval, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx);
+        return dust_dE_cooling_with_context(i, T, Tdust_eval, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx, &last_T_IR_final);
     };
     if((All.Time==0 )|| (!isfinite(cell[i].Dust_Temperature))) {Tdust=T;} else {Tdust = DMIN(MAX_DUST_TEMP, cell[i].Dust_Temperature);}
 
@@ -1529,8 +1537,8 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
     /* a guess capped at the ceiling is not a usable start: with no dust there its residual is near zero, and starting from it would sublimate a cell that has its own dusty equilibrium */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell, cool_ctx);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell, cool_ctx);} else {dE2 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell, cool_ctx, &last_T_IR_final);} else {dE1 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell, cool_ctx, &last_T_IR_final);} else {dE2 = MAX_REAL_NUMBER;}
 
     double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
     if(fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}
@@ -1564,7 +1572,13 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
         }
         T_upper = Tdust, dE_upper = dE;
     }     
-    if(T_upper>=MAX_DUST_TEMP && dE_upper > 0) {cell[i].Dust_Temperature = MAX_DUST_TEMP; return 0;}
+    if(T_upper>=MAX_DUST_TEMP && dE_upper > 0) {
+#ifdef COOLING
+        cell[i].Radiation_Temperature_CoolingWeighted = last_T_IR_final;
+#endif
+        cell[i].Dust_Temperature = MAX_DUST_TEMP;
+        return 0;
+    }
 
     if(dE_lower * dE_upper > 0) {PRINT_WARNING("Failed to bracket Tdust solution for ID=%lld T=%g T_lower=%g T_upper=%g dE_lower=%g dE_upper=%g\n", (long long)(long long)i /* particle index */, T, T_lower,T_upper, dE_lower, dE_upper);}
 
@@ -1573,7 +1587,12 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
         const double dT_min = DMIN(DMIN(T_lower - T, T_upper - T), -T + DMIN(1e-6 * T, 0.5 * T_lower));
         const double dT_max = DMAX(DMAX(T_lower - T, T_upper - T), MAX_DUST_TEMP - T);
         BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER, dT_min, dT_max); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
-        if(rfr.fatal || gizmo_gpu_device_has_error()) {return 0;}
+        if(rfr.fatal || gizmo_gpu_device_has_error()) {
+#ifdef COOLING
+            cell[i].Radiation_Temperature_CoolingWeighted = last_T_IR_final;
+#endif
+            return 0;
+        }
         if(rfr.iter > MAXITER) {
             PRINT_WARNING("rt_ir_lambdadust: Tdust rootfind hit MAXITER=%d for i=%d T=%g T_lower=%g T_upper=%g best_dT=%g",
                           MAXITER, i, T, T_lower, T_upper, rfr.x);
@@ -1588,6 +1607,19 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
         if(T > 3.e5) {fdust *= cool_ctx.gdh_sputter;}
 #endif
         LambdaDust = (cool_ctx.gdh_base_T_Z * fdust) * (T - Tdust);
+    }
+    /* Commit Radiation_Temperature_CoolingWeighted once from the exact accepted
+     * (T, Tdust, LambdaDust) rather than writing CellP on every inner Brent trial. */
+    {
+        const double de_IR_dust_f = LambdaDust * cool_ctx.lambda_to_dErad;
+        const double Tmax_f = DMAX(DMAX(T, Tdust), cool_ctx.T_IR_0);
+        const double Tmin_f = DMIN(DMIN(T, Tdust), cool_ctx.T_IR_0);
+        const double e_IR_final_f = DMAX(cool_ctx.e_IR_0 + de_IR_dust_f + cool_ctx.de_IR_gas, 0.0);
+        double T_IR_final_f = e_IR_final_f /
+            (DMAX(cool_ctx.e_IR_0 / cool_ctx.T_IR_0, 0.0) + DMAX(cool_ctx.de_IR_gas / T, 0.0) +
+             DMAX(de_IR_dust_f / Tdust, 0.0) + MIN_REAL_NUMBER);
+        T_IR_final_f = DMAX(Tmin_f, DMIN(T_IR_final_f, Tmax_f));
+        cell[i].Radiation_Temperature_CoolingWeighted = T_IR_final_f;
     }
 #endif
     cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] += LambdaDust;

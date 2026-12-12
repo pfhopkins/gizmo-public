@@ -266,29 +266,12 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
             for(int n = 0; n < numngb; n++) {
                 if(mionized >= mionizable) break;
                 int j = ngb_list_touse[n];
-                if(P[j].Mass <= 0 || P[j].Type != 0) continue;
-#ifdef HYDRO_MULTIFLUID_DM
-                if(P[j].FluidType == FLUID_DM) continue; /* skip dark-fluid neighbors */
-#endif
-                if(CellP[j].DelayTimeHII > 0) continue;
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !defined(CHIMES_HII_REGIONS)
-                if(CellP[j].Ne > 0.8) continue;
-#endif
+                if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) continue;
                 Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
                 double r2 = dr.norm_sq();
                 if(r2 > RHII_2) continue;
-                double r = sqrt(r2), u = 0;
+                double r = sqrt(r2);
                 int already_ionized = 0;
-                if(CellP[j].InternalEnergy < CellP[j].InternalEnergyPred) u = CellP[j].InternalEnergy; else u = CellP[j].InternalEnergyPred;
-                if(CellP[j].DelayTimeHII > 0) already_ionized = 1;
-#if !defined(CHIMES_HII_REGIONS)
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-                if((CellP[j].Ne > 0.8) || (u > 50.*uion)) already_ionized = 1;
-#else
-                if(u > uion) already_ionized = 1;
-#endif
-#endif
-                if(already_ionized) continue;
                 int do_ionize = 0; double prob = 0;
                 if((r <= RHII) && (mionized < mionizable)) {
                     double m_effective = P[j].Mass*(CellP[j].Density/rho);
@@ -383,6 +366,8 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
      * so any OOM cleans up acquired CSR/arena state and still reaches the MPI
      * reductions in HII_heating_singledomain(). */
     gpu_neighbor_list_t gnl = {};
+    gpu_hii_filtered_cands_t hii_filtered = {};
+    int used_gpu_filter = 0;
     int arena_acquired = 0;
     try {
         std::vector<int>    src_idx_flat;     src_idx_flat.reserve(num_src);
@@ -403,42 +388,55 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
             gpu_particles_arena_acquire(num_all, P, CellP);
             arena_acquired = 1;
             struct particle_data *P_gpu = gpu_particles_arena_P();
+            struct gas_cell_data *CellP_gpu = gpu_particles_arena_CellP();
             gpu_ngb_list_build(P_gpu, num_all,
                                src_idx_flat.data(), num_src,
                                NGB_SEARCH_ONEWAY, 1 /* gas only */,
                                &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
-            /* gnl.neighbors lives in DEVICE_SPACE (CudaSpace). The per-source loop
-             * below indexes it from host code; deep_copy once to a host buffer.
-             * (Host memcpy from CudaSpace segfaults on GH200.) */
-            if(gnl.total_pairs > 0) {
+            /* Filter ineligible/already-ionized gas on device before D2H transfer so
+             * host code only copies and walks surviving candidates. Falls back cleanly
+             * to raw D2H copy for tiny pair counts or host-only Kokkos builds. */
+            used_gpu_filter = gpu_ngb_filter_hii_candidates(&gnl, P_gpu, CellP_gpu, local_count,
+                                                            src_pos_flat.data(), src_radii_flat.data(),
+                                                            num_src, uion, &hii_filtered);
+            if(!used_gpu_filter && gnl.total_pairs > 0) {
                 gnl_neighbors_host.resize((size_t)gnl.total_pairs);
                 gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
             }
         }
-        const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
+        const int64_t *cand_offsets = used_gpu_filter ? hii_filtered.offsets : gnl.offsets;
+        const int     *cand_indices = used_gpu_filter ? hii_filtered.cands
+                                                      : (gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data());
+        const int64_t  cand_total   = used_gpu_filter ? hii_filtered.total_cands : gnl.total_pairs;
 
         /* Sequential per-source loop — preserves greedy ionization ordering.
          * Skip when the CSR has no pairs or failed to allocate offsets (e.g.
          * controlled stop during list build): a source with zero candidates
          * ionizes nothing and leaves stats unchanged. */
-        if(gnl.total_pairs > 0 && gnl.offsets && gnl_neighbors) {
+        if(cand_total > 0 && cand_offsets && cand_indices) {
             std::vector<int> cand_buf;
             HIIGreedyScratch scratch;
             for(int aa = 0; aa < num_src; aa++) {
                 /* offsets are int64_t (CSR row pointers); per-source candidate count
                  * is bounded by num_total < 2^31 so the local int nl_n is safe. */
-                int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
+                int64_t nl_start = cand_offsets[aa], nl_end = cand_offsets[aa+1];
                 int nl_n = (int)(nl_end - nl_start);
-                /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
-                cand_buf.clear();
-                if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
-                for(int64_t nn = nl_start; nn < nl_end; nn++) {
-                    int j_cand = gnl_neighbors[nn];
-                    if(j_cand >= local_count) continue; /* skip ghosts */
-                    cand_buf.push_back(j_cand);
+                if(used_gpu_filter) {
+                    /* Device pre-filter already excluded ghosts (j >= local_count). */
+                    if(!hii_greedy_ionize_source(src[aa], cand_indices + nl_start, nl_n,
+                                                 uion, scratch, s)) {break;}
+                } else {
+                    /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
+                    cand_buf.clear();
+                    if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
+                    for(int64_t nn = nl_start; nn < nl_end; nn++) {
+                        int j_cand = cand_indices[nn];
+                        if(j_cand >= local_count) continue; /* skip ghosts */
+                        cand_buf.push_back(j_cand);
+                    }
+                    if(!hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
+                                                 uion, scratch, s)) {break;}
                 }
-                if(!hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
-                                             uion, scratch, s)) {break;}
             }
         }
     } catch(const std::bad_alloc &) {
@@ -446,6 +444,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
+    gpu_ngb_filter_hii_free(&hii_filtered);
     gpu_ngb_list_free(&gnl);
     if(arena_acquired) {gpu_particles_arena_invalidate();}
     /* No ghost import (singledomain) -> nothing to clean up here. */

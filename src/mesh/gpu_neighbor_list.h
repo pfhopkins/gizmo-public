@@ -19,6 +19,9 @@
 #include <stdint.h>
 #include "sfc_tiles.h"
 #include "nlr_radius_policy.h"  /* mode_b_radius_policy_t + MODE_B_RADIUS_* + SSOT wrappers */
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && defined(HYDRO_MULTIFLUID_DM)
+#include "../declarations/multifluid_helpers.h"
+#endif
 
 /* GPU-resident neighbor list: CSR arrays.
    offsets: SharedSpace (host writes offsets[num_active]=total after scan).
@@ -287,6 +290,54 @@ extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
    least gnl->total_pairs ints; no-op when total_pairs <= 0. */
 void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest);
 
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+/* Shared host/device HII eligibility predicate (single source of truth for
+ * radfb_local.cc and GPU candidate pre-filtering). */
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell)
+{
+    if(pp[j].Type != 0 || pp[j].Mass <= 0) {return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(pp[j].FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#endif
+    if(cell[j].DelayTimeHII > 0) {return 0;}
+#if !defined(CHIMES_HII_REGIONS)
+    const double u = (cell[j].InternalEnergy < cell[j].InternalEnergyPred)
+                         ? cell[j].InternalEnergy : cell[j].InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    if((cell[j].Ne > 0.8) || (u > 50. * uion)) {return 0;}
+#else
+    if(u > uion) {return 0;}
+#endif
+#endif
+    return 1;
+}
+
+struct gpu_hii_filtered_cands_t {
+    int64_t *offsets;    /* host [num_src + 1] */
+    int     *cands;      /* host [total_cands] */
+    int64_t  total_cands;
+};
+
+/* GPU pre-filter for HII_heating_singledomain: keeps only local gas cells
+ * passing hii_cell_is_eligible_and_un_ionized_impl and conservative r2 <=
+ * rmax^2 * (1 + 1e-12), preserving original per-source walk order and copying
+ * only surviving candidate indices to host. Returns 1 if filtered on device,
+ * 0 if declined (caller falls back to raw host copy). */
+int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
+                                  const struct particle_data *P_shared,
+                                  const struct gas_cell_data *CellP_shared,
+                                  int local_count,
+                                  const double *src_pos_host,
+                                  const double *src_radii_host,
+                                  int num_src,
+                                  double uion,
+                                  gpu_hii_filtered_cands_t *out);
+void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out);
+#endif
+
 /* Cross-type high-level wrapper: i-list is caller-supplied active indices of
    any type(s); j-side is filtered by j_type_bitmask. Caller supplies explicit
    per-active search radii (for loops whose kernel isn't P[i].KernelRadius —
@@ -462,10 +513,16 @@ void gx_touched_set_release(void);
    through: one fixed budget per rank, allocated at the first Mode D call and kept,
    split into two slabs for each direction of each payload, so no direction can take
    the space another needs to make progress.  Messages are cut to at most a quarter
-   of a slab.  Fixed by construction, never grown, never a run parameter. */
+   of a slab.  Coherent system-memory GPU nodes (4 ranks/node, ~1 TB host RAM) use
+   32 MiB slabs to cut Mode-D slab/message fences 4x; discrete GPU nodes keep 8 MiB
+   slabs (64 MiB/rank) to protect host pinned-memory budgets. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
+#else
 static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;
+#endif
 static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
 static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
 static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
