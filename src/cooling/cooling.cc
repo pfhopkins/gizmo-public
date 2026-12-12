@@ -113,7 +113,7 @@ static KOKKOS_INLINE_FUNCTION void cr_shock_finish_cooling(int i, struct particl
 #ifdef TRANSPORT_SUBCYCLE
 #include "../hydro/hydro_pair_types.h"
 extern void hydro_substep_dev_cache_set_defer_out_dl(int);
-extern void hydro_substep_dev_cache_note_stream_fenced(void);
+extern int  hydro_substep_dev_cache_note_stream_fenced(void);
 extern void hydro_substep_dev_cache_get_kick_views(int *, int **, void **, int *, void **, int *, int *, int *);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick(void);
@@ -5455,8 +5455,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
             g_tsub_halo_stream_inflight = 0;
 #endif
-            hydro_substep_dev_cache_note_stream_fenced();
-            const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
+            const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
+            const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1) | hydro_def_err;
             if(pre_copy_err || pre_err) {
                 if(!pre_err) {
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: warn-flag D2H failed; withholding state scatter",
@@ -5575,8 +5575,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
             g_tsub_halo_stream_inflight = 0;
 #endif
-            hydro_substep_dev_cache_note_stream_fenced();
-            const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
+            const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
+            const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1) | hydro_def_err;
             if(pre_copy_err || ferr) {
                 flush_ok = 0;
                 if(!ferr) {
@@ -5639,7 +5639,9 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
     return flush_ok;
 }
 
-static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int n_rows, bool skip_budget_gate = false)
+static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int n_rows,
+                                                   bool skip_budget_gate = false,
+                                                   size_t budget_override_bytes = SIZE_MAX)
 {
     const int q_exp = (int)g_kick_export_rows.size();
     g_kick_exp_lookup_deferred = 0;
@@ -5653,8 +5655,10 @@ static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int 
             + (g_kick_export_rows.capacity() + g_kick_interior_rows.capacity()
                + g_kick_cell_idx.capacity() + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
             + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t);
-        const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
-            ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
+        const size_t lookup_budget_b = (budget_override_bytes != SIZE_MAX)
+            ? budget_override_bytes
+            : ((base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
+                ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0);
         const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
         size_t ht_sz = 16;
         while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
@@ -5959,7 +5963,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 g_kick_exp_ht_mask = 0;
                 g_kick_exp_use_sorted = 0;
                 g_kick_exp_lookup_deferred = 1;
-            } else if(!transport_substep_kick_build_exp_lookup(cidx_ptr, n_rows_all)) {
+            } else if(!transport_substep_kick_build_exp_lookup(cidx_ptr, n_rows_all, /*skip_budget_gate=*/false, lookup_budget_b)) {
                 g_kick_export_rows.clear();
                 g_kick_interior_rows.clear();
                 transport_substep_kick_exp_lookup_release();
@@ -7063,10 +7067,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
      * on a high-priority stream while the 80-90% interior kick slice runs concurrently on default
      * stream; post non-blocking GPU-direct MPI_Irecv/Isend as soon as the halo pack finishes so
      * Slingshot P2P exchange overlaps interior kick execution completely (100% bit-exact).
-     * Fail-safe invariant: all exported boundary cells are validated in kick_halo BEFORE MPI_Isend
-     * (zero non-finite halo bytes ever leave this rank); any interior-kick NaN trips kwarn[0],
-     * halting further interior writes, cross-checking into kick_halo on the next round, and
-     * withholding scatter in flush_and_release before CellP_host/P_host are ever modified. */
+     * Fail-safe invariant: all exported boundary cells are validated in kick_halo
+     * (isfinite(Rad_E_gamma), matching the synchronous kick check) BEFORE MPI_Isend;
+     * any interior-kick NaN trips kwarn[0], halting further interior writes, cross-checking
+     * into kick_halo on the next round, and withholding scatter in flush_and_release before
+     * CellP_host/P_host are ever modified. */
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     if(!is_last_round && overlap_c_max >= 0 && NTask > 1 && n_act > 0 && n_int_now > 0
        && g_kick_row_maps_valid && (n_exp_now + n_int_now == n_act)
@@ -7311,14 +7316,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
         }
         g_kick_host_dyn_h2d_inflight = 0;
-        hydro_substep_dev_cache_note_stream_fenced();
+        const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
         if(dl_err) {
             gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_run: boundary export D2H failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
             return 1;
         }
-        if(gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1) != 0) {
+        if(hydro_def_err != 0 || gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1) != 0) {
             transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
             return 1;
         }
@@ -7531,14 +7536,14 @@ void transport_substep_kick_hbm_ensure_host_export(void)
         }
     }
     g_kick_host_dyn_h2d_inflight = 0;
-    hydro_substep_dev_cache_note_stream_fenced();
+    const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
     if(dl_err) {
         gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_ensure_host_export: boundary export D2H failed",
                                       __FILE__, __LINE__, __FUNCTION__);
         transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
         return;
     }
-    if(gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", g_kick_last_n_act, -1) != 0) {
+    if(hydro_def_err != 0 || gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", g_kick_last_n_act, -1) != 0) {
         transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
         return;
     }

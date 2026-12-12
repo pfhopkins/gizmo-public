@@ -1744,8 +1744,9 @@ static int force_exchange_pseudodata_preflight_local(int total_leaves)
     const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
     const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
-    const size_t need_bytes = dm_bytes + 5 * rk_bytes;
-    const int need_blocks = 6;
+    const int need_sink_cnts = (NTask > 1 && total_leaves > 0) ? 1 : 0;
+    const size_t need_bytes = dm_bytes + (need_sink_cnts ? 5 : 3) * rk_bytes;
+    const int need_blocks = need_sink_cnts ? 6 : 4;
 #else
     const size_t need_bytes = dm_bytes + 3 * rk_bytes;
     const int need_blocks = 4;

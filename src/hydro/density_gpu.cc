@@ -1017,12 +1017,14 @@ int hydro_substep_dev_cache_check_deferred_error(void)
     return 0;
 }
 
-void hydro_substep_dev_cache_note_stream_fenced(void)
+int hydro_substep_dev_cache_note_stream_fenced(void)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
-    (void)hydro_substep_dev_cache_check_deferred_error();
+    return hydro_substep_dev_cache_check_deferred_error();
+#else
+    return 0;
 #endif
 }
 
@@ -2618,7 +2620,9 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
                                       __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }
-    hydro_substep_dev_cache_note_stream_fenced();
+    if(hydro_substep_dev_cache_note_stream_fenced() != 0) {
+        return -1;
+    }
     if(transport_substep_kick_hbm_check_warn_fenced() == 0) {
         return -1;
     }
