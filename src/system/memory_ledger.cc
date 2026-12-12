@@ -120,25 +120,111 @@ static int gizmo_csv_has_token(const char *s, size_t len, const char *tok)
     return 0;
 }
 
-/* Stack-only (non-throwing) cgroup v1/v2 headroom in bytes along /proc/self/cgroup, resolving
-   controller mount points from /proc/self/mountinfo when available. Shared SSOT for both
-   gizmo_node_physical_headroom_ok() and hbt_node_free_bytes(). Returns >= 0 if bounded, -1 if unbounded/none. */
+static int gizmo_unescape_mountinfo_path(const char *src, char *dst, size_t cap)
+{
+    size_t out = 0;
+    for(size_t i = 0; src[i] != '\0'; ) {
+        if(out + 1 >= cap) {return 0;}
+        if(src[i] == '\\' && src[i + 1] >= '0' && src[i + 1] <= '7'
+           && src[i + 2] >= '0' && src[i + 2] <= '7'
+           && src[i + 3] >= '0' && src[i + 3] <= '7') {
+            dst[out++] = (char)(((src[i + 1] - '0') << 6) | ((src[i + 2] - '0') << 3) | (src[i + 3] - '0'));
+            i += 4;
+        } else {
+            dst[out++] = src[i++];
+        }
+    }
+    dst[out] = '\0';
+    return 1;
+}
+
+/* Walk visible cgroup ancestors under one resolved mount point `mp` starting at relative path `rel`.
+   Sets `*resolved_out = 1` if at least one ancestor limit file opened cleanly; returns >= 0 if a
+   finite limit was found, -1 if every readable ancestor is unbounded, or -2 on truncation/read error. */
+static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int v2, int *resolved_out)
+{
+    *resolved_out = 0;
+    char rel[4096], fpath[4200], line[4096];
+    const int rn = snprintf(rel, sizeof(rel), "%s", rel_in);
+    if(rn < 0 || (size_t)rn >= sizeof(rel)) {return -2;}
+    size_t rlen = (size_t)rn;
+    while(rlen > 0 && rel[rlen - 1] == '/') {rel[--rlen] = '\0';}
+
+    long long min_free = -1;
+    for(;;) {
+        const int fn = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "memory.max" : "memory.limit_in_bytes");
+        if(fn < 0 || (size_t)fn >= sizeof(fpath)) {return -2;}
+        FILE *fs = fopen(fpath, "r");
+        if(fs) {
+            *resolved_out = 1;
+            double mx = -1.0;
+            const int got_mx = (fgets(line, sizeof(line), fs) != NULL) ? 1 : 0;
+            fclose(fs);
+            if(!got_mx) {return -2;}
+            if(strncmp(line, "max", 3) != 0) {
+                char *endp = NULL;
+                mx = strtod(line, &endp);
+                if(endp == line) {return -2;}
+            }
+            if(mx >= 1e18) {mx = -1.0;}
+            if(mx >= 0.0) {
+                const int un = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "memory.current" : "memory.usage_in_bytes");
+                if(un < 0 || (size_t)un >= sizeof(fpath)) {return -2;}
+                double cur = -1.0, inact = 0.0;
+                if((fs = fopen(fpath, "r"))) {
+                    if(fgets(line, sizeof(line), fs)) {
+                        char *endp = NULL;
+                        const double v = strtod(line, &endp);
+                        if(endp != line) {cur = v;}
+                    }
+                    fclose(fs);
+                }
+                if(cur < 0.0) {return -2;}   /* finite limit exists but usage could not be read */
+                const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
+                const size_t il = strlen(ik);
+                const int sn = snprintf(fpath, sizeof(fpath), "%s%s/memory.stat", mp, rel);
+                if(sn > 0 && (size_t)sn < sizeof(fpath) && (fs = fopen(fpath, "r"))) {
+                    while(fgets(line, sizeof(line), fs)) {
+                        if(strncmp(line, ik, il) == 0) {inact = atof(line + il);}
+                    }
+                    fclose(fs);
+                }
+                const double rem = mx - cur + inact;
+                const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
+                if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
+            }
+        }
+        if(rel[0] == '\0') {break;}
+        char *sl = strrchr(rel, '/');
+        if(!sl) {rel[0] = '\0';}
+        else {*sl = '\0';}
+    }
+    return min_free;
+}
+
+/* Stack-only (non-throwing) cgroup v1/v2 headroom in bytes along /proc/self/cgroup, matching
+   component-aligned mount roots from /proc/self/mountinfo (with octal unescaping). Shared SSOT
+   for gizmo_node_physical_headroom_ok() and hbt_node_free_bytes().
+   Returns: >= 0 bounded bytes, -1 unbounded / no cgroup controller, -2 lookup/truncation failure. */
 long long gizmo_cgroup_headroom_bytes(void)
 {
     FILE *fs = fopen("/proc/self/cgroup", "r");
     if(!fs) {return -1;}
-    char line[1024], cg1[512], cg2[512];
+    char line[4096], cg1[4096], cg2[4096];
     cg1[0] = '\0'; cg2[0] = '\0';
     int has1 = 0, has2 = 0;
     while(fgets(line, sizeof(line), fs)) {
+        if(!strchr(line, '\n') && !feof(fs)) {fclose(fs); return -2;}
         const char *c1 = strchr(line, ':');
         const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
         if(!c2) {continue;}
         if(strncmp(line, "0::", 3) == 0) {
-            snprintf(cg2, sizeof(cg2), "%s", c2 + 1);
+            const int n = snprintf(cg2, sizeof(cg2), "%s", c2 + 1);
+            if(n < 0 || (size_t)n >= sizeof(cg2)) {fclose(fs); return -2;}
             has2 = 1;
         } else if(gizmo_csv_has_token(c1 + 1, (size_t)(c2 - (c1 + 1)), "memory")) {
-            snprintf(cg1, sizeof(cg1), "%s", c2 + 1);
+            const int n = snprintf(cg1, sizeof(cg1), "%s", c2 + 1);
+            if(n < 0 || (size_t)n >= sizeof(cg1)) {fclose(fs); return -2;}
             has1 = 1;
         }
     }
@@ -146,68 +232,64 @@ long long gizmo_cgroup_headroom_bytes(void)
     if(!has2 && !has1) {return -1;}
 
     const int v2 = (has2 && !has1) ? 1 : 0;   /* hybrid hosts: memory controller is in v1 */
-    char p[512];
-    snprintf(p, sizeof(p), "%s", v2 ? cg2 : cg1);
-    size_t plen = strlen(p);
+    char p[4096];
+    const int pn = snprintf(p, sizeof(p), "%s", v2 ? cg2 : cg1);
+    if(pn < 0 || (size_t)pn >= sizeof(p)) {return -2;}
+    size_t plen = (size_t)pn;
     while(plen > 0 && (p[plen - 1] == '\n' || p[plen - 1] == '\r' || p[plen - 1] == '/')) {p[--plen] = '\0';}
 
-    char root[512];
-    snprintf(root, sizeof(root), "%s", v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory");
+    long long min_free = -1;
+    int any_resolved = 0;
+    int any_error = 0;
+
     if((fs = fopen("/proc/self/mountinfo", "r"))) {
+        char mroot_raw[4096], mp_raw[4096], mroot[4096], mp[4096], sopts[4096];
+        char fstype[64], msrc[256], f0[32], f1[32], f2[32];
         while(fgets(line, sizeof(line), fs)) {
+            if(!strchr(line, '\n') && !feof(fs)) {fclose(fs); return -2;}
             const char *sep = strstr(line, " - ");
             if(!sep) {continue;}
-            char fstype[64], msrc[128], sopts[512];
-            if(sscanf(sep + 3, "%63s %127s %511s", fstype, msrc, sopts) < 3) {continue;}
+            if(sscanf(sep + 3, "%63s %255s %4095s", fstype, msrc, sopts) < 3) {continue;}
             const int match = v2 ? (strcmp(fstype, "cgroup2") == 0)
                                  : (strcmp(fstype, "cgroup") == 0 && gizmo_csv_has_token(sopts, strlen(sopts), "memory"));
             if(!match) {continue;}
-            char f0[32], f1[32], f2[32], mroot[512], mp[512];
-            if(sscanf(line, "%31s %31s %31s %511s %511s", f0, f1, f2, mroot, mp) == 5) {
-                snprintf(root, sizeof(root), "%s", mp);
-                size_t rlen = strlen(root);
-                while(rlen > 1 && root[rlen - 1] == '/') {root[--rlen] = '\0';}
-                break;
+            if(sscanf(line, "%31s %31s %31s %4095s %4095s", f0, f1, f2, mroot_raw, mp_raw) != 5) {continue;}
+            if(!gizmo_unescape_mountinfo_path(mroot_raw, mroot, sizeof(mroot))
+               || !gizmo_unescape_mountinfo_path(mp_raw, mp, sizeof(mp))) {
+                any_error = 1;
+                continue;
+            }
+            size_t mrlen = strlen(mroot);
+            while(mrlen > 1 && mroot[mrlen - 1] == '/') {mroot[--mrlen] = '\0';}
+            size_t mplen = strlen(mp);
+            while(mplen > 1 && mp[mplen - 1] == '/') {mp[--mplen] = '\0';}
+
+            const char *rel = NULL;
+            if(strcmp(mroot, "/") == 0) {
+                rel = p;
+            } else if(strncmp(p, mroot, mrlen) == 0 && (p[mrlen] == '\0' || p[mrlen] == '/')) {
+                rel = p + mrlen;
+            } else {
+                continue;
+            }
+
+            int res = 0;
+            const long long val = gizmo_cgroup_walk_mount(mp, rel, v2, &res);
+            if(val == -2) {any_error = 1;}
+            else if(res) {
+                any_resolved = 1;
+                if(val >= 0 && (min_free < 0 || val < min_free)) {min_free = val;}
             }
         }
         fclose(fs);
+    } else {
+        int res = 0;
+        const long long val = gizmo_cgroup_walk_mount(v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory", p, v2, &res);
+        if(val == -2) {any_error = 1;}
+        else if(res) {any_resolved = 1; min_free = val;}
     }
 
-    long long min_free = -1;
-    char fpath[1100];
-    for(;;) {
-        double mx = -1.0, cur = -1.0, inact = 0.0;
-        snprintf(fpath, sizeof(fpath), "%s%s/%s", root, p, v2 ? "memory.max" : "memory.limit_in_bytes");
-        if((fs = fopen(fpath, "r"))) {
-            if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3) != 0) {mx = atof(line);}
-            fclose(fs);
-        }
-        if(mx >= 1e18) {mx = -1.0;}
-        if(mx >= 0.0) {
-            snprintf(fpath, sizeof(fpath), "%s%s/%s", root, p, v2 ? "memory.current" : "memory.usage_in_bytes");
-            if((fs = fopen(fpath, "r"))) {
-                if(fgets(line, sizeof(line), fs)) {cur = atof(line);}
-                fclose(fs);
-            }
-            const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
-            const size_t il = strlen(ik);
-            snprintf(fpath, sizeof(fpath), "%s%s/memory.stat", root, p);
-            if((fs = fopen(fpath, "r"))) {
-                while(fgets(line, sizeof(line), fs)) {
-                    if(strncmp(line, ik, il) == 0) {inact = atof(line + il);}
-                }
-                fclose(fs);
-            }
-            if(cur >= 0.0) {
-                const double rem = mx - cur + inact;
-                const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
-                if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
-            }
-        }
-        char *sl = strrchr(p, '/');
-        if(p[0] == '\0' || !sl) {break;}
-        *sl = '\0';
-    }
+    if(any_error || !any_resolved) {return -2;}
     return min_free;
 }
 
@@ -224,7 +306,8 @@ int gizmo_node_physical_headroom_ok(long long node_bytes)
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
         long long headroom_bytes = (headroom_kb > 0) ? (1024LL * headroom_kb) : 0LL;
         const long long cg_bytes = gizmo_cgroup_headroom_bytes();
-        if(cg_bytes >= 0 && cg_bytes < headroom_bytes) {headroom_bytes = cg_bytes;}
+        if(cg_bytes == -2) {ok = 0;}   /* cgroup controller present but unreadable/truncated -> decline safely */
+        else if(cg_bytes >= 0 && cg_bytes < headroom_bytes) {headroom_bytes = cg_bytes;}
         ok = ok && (headroom_bytes > 0) && (4 * node_bytes <= headroom_bytes);
     }
     return ok;

@@ -29,8 +29,6 @@ static int soa_capacity_ = 0;
 static int soa_suns_cap_ = 0;
 static int soa_valid_    = 0;
 
-extern "C" int gpu_let_install_soa_finish(void);
-
 /* SoA node-geometry drift-freshness stamp.  The SoA node centers/len are
  * drift-refreshed to a given Ti by gpu_force_drift_nodes; this stamp records
  * WHEN that last succeeded, so a consumer can certify the device geometry is
@@ -85,7 +83,6 @@ static void free_arrays_(bool invalidate_stamps = true)
      * so the untouched old_soa keeps its valid drift/born currency stamps. */
     if(invalidate_stamps)
     {
-        (void) gpu_let_install_soa_finish();
         gpu_gravity_soa_invalidate_drift_stamp_();
         gpu_gravity_soa_invalidate_born_stamp_();
     }
@@ -481,8 +478,6 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  * Returns 1 on success, 0 on failure. */
 extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet)
 {
-    /* Backstop: never grow/free SoA while an async LET SoA install is in flight. */
-    (void) gpu_let_install_soa_finish();
     const int need_suns = tree_soa_suns_cap_for(min_nodes);
     /* Enough node slots is not enough on its own: the sidecar mirror is sized separately, from
      * AllocatedForeignNodes, so it has to be checked on its own terms or a grow that only widened

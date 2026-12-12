@@ -71,10 +71,7 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
 int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
                                 const struct let_install_block *blocks, int nblocks,
                                 integertime ti_build, struct let_wire_kind_sizes kind_sizes);
-/* Drain any in-flight async SoA-only LET install slots (O(1) flag check when idle).
- * Returns 0 on success, -3 on device/decode failure (controlled stop requested). */
-int gpu_let_install_soa_finish(void);
-/* Release persistent LET install ring buffers and Kokkos execution spaces before Kokkos::finalize(). */
+/* Release persistent LET install slot buffers before Kokkos::finalize(). */
 void gpu_let_install_ring_release(void);
 /* OOM reclaim hook: frees persistent ring buffers only when no slot is in flight, acquiring,
  * or synchronously borrowed by gpu_let_install_blocks(). */

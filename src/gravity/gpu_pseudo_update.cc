@@ -927,7 +927,6 @@ static const std::string g_let_install_recover_lbl("let_install_err_recover");
 namespace {
 
 static constexpr size_t GIZMO_LET_RING_SLOT_WIRE_CAP = 64ULL * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_LET_STAGED_MIN_BYTES   = 1ULL  * 1024ULL * 1024ULL;
 static const std::string g_let_ring_fence_lbl("let_install_soa_slot");
 static const std::string g_let_ring_recover_lbl("let_install_soa_slot_recover");
 
@@ -1055,12 +1054,6 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 }
 
 } /* anonymous namespace */
-
-extern "C" int gpu_let_install_soa_finish(void)
-{
-    /* gpu_let_install_soa_enqueue() now completes synchronously before returning; kept as a no-op for API stability. */
-    return 0;
-}
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
@@ -1206,7 +1199,7 @@ extern "C" int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t 
 
         const long long bad_init = (long long) n_c;
         const size_t blk_bytes = (size_t) n_c * sizeof(struct let_install_block);
-        const int use_staged_batch = (cbytes + blk_bytes + sizeof(long long) >= GIZMO_LET_STAGED_MIN_BYTES) ? 1 : 0;
+        const int use_staged_batch = (cbytes + blk_bytes + sizeof(long long) >= gizmo_gpu_copy_staging_min_bytes()) ? 1 : 0;
         if(use_staged_batch) {
             const struct gizmo_gpu_copy_region regs[3] = {
                 { sl.dev_wire, src_wire,  cbytes },
