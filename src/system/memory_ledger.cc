@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
@@ -222,6 +223,30 @@ static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int
     return min_free;
 }
 
+/* Verify that a mounted cgroup root directory is the true host hierarchy root rather than
+ * the "/" root of a private cgroup namespace (which could hide tighter ancestor limits). */
+static int gizmo_cgroup_mount_is_host_root(const char *mp, int v2)
+{
+    char fpath[4096];
+    struct stat st;
+    if(v2) {
+        /* Linux cgroup v2 marks cgroup.events CFTYPE_NOT_ON_ROOT (controller-independent):
+         * absent (ENOENT) on the true host root, present on every non-root / private-ns root. */
+        const int n1 = snprintf(fpath, sizeof(fpath), "%s/cgroup.procs", mp);
+        if(n1 < 0 || (size_t)n1 >= sizeof(fpath) || stat(fpath, &st) != 0) {return 0;}
+        const int n2 = snprintf(fpath, sizeof(fpath), "%s/cgroup.events", mp);
+        if(n2 < 0 || (size_t)n2 >= sizeof(fpath)) {return 0;}
+        errno = 0;
+        return (stat(fpath, &st) != 0 && errno == ENOENT) ? 1 : 0;
+    } else {
+        /* Linux cgroup v1 marks release_agent CFTYPE_ONLY_ON_ROOT: present only on the true
+         * host hierarchy root, absent on non-root / private-cgroup-namespace roots. */
+        const int n1 = snprintf(fpath, sizeof(fpath), "%s/release_agent", mp);
+        if(n1 < 0 || (size_t)n1 >= sizeof(fpath)) {return 0;}
+        return (stat(fpath, &st) == 0) ? 1 : 0;
+    }
+}
+
 /* Stack-only (non-throwing) cgroup v1/v2 headroom in bytes along /proc/self/cgroup, matching
    component-aligned mount roots from /proc/self/mountinfo (with octal unescaping). Shared SSOT
    for gizmo_node_physical_headroom_ok() and hbt_node_free_bytes().
@@ -321,7 +346,7 @@ long long gizmo_cgroup_headroom_bytes(void)
             const long long val = gizmo_cgroup_walk_mount(mp, rel, v2, &res);
             if(val == -2) {any_error = 1;}
             else if(res) {
-                if(is_root_mount) {any_resolved = 1;}
+                if(is_root_mount && gizmo_cgroup_mount_is_host_root(mp, v2)) {any_resolved = 1;}
                 if(val >= 0 && (min_free < 0 || val < min_free)) {min_free = val;}
             }
         }
@@ -329,10 +354,11 @@ long long gizmo_cgroup_headroom_bytes(void)
         fclose(fs);
     } else {
         if(errno != ENOENT) {return -2;}
+        const char *fallback_mp = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
         int res = 0;
-        const long long val = gizmo_cgroup_walk_mount(v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory", p, v2, &res);
+        const long long val = gizmo_cgroup_walk_mount(fallback_mp, p, v2, &res);
         if(val == -2) {any_error = 1;}
-        else if(res) {any_resolved = 1; min_free = val;}
+        else if(res && gizmo_cgroup_mount_is_host_root(fallback_mp, v2)) {any_resolved = 1; min_free = val;}
     }
 
     if(any_error || !any_resolved) {return -2;}

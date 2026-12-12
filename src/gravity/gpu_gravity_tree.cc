@@ -76,9 +76,9 @@ static inline void gizmo_gpu_tree_soa_release(void *ptr)
 
 static void free_arrays_(bool invalidate_stamps = true)
 {
-    /* SSOT: freeing the live SoA buffer drains any in-flight async LET SoA install and
-     * invalidates BOTH currency records — covers every live free_arrays_ caller (acquire
-     * realloc, release, gpu_nextnode_backup_suns, grow_foreign success). grow_foreign
+    /* SSOT: freeing the live SoA buffer invalidates BOTH currency records and synchronizes
+     * batched shared-memory host-prefetch releases — covers every live free_arrays_ caller
+     * (acquire realloc, release, gpu_nextnode_backup_suns, grow_foreign success). grow_foreign
      * rollback paths pass invalidate_stamps=false when dropping an uncommitted new_soa
      * so the untouched old_soa keeps its valid drift/born currency stamps. */
     if(invalidate_stamps)

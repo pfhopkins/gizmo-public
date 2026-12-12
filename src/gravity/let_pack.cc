@@ -5303,6 +5303,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * HBM instead of faulting across xGMI page-by-page (~20% faster treewalk + treeimbal). */
     if(exch_status == LET_OK && Numforeignnodes > 0) {
         gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);
+        if(gizmo_controlled_stop_local_reason() != NULL) {exch_status = LET_UNPACK_INTERNAL;}
     }
 #endif
     return exch_status;
@@ -5910,6 +5911,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
     if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+    gizmo_exit_bad_stop_if_requested("let_patch_shortfalls:prefetch");
+#endif
     return 1;
 }
 
