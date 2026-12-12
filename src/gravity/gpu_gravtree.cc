@@ -3018,11 +3018,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
         return 1;   /* soft bad-stop: never walk a mirror that could not be brought up to date; drains at next poll */
     }
-    gpu_gravity_tree_ensure_foreign_soa_prefetched();
-    if(gizmo_controlled_stop_local_reason() != NULL) {
-        myfree(idx_host);
-        return 1;
-    }
 
 
     /* Per-particle gravity source inputs (RT luminosity / sink bolometric luminosity /
@@ -3775,8 +3770,6 @@ extern "C" int gpu_ewald_walk_primary(void)
     if(num_active == 0) { myfree(idx_host); return 0; }
 
     if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_ewald_walk_primary") != 0) {myfree(idx_host); return 1;}
-    gpu_gravity_tree_ensure_foreign_soa_prefetched();
-    if(gizmo_controlled_stop_local_reason() != NULL) {myfree(idx_host); return 1;}
     struct DriftKickTableView tables_snap;
     if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {myfree(idx_host); return 1;}   /* soft bad-stop already requested */
 

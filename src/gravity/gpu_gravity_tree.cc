@@ -31,8 +31,6 @@ static void  *soa_foreign_slab_ = NULL;
 static int soa_capacity_ = 0;
 static int soa_suns_cap_ = 0;
 static int soa_valid_    = 0;
-static int soa_foreign_prefetch_start_ = 0;
-static int soa_foreign_prefetch_end_   = 0;
 
 /* SoA node-geometry drift-freshness stamp.  The SoA node centers/len are
  * drift-refreshed to a given Ti by gpu_force_drift_nodes; this stamp records
@@ -90,8 +88,6 @@ static void free_arrays_(bool invalidate_stamps = true)
     {
         gpu_gravity_soa_invalidate_drift_stamp_();
         gpu_gravity_soa_invalidate_born_stamp_();
-        soa_foreign_prefetch_start_ = 0;
-        soa_foreign_prefetch_end_   = 0;
     }
     /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
      * hipDeviceSynchronize() before freeing, instead of ~26 separate managed allocations. */
@@ -717,35 +713,6 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
 
     if(nr > 0) {
         gizmo_gpu_prefetch_shared_to_device(nr, ptrs, lens, "foreign gravity tree SoA");
-    }
-}
-
-extern "C" void gpu_gravity_tree_mark_foreign_soa_dirty(int foreign_start, int n_foreign)
-{
-    if(n_foreign <= 0) {
-        soa_foreign_prefetch_start_ = 0;
-        soa_foreign_prefetch_end_   = 0;
-        return;
-    }
-    if(foreign_start < 0) {return;}
-    const int end = foreign_start + n_foreign;
-    if(soa_foreign_prefetch_end_ <= soa_foreign_prefetch_start_) {
-        soa_foreign_prefetch_start_ = foreign_start;
-        soa_foreign_prefetch_end_   = end;
-    } else {
-        if(foreign_start < soa_foreign_prefetch_start_) {soa_foreign_prefetch_start_ = foreign_start;}
-        if(end > soa_foreign_prefetch_end_)             {soa_foreign_prefetch_end_   = end;}
-    }
-}
-
-extern "C" void gpu_gravity_tree_ensure_foreign_soa_prefetched(void)
-{
-    if(soa_foreign_prefetch_end_ > soa_foreign_prefetch_start_) {
-        const int start = soa_foreign_prefetch_start_;
-        const int count = soa_foreign_prefetch_end_ - start;
-        soa_foreign_prefetch_start_ = 0;
-        soa_foreign_prefetch_end_   = 0;
-        gpu_gravity_tree_prefetch_foreign_soa(start, count);
     }
 }
 
