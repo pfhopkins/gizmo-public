@@ -198,13 +198,20 @@ static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int
         } else {
             const int open_err = errno;
             if(open_err != ENOENT) {return -2;}   /* unreadable limit (e.g. EACCES) must never fall back to a looser ancestor */
-            if(v2 && rel[0] == '\0') {
-                /* Cgroup v2 hierarchy root has no memory.max; confirm the mount itself is readable. */
-                const int cn = snprintf(fpath, sizeof(fpath), "%s/cgroup.controllers", mp);
-                if(cn < 0 || (size_t)cn >= sizeof(fpath)) {return -2;}
-                errno = 0;
-                if((fs = fopen(fpath, "r"))) {fclose(fs); *resolved_out = 1;}
-                else if(errno != ENOENT) {return -2;}
+            /* Confirm the cgroup directory itself exists in this mount view before accepting ENOENT
+             * on the limit file: if the task's cgroup is missing/masked here, abort this mount
+             * unresolved rather than climbing to a looser ancestor or hierarchy root. */
+            const int cn = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "cgroup.procs" : "tasks");
+            if(cn < 0 || (size_t)cn >= sizeof(fpath)) {return -2;}
+            errno = 0;
+            if((fs = fopen(fpath, "r"))) {
+                fclose(fs);
+                if(v2 && rel[0] == '\0') {*resolved_out = 1;}
+            } else {
+                const int dir_err = errno;
+                if(dir_err != ENOENT) {return -2;}
+                *resolved_out = 0;
+                return -1;   /* path absent in this mount view -> try other mounts or fail unresolved */
             }
         }
         if(rel[0] == '\0') {break;}
@@ -221,8 +228,9 @@ static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int
    Returns: >= 0 bounded bytes, -1 unbounded / no cgroup controller, -2 lookup/truncation failure. */
 long long gizmo_cgroup_headroom_bytes(void)
 {
+    errno = 0;
     FILE *fs = fopen("/proc/self/cgroup", "r");
-    if(!fs) {return -1;}
+    if(!fs) {return (errno == ENOENT) ? -1 : -2;}
     char line[4096], cg1[4096], cg2[4096];
     cg1[0] = '\0'; cg2[0] = '\0';
     int has1 = 0, has2 = 0;
@@ -241,7 +249,9 @@ long long gizmo_cgroup_headroom_bytes(void)
             has1 = 1;
         }
     }
+    const int cg_io_err = ferror(fs);
     fclose(fs);
+    if(cg_io_err) {return -2;}
     if(!has2 && !has1) {return -1;}
 
     const int v2 = (has2 && !has1) ? 1 : 0;   /* hybrid hosts: memory controller is in v1 */
@@ -260,8 +270,8 @@ long long gizmo_cgroup_headroom_bytes(void)
         char fstype[64], msrc[256], f0[32], f1[32], f2[32];
         while(fgets(line, sizeof(line), fs)) {
             if(!strchr(line, '\n') && !feof(fs)) {
-                /* Drain the rest of an overlong mountinfo line; only flag an error if it could be
-                 * a relevant cgroup mount (unrelated long overlay/NFS mount lines are skipped). */
+                /* Drain the rest of an overlong mountinfo line; only skip when a complete,
+                 * whitespace-terminated filesystem-type token proves it is not a cgroup mount. */
                 int ch;
                 while((ch = fgetc(fs)) != '\n' && ch != EOF) {}
                 const char *sep_t = strstr(line, " - ");
@@ -269,8 +279,12 @@ long long gizmo_cgroup_headroom_bytes(void)
                     any_error = 1;
                 } else {
                     char ft_t[64];
-                    if(sscanf(sep_t + 3, "%63s", ft_t) != 1
-                       || strcmp(ft_t, v2 ? "cgroup2" : "cgroup") == 0) {
+                    int nread = 0;
+                    const char *after = sep_t + 3;
+                    if(sscanf(after, "%63s%n", ft_t, &nread) != 1
+                       || (after[nread] != ' ' && after[nread] != '\t')
+                       || strcmp(ft_t, "cgroup") == 0
+                       || strcmp(ft_t, "cgroup2") == 0) {
                         any_error = 1;
                     }
                 }
@@ -310,6 +324,7 @@ long long gizmo_cgroup_headroom_bytes(void)
                 if(val >= 0 && (min_free < 0 || val < min_free)) {min_free = val;}
             }
         }
+        if(ferror(fs)) {any_error = 1;}
         fclose(fs);
     } else {
         int res = 0;
