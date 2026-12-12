@@ -998,15 +998,31 @@ void hydro_substep_dev_cache_set_defer_out_dl(int defer)
 #endif
 }
 
+int hydro_substep_dev_cache_check_deferred_error(void)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    const int had_deferred = g_substep_dev_out_inflight
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+                          || g_substep_first_geom_inflight
+#endif
+                          ;
+    if(had_deferred) {
+        g_substep_dev_out_inflight = 0;
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        g_substep_first_geom_inflight = 0;
+#endif
+        return gizmo_gpu_check_last_error("hydro_substep_deferred_kernel", g_substep_dev_out_rows);
+    }
+#endif
+    return 0;
+}
+
 void hydro_substep_dev_cache_note_stream_fenced(void)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
-    g_substep_dev_out_inflight = 0;
-#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    g_substep_first_geom_inflight = 0;
-#endif
+    (void)hydro_substep_dev_cache_check_deferred_error();
 #endif
 }
 
@@ -3469,12 +3485,21 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
                 if(can_defer_first_fence) {
                     /* Chain directly into HBM kick(0) on the same in-order stream; kick(0) / next fence
-                     * owns device completion and error checking, while g_substep_dev_geom_cells stays retained. */
+                     * owns device completion and calls hydro_substep_dev_cache_check_deferred_error()
+                     * to consume this TU's device sentinel after execution finishes. Check only for an
+                     * immediate launch error here without prematurely consuming the sentinel. */
                     g_substep_dev_out_inflight = 1;
                     g_substep_first_geom_inflight = 1;
-                    first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                    if(GizmoGpuEvent::error_pending()) {
+                        exec.fence(first_k_lbl);
+                        first_kernel_fenced = true;
+                        g_substep_dev_out_inflight = 0;
+                        g_substep_first_geom_inflight = 0;
+                        first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                    }
                 } else {
                     exec.fence(first_k_lbl);
+                    first_kernel_fenced = true;
                     g_substep_first_wakeup_inflight = 0;
                     g_substep_first_geom_inflight = 0;
                     g_substep_dev_out_inflight = 0;
@@ -3489,7 +3514,6 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 fail_first_compact("hydro_substep_first_compact_kernel raised an unknown exception");
                 return;
             }
-            first_kernel_fenced = !can_defer_first_fence;
             if(first_err != 0 || gizmo_controlled_stop_local_reason() != NULL) {
                 hydro_substep_first_geom_release(false, /*already_fenced=*/first_kernel_fenced, /*free_dev_geom=*/true, /*free_wakeup=*/true);
                 return;

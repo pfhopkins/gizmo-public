@@ -1556,7 +1556,7 @@ struct DomainNODE
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
 /* Sparse side-stream record for top-leaves with non-default sink moments:
  * avoids shipping 64-120 B of sink fields on >99.9% of dark top-leaves while
- * preserving exact bit-for-bit unpacked Nodes[] moments across all configs. */
+ * preserving value-identical unpacked Nodes[] moments across all configs. */
 struct DomainSINK
     {
         int leaf_idx;
@@ -1743,8 +1743,14 @@ static int force_exchange_pseudodata_preflight_local(int total_leaves)
     const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
     const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
     const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    const size_t need_bytes = dm_bytes + 5 * rk_bytes;
+    const int need_blocks = 6;
+#else
     const size_t need_bytes = dm_bytes + 3 * rk_bytes;
-    if(!gizmo_alloc_fits_this_rank(need_bytes, 4))
+    const int need_blocks = 4;
+#endif
+    if(!gizmo_alloc_fits_this_rank(need_bytes, need_blocks))
     {
         gizmo_request_controlled_stop(90000077,
             "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
@@ -1885,79 +1891,74 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
 #endif
         }
 
-    if(total_leaves == 0) {return;}
+    if(total_leaves == 0) {
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+        pseudo_sink_valid_pending = 1;
+#endif
+        return;
+    }
 
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
     if(NTask > 1)
     {
         /* Exchange sparse non-default sink top-leaves (typically a few KB total).
-         * Uses gizmo_mpi_allgatherv_typed so large counts never overflow MPI int limits. */
+         * Count/displ buffers are preflighted in Base arena so every rank unconditionally
+         * enters the single MPI_Allgather (my_sink_cnt == -1 signals local OOM without an
+         * extra global MPI_Allreduce). */
         int my_sink_cnt = sink_local_alloc_ok ? (int)pseudo_sink_local_pending.size() : -1;
-        std::vector<int> sink_rcounts;
-        std::vector<int> sink_displs;
-        int sink_ok = sink_local_alloc_ok;
-        try {
-            sink_rcounts.resize((size_t)NTask, 0);
-            sink_displs.resize((size_t)NTask, 0);
-        } catch(const std::bad_alloc &) {
-            sink_ok = 0;
-            my_sink_cnt = -1;
+        int *sink_rcounts = (int *) mymalloc("pseudo_sink_rcounts", (size_t)NTask * sizeof(int));
+        int *sink_displs  = (int *) mymalloc("pseudo_sink_displs",  (size_t)NTask * sizeof(int));
+        MPI_Allgather(&my_sink_cnt, 1, MPI_INT, sink_rcounts, 1, MPI_INT, MPI_COMM_WORLD);
+        int any_sink_err = 0;
+        int64_t tot_sinks = 0;
+        int cnt_overflow = 0;
+        for(int ta = 0; ta < NTask; ta++)
+        {
+            if(sink_rcounts[ta] < 0) {any_sink_err = 1; break;}
+            if(tot_sinks > (int64_t)INT_MAX - (int64_t)sink_rcounts[ta]) {cnt_overflow = 1; break;}
+            sink_displs[ta] = (int)tot_sinks;
+            tot_sinks += (int64_t)sink_rcounts[ta];
         }
-        int all_sink_ok = 0;
-        MPI_Allreduce(&sink_ok, &all_sink_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!all_sink_ok)
+        if(any_sink_err || cnt_overflow)
         {
             gizmo_request_controlled_stop(90000077,
-                "force_exchange_pseudodata_post: OOM allocating sparse DomainSINK side-stream",
+                "force_exchange_pseudodata_post: sparse DomainSINK side-stream OOM or count overflow",
                 __FILE__, __LINE__, __FUNCTION__);
         }
-        else
+        else if(tot_sinks > 0)
         {
-            MPI_Allgather(&my_sink_cnt, 1, MPI_INT, sink_rcounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-            int64_t tot_sinks = 0;
-            int cnt_overflow = 0;
-            for(int ta = 0; ta < NTask; ta++)
+            int glob_ok = 1;
+            try { pseudo_sink_global_pending.resize((size_t)tot_sinks); }
+            catch(const std::bad_alloc &) { glob_ok = 0; }
+            int all_glob_ok = 0;
+            MPI_Allreduce(&glob_ok, &all_glob_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(!all_glob_ok)
             {
-                if(tot_sinks > (int64_t)INT_MAX - (int64_t)sink_rcounts[(size_t)ta]) {cnt_overflow = 1; break;}
-                sink_displs[(size_t)ta] = (int)tot_sinks;
-                tot_sinks += (int64_t)sink_rcounts[(size_t)ta];
-            }
-            if(tot_sinks > 0)
-            {
-                int glob_ok = !cnt_overflow;
-                if(glob_ok)
-                {
-                    try { pseudo_sink_global_pending.resize((size_t)tot_sinks); }
-                    catch(const std::bad_alloc &) { glob_ok = 0; }
-                }
-                int all_glob_ok = 0;
-                MPI_Allreduce(&glob_ok, &all_glob_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-                if(!all_glob_ok)
-                {
-                    pseudo_sink_global_pending.clear();
-                    gizmo_request_controlled_stop(90000077,
-                        "force_exchange_pseudodata_post: OOM or overflow in global DomainSINK side-stream",
-                        __FILE__, __LINE__, __FUNCTION__);
-                }
-                else
-                {
-                    if(my_sink_cnt > 0)
-                    {
-                        memcpy(pseudo_sink_global_pending.data() + sink_displs[(size_t)ThisTask],
-                               pseudo_sink_local_pending.data(),
-                               (size_t)my_sink_cnt * sizeof(struct DomainSINK));
-                    }
-                    gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, pseudo_sink_global_pending.data(),
-                                               sink_rcounts.data(), sink_displs.data(),
-                                               sizeof(struct DomainSINK), MPI_COMM_WORLD);
-                    pseudo_sink_valid_pending = 1;
-                }
+                pseudo_sink_global_pending.clear();
+                gizmo_request_controlled_stop(90000077,
+                    "force_exchange_pseudodata_post: OOM in global DomainSINK side-stream",
+                    __FILE__, __LINE__, __FUNCTION__);
             }
             else
             {
+                if(my_sink_cnt > 0)
+                {
+                    memcpy(pseudo_sink_global_pending.data() + sink_displs[ThisTask],
+                           pseudo_sink_local_pending.data(),
+                           (size_t)my_sink_cnt * sizeof(struct DomainSINK));
+                }
+                gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, pseudo_sink_global_pending.data(),
+                                           sink_rcounts, sink_displs,
+                                           sizeof(struct DomainSINK), MPI_COMM_WORLD);
                 pseudo_sink_valid_pending = 1;
             }
         }
+        else
+        {
+            pseudo_sink_valid_pending = 1;
+        }
+        myfree(sink_displs);
+        myfree(sink_rcounts);
     }
     else
     {
@@ -2039,6 +2040,29 @@ int force_exchange_pseudodata_complete(void)
         MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
         pseudo_request_pending = MPI_REQUEST_NULL;
     }
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    const int sink_stream_failed = !pseudo_sink_valid_pending;
+    if(sink_stream_failed)
+    {
+        /* Sparse sink side-stream failed collectively in post(): dense exchange has been
+         * drained above; skip unpacking incomplete foreign moments, free staging in strict
+         * LIFO order, and return failure (1) so callers skip dependent pseudo-update/scatter. */
+        pseudo_sink_local_pending.clear();
+        pseudo_sink_global_pending.clear();
+        pseudo_sink_valid_pending = 0;
+        myfree(pseudo_recvoffset_pending);
+        myfree(pseudo_recvcounts_pending);
+        myfree(pseudo_elem_offset_pending);
+        myfree(DomainMoment);
+        pseudo_recvoffset_pending = NULL;
+        pseudo_recvcounts_pending = NULL;
+        pseudo_elem_offset_pending = NULL;
+        pseudo_segments_pending = 0;
+        DomainMoment_pending = NULL;
+        return 1;
+    }
+#endif
 
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists
      * being walked here are the ones that were current at issue time. */

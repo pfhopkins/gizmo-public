@@ -2021,9 +2021,14 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
     if(was_hbm_active) {
-        const int overlap_c_max = (!is_last && NTask > 1 && g_level_ghost_strides_valid
-                                   && ghost_provenance_epoch() == g_level_ghost_epoch)
-            ? transport_level_stride_class_for_round(transport_sub) : -1;
+        int overlap_c_max = -1;
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        if(!is_last && NTask > 1 && g_level_ghost_strides_valid
+           && ghost_provenance_epoch() == g_level_ghost_epoch
+           && transport_substep_ghost_record_bytes() == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
+            overlap_c_max = transport_level_stride_class_for_round(transport_sub);
+        }
+#endif
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
