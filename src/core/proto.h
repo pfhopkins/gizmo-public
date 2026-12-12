@@ -801,6 +801,8 @@ extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
 extern "C" int transport_substep_kick_pool_trim_if_idle(void);
 extern "C" int transport_substep_geom_pool_trim_if_idle(void);
 extern "C" int  gradients_dev_pool_trim_if_idle(void);
+extern "C" void gravity_last_ninter_invalidate(void);
+extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);

@@ -118,7 +118,6 @@ static void drift_local_gas_to_current_time(void)
     !defined(MHD_NON_IDEAL) && \
     !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
     !defined(KERNEL_CRK_FACES) && \
-    !defined(COSMIC_RAY_FLUID) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
     !defined(EOS_ELASTIC) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
@@ -181,7 +180,7 @@ static inline void corridor_import_cell_fields(struct gas_cell_data &c, Visit &&
     visit(c.FaceClosureError);
 #endif
     visit(c.InternalEnergyPred);
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     visit(c.Mass);
 #endif
 #ifdef EOS_GENERAL
@@ -250,6 +249,19 @@ static inline void corridor_import_cell_fields(struct gas_cell_data &c, Visit &&
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
     visit(c.E_battery_T2_cell);
+#endif
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergy);
+    visit(c.CosmicRayEnergyPred);
+    visit(c.CosmicRayDiffusionCoeff);
+    visit(c.CosmicRayFluxPred);
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred);
+#endif
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    visit(c.CosmicRay_Number_in_Bin);
+    visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
 #endif
 }
 

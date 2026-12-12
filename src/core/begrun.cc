@@ -385,6 +385,7 @@ void begrun(void)
       All.GPUDriftOffloadMinCount = all.GPUDriftOffloadMinCount;
       All.GPUTreeWalkOffloadMinCount = all.GPUTreeWalkOffloadMinCount;
       All.GravityHostWalkBelowActive = all.GravityHostWalkBelowActive;
+      All.GravityHostWalkMaxWork = all.GravityHostWalkMaxWork;
       All.HostThreadMinCount = all.HostThreadMinCount;
       All.TreeUpdateHostBelowActive = all.TreeUpdateHostBelowActive;
       All.TreeUpdateFullSweep_ActiveFraction = all.TreeUpdateFullSweep_ActiveFraction;
@@ -2220,6 +2221,10 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.GravityHostWalkBelowActive;
         id[nt++] = INT;
 
+        strcpy(tag[nt], "GravityHostWalkMaxWork");
+        addr[nt] = &All.GravityHostWalkMaxWork;
+        id[nt++] = INT;
+
         strcpy(tag[nt], "HostThreadMinCount");
         addr[nt] = &All.HostThreadMinCount;
         id[nt++] = INT;
@@ -3373,6 +3378,7 @@ void read_parameter_file(char *fname)
                    strcmp("GPUDriftOffloadMinCount",tag[i])==0 || strcmp("GPUTreeWalkOffloadMinCount",tag[i])==0 || strcmp("GravityHostWalkBelowActive",tag[i])==0 ||
                    strcmp("HostThreadMinCount",tag[i])==0)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
+                if(strcmp("GravityHostWalkMaxWork",tag[i])==0) {*((int *)addr[i])=16384; continue;} /* unset -> 16384 interactions/particle heavy-straggler GPU override (0 disables) */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
                 if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
 #if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
@@ -3857,6 +3863,10 @@ void read_parameter_file(char *fname)
        All.GPUDriftOffloadMinCount < -1 || All.GPUTreeWalkOffloadMinCount < -1 || All.GravityHostWalkBelowActive < -1)
     {
         if(ThisTask==0) {printf("GPUElementOffloadMinCount, GPUTreeOffloadMinCount, GPUParticleLoopOffloadMinCount, GPUDriftOffloadMinCount, GPUTreeWalkOffloadMinCount and GravityHostWalkBelowActive must be >= -1 (-1 = unset, 0 = the device whenever there is any work, positive = the rank-local count from which the work moves to the device)\n");} endrun(1);
+    }
+    if(All.GravityHostWalkMaxWork < 0)
+    {
+        if(ThisTask==0) {printf("GravityHostWalkMaxWork must be >= 0 (0 = disabled, positive = work scale for host->device override at 4x per recorded element or 576x per rank)\n");} endrun(1);
     }
     if(All.HostThreadMinCount < -1)
     {

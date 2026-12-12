@@ -84,6 +84,7 @@ void force_drift_node(int no, integertime time1);
  *  GravityHostWalkBelowActive or derived from GPUTreeOffloadMinCount). A count policy only;
  *  the dynamic tree update routes on its own count and guard in force_update_tree. */
 int gravity_walk_route_to_host(long long n_local_active);
+int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so

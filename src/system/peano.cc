@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
 #include <float.h>
 #include <algorithm>
 
@@ -285,16 +286,38 @@ static long coincident_pass(int do_repair, long nseen, long *nfailed)
 int peano_hilbert_order(void)
 {
   if(ghost_require_no_live_pool_for_layout_change("peano_hilbert_order")) {return 0;}
+  gravity_last_ninter_invalidate();
   mg_note_gas_slots_changed(); /* the gas cells are reordered */
   int i; PRINT_STATUS("Begin Peano-Hilbert order...");
   static int first_ordering = 1;   /* the cross-block pass is input validation: first ordering only */
   long ndup_local = 0;
 
+  long n_gas_bytes = 0, n_part_bytes = 0;
+#ifdef _OPENMP
+  const int use_omp_gas = (N_gas > 0) && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_gas);
+  const int n_nongas_all = NumPart - N_gas;
+  const int use_omp_part = (n_nongas_all > 0) && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_nongas_all);
+  size_t gas_elem_sz = sizeof(struct particle_data);
+  if(sizeof(struct gas_cell_data) > gas_elem_sz) {gas_elem_sz = sizeof(struct gas_cell_data);}
+#ifdef CHIMES
+  if(sizeof(struct gasVariables) > gas_elem_sz) {gas_elem_sz = sizeof(struct gasVariables);}
+#endif
+  if(use_omp_gas) {n_gas_bytes = (long) (gas_elem_sz * (size_t) N_gas);}
+  if(use_omp_part) {n_part_bytes = (long) (sizeof(struct particle_data) * (size_t) n_nongas_all);}
+  const long long peano_scratch_bytes = (n_gas_bytes > n_part_bytes) ? (long long) n_gas_bytes : (long long) n_part_bytes;
+  /* Always call collectively across all ranks (ranks with 0 bytes contribute 0 to the node sum). */
+  const int peano_scratch_admitted = gizmo_node_headroom_admits(peano_scratch_bytes);
+#else
+  (void) n_gas_bytes; (void) n_part_bytes;
+#endif
+
   if(N_gas)
     {
       mp = (struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * N_gas);
-      Id = (int *) mymalloc("Id", sizeof(int) * N_gas);
 
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) if(use_omp_gas)
+#endif
       for(i = 0; i < N_gas; i++)
 	{
 	  mp[i].index = i;
@@ -307,42 +330,145 @@ int peano_hilbert_order(void)
        * ordering is covered by the fuller index-based pass below instead, so it is skipped here. */
       if(!first_ordering) {ndup_local += scan_block_for_coincident(mp, N_gas, ndup_local);}
 
+      long long gas_moved = 0;
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) reduction(+:gas_moved) if(use_omp_gas)
+#endif
       for(i = 0; i < N_gas; i++)
-	Id[mp[i].index] = i;
+	{
+	  if(mp[i].index != i) {gas_moved += 1;}
+	}
 
-      reorder_gas();
+      if(gas_moved)
+	{
+	  int reordered_parallel = 0;
+#ifdef _OPENMP
+	  if(use_omp_gas && !ghost_require_no_live_pool_for_layout_change("reorder_gas"))
+	    {
+	      const size_t scratch_bytes = gas_elem_sz * (size_t) N_gas;
+	      const size_t scratch_align = 64u;
+	      const int use_arena = (scratch_bytes + (64ULL * 1024ULL * 1024ULL) <= FreeBytes);
+	      void *scratch = NULL;
+	      if(use_arena)
+		{
+		  scratch = mymalloc("peano_scratch", scratch_bytes);
+		}
+	      else if(peano_scratch_admitted)
+		{
+		  scratch = ::operator new(scratch_bytes, std::align_val_t(scratch_align), std::nothrow);
+		}
+	      if(scratch)
+		{
+		  struct particle_data *tmp_p = (struct particle_data *) scratch;
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {tmp_p[k] = P[mp[k].index];}
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {P[k] = tmp_p[k];}
 
-      myfree(Id);
+		  struct gas_cell_data *tmp_g = (struct gas_cell_data *) scratch;
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {tmp_g[k] = CellP[mp[k].index];}
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {CellP[k] = tmp_g[k];}
+
+#ifdef CHIMES
+		  struct gasVariables *tmp_c = (struct gasVariables *) scratch;
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {tmp_c[k] = ChimesGasVars[mp[k].index];}
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < N_gas; k++) {ChimesGasVars[k] = tmp_c[k];}
+#endif
+		  if(use_arena) {myfree(scratch);}
+		  else {::operator delete(scratch, std::align_val_t(scratch_align));}
+		  reordered_parallel = 1;
+		}
+	    }
+#endif
+	  if(!reordered_parallel)
+	    {
+	      Id = (int *) mymalloc("Id", sizeof(int) * N_gas);
+	      for(i = 0; i < N_gas; i++)
+		Id[mp[i].index] = i;
+	      reorder_gas();
+	      myfree(Id);
+	    }
+	}
+
       myfree(mp);
     }
 
 
   if(NumPart - N_gas > 0)
     {
+      const int n_nongas = NumPart - N_gas;
       mp =
-	(struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * (NumPart - N_gas));
+	(struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * n_nongas);
       mp -= (N_gas);
 
-      Id = (int *) mymalloc("Id", sizeof(int) * (NumPart - N_gas));
-      Id -= (N_gas);
-
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) if(use_omp_part)
+#endif
       for(i = N_gas; i < NumPart; i++)
 	{
 	  mp[i].index = i;
 	  mp[i].key = Key[i];
 	}
 
-      mysort_peano(mp + N_gas, NumPart - N_gas, sizeof(struct peano_hilbert_data), peano_compare_key);
+      mysort_peano(mp + N_gas, n_nongas, sizeof(struct peano_hilbert_data), peano_compare_key);
 
-      if(!first_ordering) {ndup_local += scan_block_for_coincident(mp + N_gas, NumPart - N_gas, ndup_local);}
+      if(!first_ordering) {ndup_local += scan_block_for_coincident(mp + N_gas, n_nongas, ndup_local);}
 
+      long long part_moved = 0;
+#ifdef _OPENMP
+      #pragma omp parallel for schedule(static) reduction(+:part_moved) if(use_omp_part)
+#endif
       for(i = N_gas; i < NumPart; i++)
-	Id[mp[i].index] = i;
+	{
+	  if(mp[i].index != i) {part_moved += 1;}
+	}
 
-      reorder_particles();
+      if(part_moved)
+	{
+	  int reordered_parallel = 0;
+#ifdef _OPENMP
+	  if(use_omp_part && !ghost_require_no_live_pool_for_layout_change("reorder_particles"))
+	    {
+	      const size_t scratch_bytes = sizeof(struct particle_data) * (size_t) n_nongas;
+	      const size_t scratch_align = 64u;
+	      const int use_arena = (scratch_bytes + (64ULL * 1024ULL * 1024ULL) <= FreeBytes);
+	      struct particle_data *tmp_p = NULL;
+	      if(use_arena)
+		{
+		  tmp_p = (struct particle_data *) mymalloc("peano_scratch", scratch_bytes);
+		}
+	      else if(peano_scratch_admitted)
+		{
+		  tmp_p = (struct particle_data *) ::operator new(scratch_bytes, std::align_val_t(scratch_align), std::nothrow);
+		}
+	      if(tmp_p)
+		{
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < n_nongas; k++) {tmp_p[k] = P[mp[N_gas + k].index];}
+		  #pragma omp parallel for schedule(static)
+		  for(int k = 0; k < n_nongas; k++) {P[N_gas + k] = tmp_p[k];}
+		  if(use_arena) {myfree(tmp_p);}
+		  else {::operator delete(tmp_p, std::align_val_t(scratch_align));}
+		  reordered_parallel = 1;
+		}
+	    }
+#endif
+	  if(!reordered_parallel)
+	    {
+	      Id = (int *) mymalloc("Id", sizeof(int) * n_nongas);
+	      Id -= (N_gas);
+	      for(i = N_gas; i < NumPart; i++)
+		Id[mp[i].index] = i;
+	      reorder_particles();
+	      Id += N_gas;
+	      myfree(Id);
+	    }
+	}
 
-      Id += N_gas;
-      myfree(Id);
       mp += N_gas;
       myfree(mp);
     }

@@ -1833,6 +1833,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 : gizmo_sym_neighbor_list.offsets[n_rows_now];
         }
     }
+    /* On unified-memory GPU or host-default builds where CellP_gpu aliases CellP_host,
+     * the non-cached substep kernel can write transport Dt_* directly into CellP[ii],
+     * eliminating full hydro_data_out allocation, staging copy, and host scatter on
+     * configs without HYDRO_PAIR_SUBSTEP_CACHED_GEOM (e.g., TRANSPORT_SUBCYCLE_COOLING
+     * or COSMIC_RAY_FLUID). Discrete-HBM builds keep direct_substep_out=0 here. */
+    if(!direct_substep_out && !g_transport_substep_flush_failed
+       && substep_mode != HYDRO_PAIR_HYDRO_PASS
+       && (gizmo_particle_storage_device_reads_in_place() || g_substep_run_on_host)) {
+        direct_substep_out = 1;
+    }
     if(!g_transport_substep_flush_failed && !direct_substep_out) {
         transport_flux_initial_operations(n_rows_now);
     }

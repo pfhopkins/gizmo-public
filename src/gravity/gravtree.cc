@@ -32,6 +32,20 @@ int gravity_walk_route_to_host(long long n_local_active)
     return gizmo_gpu_offload_takes(GPU_OFFLOAD_GRAVITY_WALK, n_local_active) ? 0 : 1;
 }
 
+int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)
+{
+    if(!gravity_walk_route_to_host(n_local_active)) {return 0;}
+    if(idx_list && n_local_active > 0 && gravity_walk_should_override_host_to_gpu(idx_list, (int) n_local_active)) {return 0;}
+    return 1;
+}
+
+/* Compact host-candidate index cursor for gravity_primary_loop(): when Ewald_iter==0
+ * and gpu_gravtree_walk_primary() already filtered ActiveParticleList into a compact
+ * ascending list of positions, gravity_primary_loop() walks only those entries instead
+ * of rescanning all of ActiveParticleList under the OpenMP critical section. */
+static const int *GravPrimaryCandPos = NULL;
+static int        GravPrimaryLoopLen = 0;
+
 /*! \file gravtree.c
  *  \brief main driver routines for gravitational (short-range) force computation
  *
@@ -425,28 +439,53 @@ void gravity_tree(void)
      * redoes the walks puts both back instead of also counting the abandoned pass. Sized by the active
      * set, never by NumPart, and released with the call. Not in the arena: an import repair below frees
      * and reallocates the tree, which sits beneath it. */
-    std::vector<float> grav_work_at_call_start(ActiveParticleList.size());
-    std::vector<signed char> grav_work_bin_at_call_start(ActiveParticleList.size());
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {grav_work_at_call_start[ii] = P[ActiveParticleList[ii]].GravWork; grav_work_bin_at_call_start[ii] = P[ActiveParticleList[ii]].MinGravWorkBin;}
+    const size_t n_active_list = ActiveParticleList.size();
+    std::vector<float> grav_work_at_call_start(n_active_list);
+    std::vector<signed char> grav_work_bin_at_call_start(n_active_list);
+#ifdef _OPENMP
+    const int use_omp_grav_init = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_active_list);
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
+#endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {
+        const int idx = ActiveParticleList[ii];
+        grav_work_at_call_start[ii] = P[idx].GravWork;
+        grav_work_bin_at_call_start[ii] = P[idx].MinGravWorkBin;
+    }
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
     /* The walk writes this input of needs_new_treeforce(); a pass redone after a decomposition must decide from the value
      * this call started with, or a particle the abandoned walk computed could be finalized as one it skipped. */
-    std::vector<MyFloat> feedback_time_at_call_start(ActiveParticleList.size());
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
+    std::vector<MyFloat> feedback_time_at_call_start(n_active_list);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
+#endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     /* The walk updates StellarDilationRadius and resets StellarDilationCandidate (read by needs_new_treeforce);
      * restore both on LET patch/repair retries so a redone pass starts from the same window and candidacy. */
-    std::vector<MyFloat> stellar_r_at_call_start(ActiveParticleList.size());
-    std::vector<MyFloat> stellar_cand_at_call_start(ActiveParticleList.size());
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {stellar_r_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationRadius; stellar_cand_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationCandidate;}
+    std::vector<MyFloat> stellar_r_at_call_start(n_active_list);
+    std::vector<MyFloat> stellar_cand_at_call_start(n_active_list);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
 #endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {
+        const int idx = ActiveParticleList[ii];
+        stellar_r_at_call_start[ii] = P[idx].StellarDilationRadius;
+        stellar_cand_at_call_start[ii] = P[idx].StellarDilationCandidate;
+    }
+#endif
+    gravity_last_ninter_prepare(NumPart);
 gravity_walk_attempt:
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
     {
         NextParticle = 0;	/* begin with this index */
+        GravPrimaryCandPos = NULL;
+        GravPrimaryLoopLen = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
+#endif
         for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
@@ -471,6 +510,22 @@ gravity_walk_attempt:
         tend = my_second();
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
+        if(Ewald_iter == 0) {
+            if(host_candidates == 0) {
+                /* Device walk completed all candidates or candidacy skipped every active particle;
+                 * skip the host OpenMP loop while still reaching the collective MPI_Allreduce below. */
+                GravPrimaryCandPos = NULL;
+                GravPrimaryLoopLen = 0;
+                NextParticle = 0;
+            } else {
+                const int *cand_pos = NULL;
+                const int cand_n = gpu_gravtree_host_candidates(&cand_pos);
+                if(cand_pos && cand_n == host_candidates) {
+                    GravPrimaryCandPos = cand_pos;
+                    GravPrimaryLoopLen = cand_n;
+                }
+            }
+        }
         gravity_walk_workspace_allocate(host_candidates);
 
         do /* primary point-element loop */
@@ -478,16 +533,18 @@ gravity_walk_attempt:
             iter++;
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
+            if(NextParticle < GravPrimaryLoopLen) {
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
-            {
+                {
 #ifdef _OPENMP
-                int mainthreadid = omp_get_thread_num();
+                    int mainthreadid = omp_get_thread_num();
 #else
-                int mainthreadid = 0;
+                    int mainthreadid = 0;
 #endif
-                gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
+                    gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
+                }
             }
             tend = my_second(); timetree1 += timediff(tstart, tend);
 
@@ -535,7 +592,7 @@ gravity_walk_attempt:
              * point, the GIZMO_GPU_ARENA_DEBUG=1 byte-compare guard will abort
              * with the site name -- rely on that trip wire instead of a
              * cargo-cult invalidate. */
-            if(NextParticle >= (int)ActiveParticleList.size()) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
+            if(NextParticle >= GravPrimaryLoopLen) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
             tstart = my_second();
             MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD); /* call an allreduce to figure out if all tasks are also done here, otherwise we need to iterate */
             tend = my_second(); timewait2 += timediff(tstart, tend);
@@ -968,6 +1025,9 @@ gravity_walk_attempt:
      * unattributed. */
     cpu_charge(CPU_TREEWALK1, timeall - timewait2);
     cpu_charge(CPU_TREEWAIT2, timewait2);
+#ifndef SELFGRAVITY_OFF
+    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
+#endif
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
      * write the report, and in one reduction per operation and type. */
@@ -1105,6 +1165,7 @@ void *gravity_primary_loop(void *p)
     auto commit_target = [&](int target, int n_interactions)
     {
         gravity_record_walk_work(target, n_interactions);
+        gravity_last_ninter_record(target, n_interactions);
 #ifdef _OPENMP
 #pragma omp atomic
 #endif
@@ -1120,9 +1181,11 @@ void *gravity_primary_loop(void *p)
 #pragma omp critical(_nextlistgravprim_)
 #endif
         {
-            while(batch_count < GravWalkBatchCap && BufferFullFlag == 0 && NextParticle < (int)ActiveParticleList.size())
+            while(batch_count < GravWalkBatchCap && BufferFullFlag == 0 && NextParticle < GravPrimaryLoopLen)
             {
-                int pos = NextParticle, idx = ActiveParticleList[NextParticle]; NextParticle++;
+                int pos = GravPrimaryCandPos ? GravPrimaryCandPos[NextParticle] : NextParticle;
+                int idx = ActiveParticleList[pos];
+                NextParticle++;
                 if(!ProcessedFlag[idx]) {batch_pos[batch_count] = pos; batch[batch_count++] = idx;}
             }
         }

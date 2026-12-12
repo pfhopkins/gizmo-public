@@ -4136,6 +4136,7 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
 
 void domain_exchange(void)
 {
+    gravity_last_ninter_invalidate();
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
   long count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
   long *count, *count_gas, *offset, *offset_gas;

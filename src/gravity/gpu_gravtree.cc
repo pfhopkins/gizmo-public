@@ -18,8 +18,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include <vector>
+#include <algorithm>
 #include <type_traits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <Kokkos_Core.hpp>
 
@@ -312,6 +316,385 @@ static double *tu_drift_kick_table_dev = NULL;
 static char   *tu_grav_walk_scratch_buf = NULL;
 static size_t  tu_grav_walk_scratch_cap = 0;
 
+/* Pre-filtered ascending ActiveParticleList positions for the host walk when
+ * gpu_gravtree_walk_primary() routes candidates to the host loop. Owned here
+ * and cleared on every walk entry and in gpu_gravtree_tables_release(). */
+static std::vector<int> g_grav_host_cand_pos;
+
+extern "C" int gpu_gravtree_host_candidates(const int **pos_out)
+{
+    if(pos_out) {*pos_out = g_grav_host_cand_pos.empty() ? NULL : g_grav_host_cand_pos.data();}
+    return (int) g_grav_host_cand_pos.size();
+}
+
+/* Per-particle last-walk interaction count predictor (GravityHostWalkMaxWork).
+ * Epoch-stamped uint64_t entries (upper 32 bits = epoch, lower 32 bits = count)
+ * avoid O(NumPart) zeroing on domain/rearrange/peano invalidations. Timebin means
+ * survive invalidations as fallback estimates for newly moved particles. */
+static std::vector<uint64_t> g_last_grav_ninter;
+static uint32_t              g_last_grav_ninter_epoch = 1u;
+static long long             g_last_mean_ia_by_bin[TIMEBINS] = {0};
+static long long             g_last_max_known_mean_ia = 0;
+
+static inline bool gravity_last_ninter_is_enabled(void)
+{
+    return (gizmo_gpu_default_space_is_host() == 0) &&
+           (All.GravityHostWalkMaxWork > 0) &&
+           (gizmo_gpu_offload_min_count(GPU_OFFLOAD_GRAVITY_WALK) > 0);
+}
+
+extern "C" void gravity_last_ninter_invalidate(void)
+{
+    g_last_grav_ninter_epoch++;
+    if(g_last_grav_ninter_epoch == 0u) {
+        std::fill(g_last_grav_ninter.begin(), g_last_grav_ninter.end(), 0ULL);
+        g_last_grav_ninter_epoch = 1u;
+    }
+}
+
+extern "C" void gravity_last_ninter_free(void)
+{
+    std::vector<uint64_t>().swap(g_last_grav_ninter);
+    g_last_grav_ninter_epoch = 1u;
+    for(int tb = 0; tb < TIMEBINS; tb++) {g_last_mean_ia_by_bin[tb] = 0;}
+    g_last_max_known_mean_ia = 0;
+}
+
+extern "C" void gravity_last_ninter_prepare(int nslots)
+{
+    if(!gravity_last_ninter_is_enabled() || nslots <= 0) {
+        if(g_last_grav_ninter.capacity() > 0) {gravity_last_ninter_free();}
+        return;
+    }
+    const size_t need = (size_t) nslots;
+    if(need > g_last_grav_ninter.size()) {
+        try {
+            if(need > g_last_grav_ninter.capacity()) {
+                g_last_grav_ninter.reserve(need + need / 8u + 1024u);
+            }
+            g_last_grav_ninter.resize(need, 0ULL);
+        } catch(const std::bad_alloc &) {
+            gravity_last_ninter_free();
+        }
+    }
+}
+
+extern "C" void gravity_last_ninter_record(int target, int n_interactions)
+{
+    if((unsigned) target < g_last_grav_ninter.size()) {
+        const uint32_t val = (n_interactions > 0) ? (uint32_t) n_interactions : 0u;
+        g_last_grav_ninter[(size_t) target] = ((uint64_t) g_last_grav_ninter_epoch << 32) | (uint64_t) val;
+    }
+}
+
+extern "C" unsigned int gravity_last_ninter_get(int target)
+{
+    if((unsigned) target >= g_last_grav_ninter.size()) {return 0u;}
+    const uint64_t packed = g_last_grav_ninter[(size_t) target];
+    return ((uint32_t) (packed >> 32) == g_last_grav_ninter_epoch) ? (unsigned int) (packed & 0xffffffffULL) : 0u;
+}
+
+extern "C" void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start)
+{
+    if(!gravity_last_ninter_is_enabled() || !active_list || !grav_work_start || n_active <= 0) {return;}
+    long long bin_sum[TIMEBINS] = {0};
+    long long bin_cnt[TIMEBINS] = {0};
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active)) {
+#pragma omp parallel
+        {
+            long long local_sum[TIMEBINS] = {0};
+            long long local_cnt[TIMEBINS] = {0};
+#pragma omp for schedule(static)
+            /* Note: P[i].GravWork is a float accumulator, so incremental dw loses LSB
+             * resolution once GravWork >= 2^24; acceptable here since this feeds routing only. */
+            for(int ii = 0; ii < n_active; ii++) {
+                const int i = active_list[ii];
+                const double dw = (double) P[i].GravWork - (double) grav_work_start[ii];
+                if(dw > 0.0) {
+                    const int tb = P[i].TimeBin;
+                    if(tb >= 0 && tb < TIMEBINS) {
+                        local_sum[tb] += (long long) (dw + 0.5);
+                        local_cnt[tb] += 1;
+                    }
+                }
+            }
+#pragma omp critical(grav_last_ninter_bin_means)
+            {
+                for(int tb = 0; tb < TIMEBINS; tb++) {
+                    bin_sum[tb] += local_sum[tb];
+                    bin_cnt[tb] += local_cnt[tb];
+                }
+            }
+        }
+    } else
+#endif
+    {
+        for(int ii = 0; ii < n_active; ii++) {
+            const int i = active_list[ii];
+            const double dw = (double) P[i].GravWork - (double) grav_work_start[ii];
+            if(dw > 0.0) {
+                const int tb = P[i].TimeBin;
+                if(tb >= 0 && tb < TIMEBINS) {
+                    bin_sum[tb] += (long long) (dw + 0.5);
+                    bin_cnt[tb] += 1;
+                }
+            }
+        }
+    }
+    long long max_mean = 0;
+    for(int tb = 0; tb < TIMEBINS; tb++) {
+        if(bin_cnt[tb] > 0) {
+            const long long mean_tb = (bin_sum[tb] + bin_cnt[tb] - 1) / bin_cnt[tb];
+            g_last_mean_ia_by_bin[tb] = (mean_tb > 0) ? mean_tb : 1;
+        }
+        if(g_last_mean_ia_by_bin[tb] > max_mean) {max_mean = g_last_mean_ia_by_bin[tb];}
+    }
+    g_last_max_known_mean_ia = max_mean;
+}
+
+static long long gravity_walk_estimate_work(const int *idx, int n_active, unsigned int *max_known_out)
+{
+    unsigned int max_known = 0u;
+    long long est_total = 0;
+    if(!gravity_last_ninter_is_enabled() || !idx || n_active <= 0) {
+        if(max_known_out) {*max_known_out = 0u;}
+        return 0;
+    }
+    for(int a = 0; a < n_active; a++) {
+        const int i = idx[a];
+        const unsigned int known = gravity_last_ninter_get(i);
+        if(known > 0u) {
+            if(known > max_known) {max_known = known;}
+            est_total += (long long) known;
+        } else {
+            const int tb = P[i].TimeBin;
+            const long long imp = (tb >= 0 && tb < TIMEBINS && g_last_mean_ia_by_bin[tb] > 0)
+                                      ? g_last_mean_ia_by_bin[tb]
+                                      : g_last_max_known_mean_ia;
+            est_total += imp;
+        }
+    }
+    if(max_known_out) {*max_known_out = max_known;}
+    return est_total;
+}
+
+extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_active)
+{
+    if(!gravity_last_ninter_is_enabled() || !idx || n_active <= 0) {return 0;}
+    const long long per_part_cap = (long long) All.GravityHostWalkMaxWork;
+    /* Rank-local work cap: 576 * GravityHostWalkMaxWork (equivalent to 32 active host-walk
+     * chunks of 18 threads at the per-particle cap, ~9.4M interactions at default 16384),
+     * preventing medium-N high-ia/part steps from stalling on host threads. Single-particle
+     * straggler override requires 4 * GravityHostWalkMaxWork (65536 default) on an actual
+     * recorded count (never imputed timebin means) so tiny-N steps stay on host unless a
+     * truly extreme collapsed-core straggler would stall one CPU thread. */
+    static constexpr long long GRAV_HOST_WALK_RANK_WORK_MULT = 576LL;
+    static constexpr long long GRAV_HOST_WALK_SINGLE_MULT    = 4LL;
+    const long long rank_work_cap = per_part_cap * GRAV_HOST_WALK_RANK_WORK_MULT;
+    const long long single_cap    = per_part_cap * GRAV_HOST_WALK_SINGLE_MULT;
+    unsigned int max_known = 0u;
+    const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
+    return ((long long) max_known >= single_cap || est_total >= rank_work_cap) ? 1 : 0;
+}
+
+/* Compact device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf().
+ * Built only on GPU backends for large or heavy walks (num_active > 256 &&
+ * (num_active * 64 >= NumPart || estimated_work >= 4 * NumPart)) so small-N
+ * low-work steps stay strictly O(N_active). Populated via the SSOT
+ * gpu_grav_particle_source_at() and gpu_force_softening_kernel_radius() helpers
+ * in double precision for 0-ULP parity. */
+#if !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_MOTION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(HERMITE_INTEGRATION) && !defined(DM_SCALARFIELD_SCREENING) && !defined(GRAVITY_SPHERICAL_SYMMETRY)
+#define GIZMO_GPU_GRAV_LEAF_PACK_ENABLED 1
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE) || defined(SINK_CALC_DISTANCES) || defined(STELLAR_DILATION_LOCAL_FRAME)
+#define GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL 1
+struct alignas(32) gpu_grav_leaf_pack_t {
+    double pos[3];
+    double mass;
+    double h_p;
+    double zeta_sec;
+    double vel[3];
+    double max_feedback_vel;
+    int    type;
+    int    _pad0;
+    double _pad1;
+};
+static_assert(sizeof(gpu_grav_leaf_pack_t) == 96, "gpu_grav_leaf_pack_t with velocity must span 96 bytes");
+#else
+struct alignas(64) gpu_grav_leaf_pack_t {
+    double pos[3];
+    double mass;
+    double h_p;
+    double zeta_sec;
+    int    type;
+    int    _pad0;
+    double _pad1;
+};
+static_assert(sizeof(gpu_grav_leaf_pack_t) == 64, "gpu_grav_leaf_pack_t must span one 64-byte cache line");
+#endif
+
+static gpu_grav_leaf_pack_t *g_grav_leaf_pack = NULL;
+static int                   g_grav_leaf_pack_cap = 0;
+static int                   g_grav_leaf_pack_in_use = 0;
+
+static void grav_leaf_pack_release_unfenced(void)
+{
+    if(g_grav_leaf_pack) {
+        gizmo_gpu_free_device_unfenced(g_grav_leaf_pack);
+        g_grav_leaf_pack = NULL;
+    }
+    g_grav_leaf_pack_cap = 0;
+}
+
+static gpu_grav_leaf_pack_t *grav_leaf_pack_acquire(int npart)
+{
+    if(npart <= 0) {return NULL;}
+    if(g_grav_leaf_pack && npart <= g_grav_leaf_pack_cap) {return g_grav_leaf_pack;}
+    Kokkos::fence("grav_leaf_pack_realloc");
+    grav_leaf_pack_release_unfenced();
+    const size_t bytes_exact = (size_t) npart * sizeof(gpu_grav_leaf_pack_t);
+    int cap = npart + (npart >> 3) + 1024;
+    if(cap < npart) {cap = npart;}
+    size_t bytes_cap = (size_t) cap * sizeof(gpu_grav_leaf_pack_t);
+    if(gizmo_device_has_room(bytes_cap, 0.75)) {
+        g_grav_leaf_pack = (gpu_grav_leaf_pack_t *) gizmo_gpu_alloc_device(bytes_cap, "grav_leaf_pack");
+        if(g_grav_leaf_pack) {g_grav_leaf_pack_cap = cap; return g_grav_leaf_pack;}
+    }
+    if(cap > npart && gizmo_device_has_room(bytes_exact, 0.75)) {
+        g_grav_leaf_pack = (gpu_grav_leaf_pack_t *) gizmo_gpu_alloc_device(bytes_exact, "grav_leaf_pack");
+        if(g_grav_leaf_pack) {g_grav_leaf_pack_cap = npart; return g_grav_leaf_pack;}
+    }
+    g_grav_leaf_pack_cap = 0;
+    return NULL;
+}
+#endif
+
+#if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+/* Persistent device-HBM source payload arrays (RT/sink/CR) for eager GPU walks.
+ * Eliminates per-step SharedSpace alloc/free + host memset + NVLink-C2C reads inside
+ * the gravity walk. Trimmed under device memory pressure and released at shutdown. */
+static int            g_grav_src_cap    = 0;
+static int            g_grav_src_in_use = 0;
+#ifdef RT_USE_GRAVTREE
+static MyFloat       *g_grav_src_lum     = NULL;
+#ifdef CHIMES_STELLAR_FLUXES
+static double        *g_grav_src_lum_G0  = NULL;
+static double        *g_grav_src_lum_ion = NULL;
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+static MyFloat       *g_grav_bh_lum   = NULL;
+static Vec3<MyFloat> *g_grav_bh_angle = NULL;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+static MyFloat       *g_grav_cr_inject = NULL;
+#endif
+
+static void grav_src_dev_release_unfenced(void)
+{
+#ifdef RT_USE_GRAVTREE
+#ifdef CHIMES_STELLAR_FLUXES
+    if(g_grav_src_lum_ion) {gizmo_gpu_free_device_unfenced(g_grav_src_lum_ion); g_grav_src_lum_ion = NULL;}
+    if(g_grav_src_lum_G0)  {gizmo_gpu_free_device_unfenced(g_grav_src_lum_G0);  g_grav_src_lum_G0  = NULL;}
+#endif
+    if(g_grav_src_lum) {gizmo_gpu_free_device_unfenced(g_grav_src_lum); g_grav_src_lum = NULL;}
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(g_grav_bh_angle) {gizmo_gpu_free_device_unfenced(g_grav_bh_angle); g_grav_bh_angle = NULL;}
+    if(g_grav_bh_lum)   {gizmo_gpu_free_device_unfenced(g_grav_bh_lum);   g_grav_bh_lum   = NULL;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(g_grav_cr_inject) {gizmo_gpu_free_device_unfenced(g_grav_cr_inject); g_grav_cr_inject = NULL;}
+#endif
+    g_grav_src_cap = 0;
+}
+
+static bool grav_src_dev_has_bufs(void)
+{
+    return (g_grav_src_cap > 0);
+}
+
+static bool grav_src_dev_acquire(int npart)
+{
+    if(npart <= 0 || gizmo_gpu_default_space_is_host() != 0) {return false;}
+    if(npart <= g_grav_src_cap && grav_src_dev_has_bufs()) {return true;}
+    Kokkos::fence("grav_src_dev_realloc");
+    grav_src_dev_release_unfenced();
+    size_t per_part_bytes = 0;
+#ifdef RT_USE_GRAVTREE
+    per_part_bytes += (size_t) N_RT_FREQ_BINS * sizeof(MyFloat);
+#ifdef CHIMES_STELLAR_FLUXES
+    per_part_bytes += 2u * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double);
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    per_part_bytes += sizeof(MyFloat) + sizeof(Vec3<MyFloat>);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    per_part_bytes += sizeof(MyFloat);
+#endif
+    int cap = npart + (npart >> 3) + 1024;
+    if(cap < npart) {cap = npart;}
+    if(!gizmo_device_has_room((size_t) cap * per_part_bytes, 0.75)) {
+        cap = npart;
+        if(!gizmo_device_has_room((size_t) cap * per_part_bytes, 0.75)) {return false;}
+    }
+    bool ok = true;
+#ifdef RT_USE_GRAVTREE
+    if(ok) {
+        g_grav_src_lum = (MyFloat *) gizmo_gpu_alloc_device((size_t) cap * N_RT_FREQ_BINS * sizeof(MyFloat), "grav_src_lum");
+        if(!g_grav_src_lum) {ok = false;}
+    }
+#ifdef CHIMES_STELLAR_FLUXES
+    if(ok) {
+        g_grav_src_lum_G0  = (double *) gizmo_gpu_alloc_device((size_t) cap * CHIMES_LOCAL_UV_NBINS * sizeof(double), "grav_src_lum_G0");
+        g_grav_src_lum_ion = (double *) gizmo_gpu_alloc_device((size_t) cap * CHIMES_LOCAL_UV_NBINS * sizeof(double), "grav_src_lum_ion");
+        if(!g_grav_src_lum_G0 || !g_grav_src_lum_ion) {ok = false;}
+    }
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(ok) {
+        g_grav_bh_lum   = (MyFloat *)       gizmo_gpu_alloc_device((size_t) cap * sizeof(MyFloat), "grav_bh_lum");
+        g_grav_bh_angle = (Vec3<MyFloat> *) gizmo_gpu_alloc_device((size_t) cap * sizeof(Vec3<MyFloat>), "grav_bh_angle");
+        if(!g_grav_bh_lum || !g_grav_bh_angle) {ok = false;}
+    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(ok) {
+        g_grav_cr_inject = (MyFloat *) gizmo_gpu_alloc_device((size_t) cap * sizeof(MyFloat), "grav_cr_inject");
+        if(!g_grav_cr_inject) {ok = false;}
+    }
+#endif
+    if(!ok) {
+        grav_src_dev_release_unfenced();
+        return false;
+    }
+    g_grav_src_cap = cap;
+    return true;
+}
+#endif
+
+extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
+{
+    int trimmed = 0;
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    if(g_grav_leaf_pack_in_use == 0 && g_grav_leaf_pack != NULL) {
+        Kokkos::fence("grav_leaf_pack_trim");
+        grav_leaf_pack_release_unfenced();
+        trimmed = 1;
+    }
+#endif
+#if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+    if(g_grav_src_in_use == 0 && grav_src_dev_has_bufs()) {
+        if(!trimmed) {Kokkos::fence("grav_src_dev_trim");}
+        grav_src_dev_release_unfenced();
+        trimmed = 1;
+    }
+#endif
+    return trimmed;
+}
+
 static char *gpu_grav_walk_scratch_acquire(size_t bytes)
 {
     if(bytes == 0) {bytes = 64;}
@@ -343,6 +726,20 @@ static char *gpu_grav_walk_scratch_acquire(size_t bytes)
 
 extern "C" void gpu_gravtree_tables_release(void)
 {
+    std::vector<int>().swap(g_grav_host_cand_pos);
+    gravity_last_ninter_free();
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    if(g_grav_leaf_pack) {
+        Kokkos::fence("grav_leaf_pack_release");
+        grav_leaf_pack_release_unfenced();
+    }
+#endif
+#if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+    if(grav_src_dev_has_bufs()) {
+        Kokkos::fence("grav_src_dev_release");
+        grav_src_dev_release_unfenced();
+    }
+#endif
     if(tu_grav_walk_scratch_buf) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_walk_scratch_buf);
         tu_grav_walk_scratch_buf = NULL;
@@ -499,6 +896,10 @@ struct gpu_grav_walk_ctx_t {
     struct gpu_hermite_walk_data_t hermite;   /* Hermite pass state, by value (a few words) */
 #endif
     struct gpu_ewald_pot_data_t ewald_pot;   /* periodic-image potential correction (read only under the pure-tree-periodic EVALPOTENTIAL gate) */
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    const gpu_grav_leaf_pack_t *d_leaf_pack; /* optional HBM pre-drifted leaf cache (NULL on small-N / host / OOM fallback) */
+    int leaf_pack_count;                     /* valid prefix length of d_leaf_pack (0 when NULL) */
+#endif
 };
 
 /* One target of a walk: its inputs to the opening decision and to the pair
@@ -853,7 +1254,7 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     gpu_grav_particle_now_t out;
     const integertime ti_source = P_dev[no].Ti_current;
     if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
-        if(ti_source > ti) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
+        if(ti_source > ti && time_fault) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
         out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].GravitatingMass();
         return out;
     }
@@ -1098,7 +1499,14 @@ static KOKKOS_INLINE_FUNCTION int
 gpu_grav_leaf_member_accepts(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_open_inputs_t &open)
 {
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
-    if((open.ptype == 5) && (ctx.P_dev[no].Type == 5)) {return 0;}
+    if(open.ptype == 5) {
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+        const int src_type = (ctx.d_leaf_pack && no < ctx.leaf_pack_count) ? ctx.d_leaf_pack[no].type : ctx.P_dev[no].Type;
+#else
+        const int src_type = ctx.P_dev[no].Type;
+#endif
+        if(src_type == 5) {return 0;}
+    }
 #else
     (void) ctx; (void) no; (void) open;
 #endif
@@ -1224,22 +1632,51 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     src.r_source = 0.0;
 #endif
 
-    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
-    Vec3<double> src_pos = motion.pos;
-    Vec3<double> src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
-#ifdef HERMITE_INTEGRATION
-    /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
-       step is second-order wrong where it stands; evaluate it from its own start-of-step
-       state instead. Same helper and same conditions as the host walk, so the two agree
-       whichever one a step routes to. Single sources only; nothing is written back. */
-    if(hermite_source_needs_prediction(no, P_dev, ctx.hermite.state)) {
-        hermite_predict_source_state(no, P_dev, ctx.hermite.state, &ctx.tables, src_pos, src_vel);
+    Vec3<double> src_pos, src_vel;
+    double src_mass_val = 0.0;
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    double src_max_fb_vel = 0.0;
+#endif
+    bool leaf_pack_used = false;
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    if(ctx.d_leaf_pack && no < ctx.leaf_pack_count) {
+        const gpu_grav_leaf_pack_t lp = ctx.d_leaf_pack[no];
+        if(lp._pad0 != 0 && ctx.time_fault) {gpu_grav_note_source_ahead(ctx.time_fault, 0, no, P_dev[no].Ti_current);}
+        src_pos = Vec3<double>{lp.pos[0], lp.pos[1], lp.pos[2]};
+        src_mass_val = lp.mass;
+        src.h_p = lp.h_p;
+        src.ptype_sec = lp.type;
+        src.zeta_sec = lp.zeta_sec;
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL
+        src_vel = Vec3<double>{lp.vel[0], lp.vel[1], lp.vel[2]};
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        src_max_fb_vel = lp.max_feedback_vel;
+#endif
+#else
+        src_vel = Vec3<double>{0, 0, 0};
+#endif
+        leaf_pack_used = true;
     }
 #endif
+    if(!leaf_pack_used) {
+        const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
+        src_pos = motion.pos;
+        src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
+        src_mass_val = motion.mass;
+#ifdef HERMITE_INTEGRATION
+        /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
+           step is second-order wrong where it stands; evaluate it from its own start-of-step
+           state instead. Same helper and same conditions as the host walk, so the two agree
+           whichever one a step routes to. Single sources only; nothing is written back. */
+        if(hermite_source_needs_prediction(no, P_dev, ctx.hermite.state)) {
+            hermite_predict_source_state(no, P_dev, ctx.hermite.state, &ctx.tables, src_pos, src_vel);
+        }
+#endif
+    }
     src.dr = src_pos - in.open.pos;
     gravity_box_nearest_image(src.dr[0], src.dr[1], src.dr[2], -1);
     src.r2 = src.dr.norm_sq();
-    src.mass = motion.mass;
+    src.mass = src_mass_val;
 #if defined(GRAVTREE_SOURCE_DEVICE_TU)
     /* Lazy source payload for this local leaf: evaluate the SSOT helper on-device
      * (identical gates/formula to the eager prefill) instead of reading the dense
@@ -1272,8 +1709,18 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     /* secondary (leaf) softening, loaded unconditionally so a pair whose source softening
      * exceeds the target's gets the symmetrized max(h,h_p) force (mirrors forcetree.cc).
      * ptype_sec/zeta_sec stay gated -- only the adaptive symmetrize-by-averaging path uses them. */
-    src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
-    src.ptype_sec = P_dev[no].Type;
+    if(!leaf_pack_used) {
+        src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
+        src.ptype_sec = P_dev[no].Type;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+        if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
+#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
+        src.zeta_sec = gpu_get_ags_zeta(P_dev, no);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        src_max_fb_vel = (double) P_dev[no].MaxFeedbackVel;
+#endif
+    }
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     src.is_stellar_source = (in.open.ptype == 4 && src.ptype_sec == 4) ? 1 : 0;
     if(src.is_stellar_source) {
@@ -1283,17 +1730,12 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
     }
 #endif
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-    if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-    src.zeta_sec = gpu_get_ags_zeta(P_dev, no);
-#endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    pl.gasmass = (P_dev[no].Type == 0) ? motion.mass : 0.0;
+    pl.gasmass = (src.ptype_sec == 0) ? src.mass : 0.0;
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
     /* gas at the inner edge of a sink's alpha-disk should not see a hole due to
      * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
-    if(P_dev[no].Type == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
+    if(src.ptype_sec == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
 #endif
 #endif
 #ifdef RT_USE_GRAVTREE
@@ -1371,12 +1813,12 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #if defined(SINGLE_STAR_TIMESTEPPING)
         prox_target.vel = in.vel;
 #endif
-        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P_dev[no].Type; prox_src.src_mass = motion.mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
+        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = src.ptype_sec; prox_src.src_mass = src.mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
 #if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
         prox_src.motion.acc = P_dev[no].Acc_Total_PrevStep;
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-        prox_src.motion.max_feedback_vel = P_dev[no].MaxFeedbackVel;
+        prox_src.motion.max_feedback_vel = src_max_fb_vel;
 #endif
         grav_sink_prox_leaf_accumulate(src.r2, src.dr, prox_target, prox_src, optional_sums.sink_prox);
     }
@@ -2868,6 +3310,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * call's counts against gpu_gravtree.h's promise that they read zero on such a call. */
     {struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1, 0}; g_packet_shape = cleared;}
     for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
+    g_grav_host_cand_pos.clear();
     /* How many candidates this walk leaves to the host loop: every active until this walk has
      * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
     if(host_candidates_left) {*host_candidates_left = (num_active_total > 0) ? num_active_total : 0;}
@@ -2893,26 +3336,141 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * turns out to walk nothing, or that is small enough to be cheaper on the host, must not pay
      * for it.  The selection reads only particle state (ActiveParticleList, ProcessedFlag and the
      * candidacy predicate), all of which move_particles above has already brought to
-     * ti_curr_host. */
+     * ti_curr_host. Uses an ordered OpenMP prefix-sum compaction on large active sets so candidate
+     * order stays strictly ascending in ActiveParticleList position `a`. */
     int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
     int num_active = 0;
-    for(int a = 0; a < num_active_total; a++) {
-        int i = ActiveParticleList[a];
-        if(ProcessedFlag[i]) {continue;}
-        /* SSOT pre-walk candidacy (Mass>0 + Hermite eligibility + needs_new_treeforce):
-         * the GPU pre-pass must use the same candidate set as the CPU primary walk +
-         * finalization, or it leaves a non-candidate's GravAccel fresh-written but raw.
-         * ProcessedFlag is intentionally left unset on a candidacy skip here (matches
-         * the CPU primary walk: a cached/extrapolated particle is finalized later). */
-        if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
-        idx_host[num_active++] = i;
+    int cand_pos_ok = 1;
+#ifdef _OPENMP
+    const int use_omp_cand = (num_active_total >= 8192) &&
+        gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_active_total);
+    if(use_omp_cand) {
+        const int nthr = omp_get_max_threads();
+        std::vector<std::vector<int>> thr_pos;
+        try {
+            thr_pos.resize((size_t) nthr);
+            int omp_oom = 0;
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                const int nt  = omp_get_num_threads();
+                const int lo  = (int) (((long long) tid * num_active_total) / nt);
+                const int hi  = (int) (((long long) (tid + 1) * num_active_total) / nt);
+                auto &local = thr_pos[(size_t) tid];
+                try {
+                    for(int a = lo; a < hi; a++) {
+                        const int i = ActiveParticleList[a];
+                        if(ProcessedFlag[i]) {continue;}
+                        if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
+                        local.push_back(a);
+                    }
+                } catch(const std::bad_alloc &) {
+                    #pragma omp atomic write
+                    omp_oom = 1;
+                }
+            }
+            if(omp_oom) {
+                cand_pos_ok = 0;
+            } else {
+                std::vector<int> offsets((size_t) nthr + 1, 0);
+                for(int t = 0; t < nthr; t++) {offsets[(size_t) t + 1] = offsets[(size_t) t] + (int) thr_pos[(size_t) t].size();}
+                num_active = offsets[(size_t) nthr];
+                if(num_active > 0) {
+                    g_grav_host_cand_pos.resize((size_t) num_active);
+                    #pragma omp parallel for schedule(static)
+                    for(int t = 0; t < nthr; t++) {
+                        const auto &local = thr_pos[(size_t) t];
+                        const int base = offsets[(size_t) t];
+                        for(size_t k = 0; k < local.size(); k++) {
+                            const int a = local[k];
+                            g_grav_host_cand_pos[(size_t) (base + (int) k)] = a;
+                            idx_host[base + (int) k] = ActiveParticleList[a];
+                        }
+                    }
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            cand_pos_ok = 0;
+        }
+    } else
+#endif
+    {
+        cand_pos_ok = 0;
+    }
+    if(!cand_pos_ok) {
+        g_grav_host_cand_pos.clear();
+        num_active = 0;
+        bool record_pos = true;
+        for(int a = 0; a < num_active_total; a++) {
+            int i = ActiveParticleList[a];
+            if(ProcessedFlag[i]) {continue;}
+            /* SSOT pre-walk candidacy (Mass>0 + Hermite eligibility + needs_new_treeforce):
+             * the GPU pre-pass must use the same candidate set as the CPU primary walk +
+             * finalization, or it leaves a non-candidate's GravAccel fresh-written but raw.
+             * ProcessedFlag is intentionally left unset on a candidacy skip here (matches
+             * the CPU primary walk: a cached/extrapolated particle is finalized later). */
+            if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
+            idx_host[num_active++] = i;
+            if(record_pos) {
+                try {g_grav_host_cand_pos.push_back(a);}
+                catch(const std::bad_alloc &) {g_grav_host_cand_pos.clear(); record_pos = false;}
+            }
+        }
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
-    if(num_active <= 0) {myfree(idx_host); return 0;}
+    if(num_active <= 0) {g_grav_host_cand_pos.clear(); myfree(idx_host); return 0;}
 
-    /* Few enough candidates that the host walk is the cheaper route (gravity_walk_route_to_host).
-     * Returning with ProcessedFlag untouched leaves every candidate to the host loop in gravtree.cc. */
-    if(gravity_walk_route_to_host(num_active)) {myfree(idx_host); return 0;}
+    /* Few enough candidates (and below GravityHostWalkMaxWork heavy-straggler override)
+     * that the host walk is the cheaper route. Returning with ProcessedFlag untouched
+     * and g_grav_host_cand_pos populated lets gravity_primary_loop walk only these
+     * num_active candidates instead of rescanning all of ActiveParticleList. */
+    if(gravity_walk_route_to_host_ex(idx_host, num_active)) {myfree(idx_host); return 0;}
+    g_grav_host_cand_pos.clear();
+    const long long grav_est_total_ia = gravity_walk_estimate_work(idx_host, num_active, NULL);
+
+    /* Restore ascending particle-index (= Peano-Hilbert spatial) order for device walks so
+     * adjacent GPU warp lanes share tree paths and L1/L2 cache lines without disturbing
+     * host OpenMP ActiveParticleList load balance. */
+    if(num_active > 1 && gizmo_gpu_default_space_is_host() == 0) {
+        bool sorted = true;
+        for(int k = 1; k < num_active; k++) {if(idx_host[k] < idx_host[k - 1]) {sorted = false; break;}}
+        if(!sorted) {
+            const int n_part = NumPart;
+            const size_t n_words = (n_part > 0) ? (((size_t) n_part + 63u) >> 6) : 0u;
+            bool done = false;
+            if(n_words > 0 && (size_t) num_active >= n_words) {
+                try {
+                    static std::vector<uint64_t> bits;
+                    if(bits.size() < n_words) {bits.resize(n_words);}
+                    std::fill(bits.begin(), bits.begin() + n_words, 0ULL);
+                    bool in_range = true;
+                    for(int k = 0; k < num_active; k++) {
+                        const int id = idx_host[k];
+                        if(id < 0 || id >= n_part) {in_range = false; break;}
+                        const uint64_t mask = 1ULL << (id & 63);
+                        if(bits[(size_t) id >> 6] & mask) {in_range = false; break;}
+                        bits[(size_t) id >> 6] |= mask;
+                    }
+                    if(in_range) {
+                        int out = 0;
+                        for(size_t w = 0; w < n_words; w++) {
+                            uint64_t m = bits[w];
+                            const int base = (int) (w << 6);
+                            while(m) {
+                                const int b = __builtin_ctzll(m);
+                                idx_host[out++] = base + b;
+                                m &= (m - 1ULL);
+                            }
+                        }
+                        if(out == num_active) {done = true;}
+                    }
+                } catch(const std::bad_alloc &) {
+                    done = false;
+                }
+            }
+            if(!done) {std::sort(idx_host, idx_host + num_active);}
+        }
+    }
 
     /* Acquire the arena (P_dev + CellP_dev in SharedSpace) */
     gpu_particles_arena_set_site("gpu_gravtree_walk_primary");
@@ -3029,15 +3587,39 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      *          helper on-device at each local particle-open, so the cost scales with the
      *          active set rather than NumPart.
      * Selected by the active-count threshold below; the result is identical either way. */
+    const bool want_leaf_pack =
+        (gizmo_gpu_default_space_is_host() == 0 && num_active > 256 && NumPart > 0 &&
+         (((long long) num_active * 64LL >= (long long) NumPart) ||
+          (grav_est_total_ia >= 4LL * (long long) NumPart)));
+
     bool use_lazy_source = false;
 #if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
-    /* Use lazy when the step touches few particles -- either an absolute count or a small
-     * fraction of the local pool. Hard-coded (no env var, no parameter). */
+    /* Use lazy on tiny active sets (<= 256) or low-work walks where O(NumPart) prefill
+     * does not amortize. When want_leaf_pack is true (large active fraction or heavy
+     * collapsed-core interaction work >= 4 * NumPart), eager persistent HBM source arrays
+     * avoid billions of per-leaf NVLink-C2C stellar/sink luminosity evaluations. */
     {
         const long   GRAVTREE_SOURCE_LAZY_CAP  = 256;
         const double GRAVTREE_SOURCE_LAZY_FRAC = 0.01;
         use_lazy_source = ((long)num_active <= GRAVTREE_SOURCE_LAZY_CAP) ||
-                          ((double)num_active < GRAVTREE_SOURCE_LAZY_FRAC * (double)NumPart);
+                          (!want_leaf_pack && ((double)num_active < GRAVTREE_SOURCE_LAZY_FRAC * (double)NumPart));
+    }
+#endif
+
+    bool using_dev_src_pool = false;
+#if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+    struct GravSrcInUseGuard {
+        int *flag;
+        ~GravSrcInUseGuard() { if(flag) {*flag = 0;} }
+    } grav_src_guard{&g_grav_src_in_use};
+    if(!use_lazy_source && gizmo_gpu_default_space_is_host() == 0 && NumPart > 0) {
+        if(grav_src_dev_acquire(NumPart)) {
+            g_grav_src_in_use = 1;
+            using_dev_src_pool = true;
+        } else {
+            /* Graceful OOM fallback: evaluate source payload lazily on-device instead of failing. */
+            use_lazy_source = true;
+        }
     }
 #endif
 
@@ -3047,18 +3629,29 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     double *d_src_lum_G0 = NULL, *d_src_lum_ion = NULL;
 #endif
     if(!use_lazy_source) {
-        long sz = (long)NumPart * N_RT_FREQ_BINS * sizeof(MyFloat);
-        d_src_lum = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
-        if(!d_src_lum) {printf("gpu_gravtree_walk_primary: d_src_lum alloc failed\n"); endrun(913202); myfree(idx_host); return 1;}
-        memset(d_src_lum, 0, sz);
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+        if(using_dev_src_pool) {
+            d_src_lum = g_grav_src_lum;
 #ifdef CHIMES_STELLAR_FLUXES
-        long szc = (long)NumPart * CHIMES_LOCAL_UV_NBINS * sizeof(double);
-        d_src_lum_G0  = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
-        d_src_lum_ion = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
-        if(!d_src_lum_G0 || !d_src_lum_ion) {printf("gpu_gravtree_walk_primary: CHIMES lum alloc failed\n"); endrun(913203); myfree(idx_host); return 1;}
-        memset(d_src_lum_G0,  0, szc);
-        memset(d_src_lum_ion, 0, szc);
+            d_src_lum_G0  = g_grav_src_lum_G0;
+            d_src_lum_ion = g_grav_src_lum_ion;
 #endif
+        } else
+#endif
+        {
+            long sz = (long)NumPart * N_RT_FREQ_BINS * sizeof(MyFloat);
+            d_src_lum = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+            if(!d_src_lum) {printf("gpu_gravtree_walk_primary: d_src_lum alloc failed\n"); endrun(913202); myfree(idx_host); return 1;}
+            memset(d_src_lum, 0, sz);
+#ifdef CHIMES_STELLAR_FLUXES
+            long szc = (long)NumPart * CHIMES_LOCAL_UV_NBINS * sizeof(double);
+            d_src_lum_G0  = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
+            d_src_lum_ion = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
+            if(!d_src_lum_G0 || !d_src_lum_ion) {printf("gpu_gravtree_walk_primary: CHIMES lum alloc failed\n"); endrun(913203); myfree(idx_host); return 1;}
+            memset(d_src_lum_G0,  0, szc);
+            memset(d_src_lum_ion, 0, szc);
+#endif
+        }
     }
 #endif /* RT_USE_GRAVTREE */
 
@@ -3066,13 +3659,21 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     MyFloat       *d_bh_lum   = NULL;
     Vec3<MyFloat> *d_bh_angle = NULL;
     if(!use_lazy_source) {
-        long sz_lum  = (long)NumPart * sizeof(MyFloat);
-        long sz_ang  = (long)NumPart * sizeof(Vec3<MyFloat>);
-        d_bh_lum   = (MyFloat *)       gizmo_gpu_alloc_shared(sz_lum, "gravity_walk");
-        d_bh_angle = (Vec3<MyFloat> *) gizmo_gpu_alloc_shared(sz_ang, "gravity_walk");
-        if(!d_bh_lum || !d_bh_angle) {printf("gpu_gravtree_walk_primary: bh_lum alloc failed\n"); endrun(913210); myfree(idx_host); return 1;}
-        memset(d_bh_lum,   0, sz_lum);
-        memset(d_bh_angle, 0, sz_ang);
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+        if(using_dev_src_pool) {
+            d_bh_lum   = g_grav_bh_lum;
+            d_bh_angle = g_grav_bh_angle;
+        } else
+#endif
+        {
+            long sz_lum  = (long)NumPart * sizeof(MyFloat);
+            long sz_ang  = (long)NumPart * sizeof(Vec3<MyFloat>);
+            d_bh_lum   = (MyFloat *)       gizmo_gpu_alloc_shared(sz_lum, "gravity_walk");
+            d_bh_angle = (Vec3<MyFloat> *) gizmo_gpu_alloc_shared(sz_ang, "gravity_walk");
+            if(!d_bh_lum || !d_bh_angle) {printf("gpu_gravtree_walk_primary: bh_lum alloc failed\n"); endrun(913210); myfree(idx_host); return 1;}
+            memset(d_bh_lum,   0, sz_lum);
+            memset(d_bh_angle, 0, sz_ang);
+        }
     }
 #endif /* SINK_PHOTONMOMENTUM */
 
@@ -3088,42 +3689,92 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         t_max_cr = t_gyr / UNIT_TIME_IN_GYR;     /* per-step scalar; computed once, not per-particle */
     }
     if(!use_lazy_source) {
-        long sz = (long)NumPart * sizeof(MyFloat);
-        d_cr_inject = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
-        if(!d_cr_inject) {printf("gpu_gravtree_walk_primary: cr_inject alloc failed\n"); endrun(913211); myfree(idx_host); return 1;}
-        memset(d_cr_inject, 0, sz);
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+        if(using_dev_src_pool) {
+            d_cr_inject = g_grav_cr_inject;
+        } else
+#endif
+        {
+            long sz = (long)NumPart * sizeof(MyFloat);
+            d_cr_inject = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+            if(!d_cr_inject) {printf("gpu_gravtree_walk_primary: cr_inject alloc failed\n"); endrun(913211); myfree(idx_host); return 1;}
+            memset(d_cr_inject, 0, sz);
+        }
     }
 #endif /* COSMIC_RAY_SUBGRID_LEBRON */
 
-    /* EAGER only: single host pass over all NumPart, gated physics in the shared SSOT
-     * helper, copying ONLY active entries into the bulk-zeroed SharedSpace arrays. In
-     * LAZY mode this whole O(NumPart) pass is skipped -- the kernel evaluates the same
-     * helper on-device at each local particle-open instead. */
+    /* EAGER only: populate source payload arrays for all NumPart via the shared SSOT helper.
+     * When using persistent device HBM buffers, every slot p is explicitly written (active value
+     * or zero) so no separate host memset is required. */
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
-    if(!use_lazy_source)
-    for(int p = 0; p < NumPart; p++) {
-        struct gravtree_source_inputs_t in;
-        gravtree_fill_particle_source_inputs(p, P, CellP, &in);
+    if(!use_lazy_source) {
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+        const int N_src_fill = NumPart;
+        Kokkos::parallel_for("grav_fill_sources_eager", Kokkos::RangePolicy<>(0, N_src_fill),
+            KOKKOS_LAMBDA(const int p) {
+                struct gravtree_source_inputs_t in;
+                gravtree_fill_particle_source_inputs(p, P_dev, CellP_dev, &in);
 #ifdef RT_USE_GRAVTREE
-        if(in.rt_active) {
-            int kf;
-            for(kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+                if(in.rt_active) {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
 #ifdef CHIMES_STELLAR_FLUXES
-            for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
-                d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
-            }
+                    for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                        d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
+                        d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+                    }
 #endif
-        }
+                } else {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+                    for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                        d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = 0;
+                        d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = 0;
+                    }
+#endif
+                }
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-        if(in.bh_active) {
-            d_bh_lum[p]   = in.bh_lum;
-            d_bh_angle[p] = in.bh_angle;
-        }
+                if(in.bh_active) {
+                    d_bh_lum[p]   = in.bh_lum;
+                    d_bh_angle[p] = in.bh_angle;
+                } else {
+                    d_bh_lum[p]   = 0;
+                    d_bh_angle[p] = Vec3<MyFloat>{0, 0, 0};
+                }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-        if(in.cr_inject != 0) {d_cr_inject[p] = in.cr_inject;}
+                d_cr_inject[p] = in.cr_inject;
+#endif
+            });
+#else
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
+#endif
+        for(int p = 0; p < NumPart; p++) {
+            struct gravtree_source_inputs_t in;
+            gravtree_fill_particle_source_inputs(p, P, CellP, &in);
+#ifdef RT_USE_GRAVTREE
+            if(in.rt_active) {
+                int kf;
+                for(kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+#ifdef CHIMES_STELLAR_FLUXES
+                for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                    d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
+                    d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+                }
+#endif
+            }
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+            if(in.bh_active) {
+                d_bh_lum[p]   = in.bh_lum;
+                d_bh_angle[p] = in.bh_angle;
+            }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+            if(in.cr_inject != 0) {d_cr_inject[p] = in.cr_inject;}
+#endif
+        }
 #endif
     }
 #endif
@@ -3147,12 +3798,10 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     cr_data_snap.t_max_cr  = t_max_cr;
 #endif /* COSMIC_RAY_SUBGRID_LEBRON */
 
-    /* Release the optional per-call payload buffers. Defined once so the early
-     * returns below and the normal exit path cannot drift apart: endrun() only
-     * requests a controlled stop and returns, so a return that skips these
-     * leaks device memory on every call until the stop is polled -- precisely
-     * when device memory is already short. */
+    /* Release optional per-call SharedSpace payload buffers (persistent HBM pool is retained
+     * and reclaimed via gpu_gravtree_hbm_trim_if_idle / gpu_gravtree_tables_release). */
     auto release_payload_buffers = [&]() {
+        if(using_dev_src_pool) {return;}
 #ifdef RT_USE_GRAVTREE
 #ifdef CHIMES_STELLAR_FLUXES
         if(d_src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_ion); d_src_lum_ion = NULL;}
@@ -3227,6 +3876,51 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.hermite = hermite_dev;
 #endif
     ctx.ewald_pot = ewald_pot_dev;
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    struct GravLeafPackInUseGuard {
+        int *flag;
+        ~GravLeafPackInUseGuard() { if(flag) {*flag = 0;} }
+    } grav_leaf_pack_guard{&g_grav_leaf_pack_in_use};
+    ctx.d_leaf_pack = NULL;
+    ctx.leaf_pack_count = 0;
+    if(want_leaf_pack) {
+        gpu_grav_leaf_pack_t *d_lp = grav_leaf_pack_acquire(NumPart);
+        if(d_lp) {
+            const int n_lp = NumPart;
+            const integertime ti_lp = ctx.ti;
+            const struct DriftKickTableView tables_lp = ctx.tables;
+            Kokkos::parallel_for("grav_fill_leaf_pack", Kokkos::RangePolicy<>(0, n_lp),
+                KOKKOS_LAMBDA(const int p) {
+                    gpu_grav_leaf_pack_t lp{};
+                    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, CellP_dev, p, ti_lp, tables_lp, nullptr);
+                    lp.pos[0] = motion.pos[0];
+                    lp.pos[1] = motion.pos[1];
+                    lp.pos[2] = motion.pos[2];
+                    lp.mass   = motion.mass;
+                    lp.h_p    = gpu_force_softening_kernel_radius(P_dev, p);
+                    lp.type   = P_dev[p].Type;
+                    lp._pad0  = (P_dev[p].Ti_current > ti_lp) ? 1 : 0; /* deferred to gpu_grav_evaluate_leaf so faults fire only for visited leaves */
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+                    lp.zeta_sec = (lp.type == 0) ? gpu_get_ags_zeta(P_dev, p) : 0.0;
+#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
+                    lp.zeta_sec = gpu_get_ags_zeta(P_dev, p);
+#endif
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL
+                    lp.vel[0] = motion.vel[0];
+                    lp.vel[1] = motion.vel[1];
+                    lp.vel[2] = motion.vel[2];
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+                    lp.max_feedback_vel = (double) P_dev[p].MaxFeedbackVel;
+#endif
+#endif
+                    d_lp[p] = lp;
+                });
+            g_grav_leaf_pack_in_use = 1;
+            ctx.d_leaf_pack = d_lp;
+            ctx.leaf_pack_count = n_lp;
+        }
+    }
+#endif
 
     /* Choose the device schedule for this call. The engine takes the call only when this rank has
      * so few targets that giving each one a lane would leave most of the device idle; otherwise
@@ -3357,6 +4051,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             }
         }
     }
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    g_grav_leaf_pack_in_use = 0;
+#endif
     gpu_grav_report_time_fault("gpu_gravtree_walk_primary", time_fault, ti_curr_host, 913213);
     /* Import-completeness record.  A foreign node the sender shipped as a childless multipole, which
      * this walk's predicate now wants to descend, means the import no longer covers what the walk
@@ -3486,6 +4183,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             ProcessedFlag[i] = 1;
             costtotal_added += d_ninter[a];
             gravity_record_walk_work(i, d_ninter[a]);
+            gravity_last_ninter_record(i, d_ninter[a]);
 
             /* No arena mirror-update here: under UVM-canonical
              * P_dev = arena_P aliases host P[], so the

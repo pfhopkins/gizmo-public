@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
@@ -162,15 +165,100 @@ struct HIIGreedyScratch {
 #endif
 };
 
-/* SSOT for per-source greedy ionization. Walks the passed-in candidate slice,
- * runs the RHII-expansion do/while, filters by radius each iteration, applies
- * do_the_local_ionization to accepted j. Identical physics under both providers
- * — only `candidates[]` differs. */
+struct HIIPreparedCand {
+    double r2;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    double density;
+#endif
+    int j;
+};
+
+struct HIIPreparedSource {
+    std::vector<HIIPreparedCand> cands;
+    int valid; /* 1 when cands are pre-filtered (and uniquely density-sorted if FIRE>2); 0 falls back to raw hii_greedy_ionize_source */
+};
+
+/* Parallel-safe candidate preparation for one source: pre-filters cells already
+ * ineligible before the serial greedy sweep (ionization is monotonic, so cells
+ * excluded here can never become eligible later), computes periodic r2 once,
+ * and under FIRE>2 sorts by CellP[j].Density only when all densities are finite
+ * and strictly distinct (so every R_search subset has a unique ascending order
+ * matching per-iteration sorting). Any non-finite density or equal-density tie
+ * sets out.valid = 0 so the serial pass executes hii_greedy_ionize_source on
+ * the raw candidate slice (preserving exact stop-7745 R_search scope and qsort
+ * tie order). */
+static void hii_prepare_source_cands(const HIISourcePrep& src,
+                                     const int *raw_cands, int num_cand,
+                                     int local_count, double uion,
+                                     HIIPreparedSource& out)
+{
+    out.cands.clear();
+    out.valid = 0;
+    if(num_cand <= 0 || !raw_cands) {
+        out.valid = 1;
+        return;
+    }
+    const Vec3<double> pos = P[src.i].Pos;
+    const double R_for_NL_2 = src.R_for_NL * src.R_for_NL;
+    try {
+        out.cands.reserve((size_t) num_cand);
+        for(int nn = 0; nn < num_cand; nn++) {
+            const int j = raw_cands[nn];
+            if(j < 0 || j >= local_count) {continue;}
+            if(P[j].Type != 0 || P[j].Mass <= 0) {continue;}
+            Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
+            const double r2 = dr.norm_sq();
+            if(r2 > R_for_NL_2) {continue;}
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+            /* Check density finiteness before eligibility filtering so any NaN gas cell
+             * within R_for_NL falls back to the raw path (preserving exact stop-7745 scope). */
+            const double dj = (double) CellP[j].Density;
+            if(!isfinite(dj)) {
+                out.cands.clear();
+                out.valid = 0;
+                return;
+            }
+#endif
+            if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) {continue;}
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+            out.cands.push_back(HIIPreparedCand{r2, dj, j});
+#else
+            out.cands.push_back(HIIPreparedCand{r2, j});
+#endif
+        }
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+        const size_t n = out.cands.size();
+        if(n > 1) {
+            std::sort(out.cands.begin(), out.cands.end(),
+                      [](const HIIPreparedCand& a, const HIIPreparedCand& b) {
+                          return a.density < b.density;
+                      });
+            for(size_t k = 1; k < n; k++) {
+                if(out.cands[k].density == out.cands[k - 1].density) {
+                    out.cands.clear();
+                    out.valid = 0;
+                    return;
+                }
+            }
+        }
+#endif
+        out.valid = 1;
+    } catch(const std::bad_alloc &) {
+        out.cands.clear();
+        out.valid = 0;
+    }
+}
+
+/* SSOT for per-source greedy ionization. Walks either a pre-filtered/pre-sorted
+ * HIIPreparedCand slice (when prepared_cands != nullptr) or a raw candidate slice,
+ * running the exact same RHII-expansion do/while, eligibility re-check, ionization,
+ * nearest-cell backstop, and stats accumulation in one implementation. */
 static int hii_greedy_ionize_source(const HIISourcePrep& src,
                                     const int *candidates, int num_cand,
                                     double uion,
                                     HIIGreedyScratch& scratch,
-                                    HIIStats& s)
+                                    HIIStats& s,
+                                    const std::vector<HIIPreparedCand> *prepared_cands = nullptr)
 {
     const int MAX_N_ITERATIONS_HIIFB = 5;
     int    i        = src.i;
@@ -189,87 +277,105 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
      * sources within one provider call to avoid per-source allocation churn on
      * the GPU path with many HII sources). */
     std::vector<int>& ngb_list_touse = scratch.ngb;
-    if((int)ngb_list_touse.capacity() < num_cand) ngb_list_touse.reserve(num_cand > 0 ? num_cand : 1);
+    if(!prepared_cands && (int)ngb_list_touse.capacity() < num_cand) ngb_list_touse.reserve(num_cand > 0 ? num_cand : 1);
 
     int more_iters = 1;
     do {
         double RHII_2 = RHII*RHII;
-        jnearest = -1; rnearest = MAX_REAL_NUMBER;
         double R_search = RHII;
         if(h_i > 0.5*R_search) R_search = 0.5*h_i;
         double R_search_2 = R_search * R_search;
-
-        /* Per-iter radius filter over the provider's candidate slice.
-         * Provider guarantees: candidates are local real particle indices
-         * (j < num_local; ghosts already filtered upstream). Gas type, positive
-         * mass, and per-iter radius are RECHECKED here as defense-in-depth —
-         * do not delete these checks even if some provider seems to imply them. */
+        const double r_eff_2 = (R_search_2 < RHII_2) ? R_search_2 : RHII_2;
+        jnearest = -1; rnearest = MAX_REAL_NUMBER;
         int numngb = 0;
-        ngb_list_touse.resize(num_cand > 0 ? num_cand : 0);
-        for(int nn = 0; nn < num_cand; nn++) {
-            int j_cand = candidates[nn];
-            if(P[j_cand].Type != 0 || P[j_cand].Mass <= 0) continue;
-            Vec3<double> dpc = pos - P[j_cand].Pos; nearest_xyz(dpc, 1);
-            if(dpc.norm_sq() > R_search_2) continue;
-            ngb_list_touse[numngb++] = j_cand;
+
+        if(prepared_cands) {
+            numngb = (int) prepared_cands->size();
+        } else {
+            /* Per-iter radius filter over the provider's candidate slice.
+             * Provider guarantees: candidates are local real particle indices
+             * (j < num_local; ghosts already filtered upstream). Gas type, positive
+             * mass, and per-iter radius are RECHECKED here as defense-in-depth —
+             * do not delete these checks even if some provider seems to imply them. */
+            ngb_list_touse.resize(num_cand > 0 ? num_cand : 0);
+            for(int nn = 0; nn < num_cand; nn++) {
+                int j_cand = candidates[nn];
+                if(P[j_cand].Type != 0 || P[j_cand].Mass <= 0) continue;
+                Vec3<double> dpc = pos - P[j_cand].Pos; nearest_xyz(dpc, 1);
+                if(dpc.norm_sq() > R_search_2) continue;
+                ngb_list_touse[numngb++] = j_cand;
+            }
+
+            if(numngb > 0) {
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                /* Pre-extract CellP[j].Density once per candidate before sorting (avoids O(N log N)
+                 * scattered SharedSpace lookups inside qsort's indirect comparator). Check finiteness
+                 * first so strict weak ordering holds for every entry; if any equal densities occur or
+                 * scratch allocation fails, fall back to qsort on the untouched candidate list so
+                 * equal-density tie ordering matches the platform qsort exactly. */
+                int bad_density = 0;
+                int sorted_fast = 0;
+                try {
+                    scratch.dens.resize((size_t) numngb);
+                    for(int n = 0; n < numngb; n++) {
+                        const int j = ngb_list_touse[n];
+                        const double dj = (double) CellP[j].Density;
+                        if(!isfinite(dj)) {bad_density = 1;}
+                        scratch.dens[(size_t) n] = std::make_pair(dj, j);
+                    }
+                    if(bad_density) {
+                        gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                        return 0;
+                    }
+                    std::sort(scratch.dens.begin(), scratch.dens.end(),
+                              [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                                  return a.first < b.first;
+                              });
+                    int has_tie = 0;
+                    for(int n = 1; n < numngb; n++) {
+                        if(scratch.dens[(size_t) n].first == scratch.dens[(size_t) (n - 1)].first) {has_tie = 1; break;}
+                    }
+                    if(!has_tie) {
+                        for(int n = 0; n < numngb; n++) {ngb_list_touse[n] = scratch.dens[(size_t) n].second;}
+                        sorted_fast = 1;
+                    }
+                } catch(const std::bad_alloc &) {
+                    for(int n = 0; n < numngb; n++) {
+                        if(!isfinite((double) CellP[ngb_list_touse[n]].Density)) {bad_density = 1; break;}
+                    }
+                    if(bad_density) {
+                        gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                        return 0;
+                    }
+                    sorted_fast = 0;
+                }
+                if(!sorted_fast) {
+                    qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
+                }
+#endif
+            }
         }
 
         if(numngb > 0) {
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-            /* Pre-extract CellP[j].Density once per candidate before sorting (avoids O(N log N)
-             * scattered SharedSpace lookups inside qsort's indirect comparator). Check finiteness
-             * first so strict weak ordering holds for every entry; if any equal densities occur or
-             * scratch allocation fails, fall back to qsort on the untouched candidate list so
-             * equal-density tie ordering matches the platform qsort exactly. */
-            int bad_density = 0;
-            int sorted_fast = 0;
-            try {
-                scratch.dens.resize((size_t) numngb);
-                for(int n = 0; n < numngb; n++) {
-                    const int j = ngb_list_touse[n];
-                    const double dj = (double) CellP[j].Density;
-                    if(!isfinite(dj)) {bad_density = 1;}
-                    scratch.dens[(size_t) n] = std::make_pair(dj, j);
-                }
-                if(bad_density) {
-                    gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                    return 0;
-                }
-                std::sort(scratch.dens.begin(), scratch.dens.end(),
-                          [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
-                              return a.first < b.first;
-                          });
-                int has_tie = 0;
-                for(int n = 1; n < numngb; n++) {
-                    if(scratch.dens[(size_t) n].first == scratch.dens[(size_t) (n - 1)].first) {has_tie = 1; break;}
-                }
-                if(!has_tie) {
-                    for(int n = 0; n < numngb; n++) {ngb_list_touse[n] = scratch.dens[(size_t) n].second;}
-                    sorted_fast = 1;
-                }
-            } catch(const std::bad_alloc &) {
-                for(int n = 0; n < numngb; n++) {
-                    if(!isfinite((double) CellP[ngb_list_touse[n]].Density)) {bad_density = 1; break;}
-                }
-                if(bad_density) {
-                    gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                    return 0;
-                }
-                sorted_fast = 0;
-            }
-            if(!sorted_fast) {
-                qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
-            }
-#endif
             for(int n = 0; n < numngb; n++) {
                 if(mionized >= mionizable) break;
-                int j = ngb_list_touse[n];
-                if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) continue;
-                Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
-                double r2 = dr.norm_sq();
-                if(r2 > RHII_2) continue;
+                int j;
+                double r2;
+                if(prepared_cands) {
+                    const HIIPreparedCand& c = (*prepared_cands)[(size_t) n];
+                    if(c.r2 > r_eff_2) continue;
+                    j = c.j;
+                    if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) continue;
+                    r2 = c.r2;
+                } else {
+                    j = ngb_list_touse[n];
+                    if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) continue;
+                    Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
+                    r2 = dr.norm_sq();
+                    if(r2 > RHII_2) continue;
+                }
                 double r = sqrt(r2);
                 int already_ionized = 0;
                 int do_ionize = 0; double prob = 0;
@@ -409,14 +515,46 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                                       : (gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data());
         const int64_t  cand_total   = used_gpu_filter ? hii_filtered.total_cands : gnl.total_pairs;
 
-        /* Sequential per-source loop — preserves greedy ionization ordering.
-         * Skip when the CSR has no pairs or failed to allocate offsets (e.g.
-         * controlled stop during list build): a source with zero candidates
-         * ionizes nothing and leaves stats unchanged. */
+        /* Prepare per-source candidates in parallel across OpenMP threads (periodic r2
+         * and unique density sort), then run the sequential greedy ionization sweep in
+         * exact source order. Sources with equal-density ties, non-finite densities, or
+         * allocation fallback execute hii_greedy_ionize_source on their raw slice. */
         if(cand_total > 0 && cand_offsets && cand_indices) {
             std::vector<int> cand_buf;
             HIIGreedyScratch scratch;
+            std::vector<HIIPreparedSource> prepared;
+            int use_prepared = 0;
+#ifdef _OPENMP
+            const int use_omp_prep = (num_src >= 32) &&
+                (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) cand_total) ||
+                 gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) num_src * 8LL));
+#else
+            const int use_omp_prep = 0;
+#endif
+            if(use_omp_prep) {
+                try {
+                    prepared.resize((size_t) num_src);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+                    for(int aa = 0; aa < num_src; aa++) {
+                        const int64_t nl_start = cand_offsets[aa], nl_end = cand_offsets[aa + 1];
+                        const int nl_n = (int) (nl_end - nl_start);
+                        hii_prepare_source_cands(src[aa], cand_indices + nl_start, nl_n,
+                                                 local_count, uion, prepared[(size_t) aa]);
+                    }
+                    use_prepared = 1;
+                } catch(const std::bad_alloc &) {
+                    prepared.clear();
+                    use_prepared = 0;
+                }
+            }
             for(int aa = 0; aa < num_src; aa++) {
+                if(use_prepared && prepared[(size_t) aa].valid) {
+                    if(!hii_greedy_ionize_source(src[aa], NULL, 0, uion, scratch, s,
+                                                 &prepared[(size_t) aa].cands)) {break;}
+                    continue;
+                }
                 /* offsets are int64_t (CSR row pointers); per-source candidate count
                  * is bounded by num_total < 2^31 so the local int nl_n is safe. */
                 int64_t nl_start = cand_offsets[aa], nl_end = cand_offsets[aa+1];
@@ -453,15 +591,103 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
 /* Tiny-N path: per-source tree walk on the existing Nodes[] (valid + h-refreshed
  * at this call site — see invariant note above). Touches NO globals beyond the
  * tree itself: no gizmo_density_prep_ghosts, no gpu_particles_arena_acquire,
- * no gpu_ngb_list_build. The walk's candidates are drifted and reduced to the
- * exact set by mode_b_drift_and_filter_candidates, so the helper reads drifted P[j]. */
+ * no gpu_ngb_list_build. When multiple sources are active, walks run in parallel
+ * across OpenMP threads, drift+filter is deduplicated safely via
+ * mode_b_drift_and_filter_candidates_batch, and greedy ionization runs serially
+ * in exact source order. */
 static void hii_local_path(const std::vector<HIISourcePrep>& src,
                            double uion,
                            HIIStats& s)
 {
-    std::vector<int> candidates;
+    const size_t nsrc = src.size();
+    if(nsrc == 0) {return;}
+    const int local_count = ghost_get_num_local();
     HIIGreedyScratch scratch;
-    for(size_t a = 0; a < src.size(); a++) {
+
+#ifdef _OPENMP
+    const int use_parallel_walks = (nsrc > 1) &&
+        gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) nsrc * 64LL);
+#else
+    const int use_parallel_walks = 0;
+#endif
+
+    if(use_parallel_walks) {
+        try {
+            std::vector<double> queries_4xN(nsrc * 4);
+            for(size_t a = 0; a < nsrc; a++) {
+                const int i = src[a].i;
+                queries_4xN[a * 4 + 0] = (double) P[i].Pos[0];
+                queries_4xN[a * 4 + 1] = (double) P[i].Pos[1];
+                queries_4xN[a * 4 + 2] = (double) P[i].Pos[2];
+                queries_4xN[a * 4 + 3] = src[a].R_for_NL;
+            }
+            std::vector<std::vector<int>> per_src_cands(nsrc);
+            int walk_oom = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+            for(size_t a = 0; a < nsrc; a++) {
+                try {
+                    mode_b_local_neighbor_walk(&queries_4xN[a * 4], queries_4xN[a * 4 + 3],
+                                               1u << 0, /* gas-only type mask */
+                                               MODE_B_SEARCH_ONEWAY,
+                                               MODE_B_RADIUS_DEFAULT,
+                                               per_src_cands[a]);
+                } catch(const std::bad_alloc &) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                    walk_oom = 1;
+                }
+            }
+            if(walk_oom) {
+                gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging local candidates",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            mode_b_drift_and_filter_candidates_batch(queries_4xN.data(), nsrc,
+                                                     1u << 0,
+                                                     MODE_B_SEARCH_ONEWAY,
+                                                     MODE_B_RADIUS_DEFAULT,
+                                                     1.0,
+                                                     per_src_cands);
+            std::vector<HIIPreparedSource> prepared;
+            int use_prepared = 0;
+            if(nsrc >= 16) {
+                try {
+                    prepared.resize(nsrc);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+                    for(size_t a = 0; a < nsrc; a++) {
+                        hii_prepare_source_cands(src[a], per_src_cands[a].data(),
+                                                 (int) per_src_cands[a].size(),
+                                                 local_count, uion, prepared[a]);
+                    }
+                    use_prepared = 1;
+                } catch(const std::bad_alloc &) {
+                    prepared.clear();
+                    use_prepared = 0;
+                }
+            }
+            for(size_t a = 0; a < nsrc; a++) {
+                if(use_prepared && prepared[a].valid) {
+                    if(!hii_greedy_ionize_source(src[a], NULL, 0, uion, scratch, s,
+                                                 &prepared[a].cands)) {return;}
+                } else {
+                    if(!hii_greedy_ionize_source(src[a], per_src_cands[a].data(),
+                                                 (int) per_src_cands[a].size(),
+                                                 uion, scratch, s)) {return;}
+                }
+            }
+            return;
+        } catch(const std::bad_alloc &) {
+            /* Fall back cleanly to non-batch serial path below if batch vectors fail to allocate. */
+        }
+    }
+
+    std::vector<int> candidates;
+    for(size_t a = 0; a < nsrc; a++) {
         const int i = src[a].i;
         const double R = src[a].R_for_NL;
         double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };

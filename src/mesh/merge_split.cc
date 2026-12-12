@@ -2131,6 +2131,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     /* With imported ghosts in [num_local, NumPart) this would scan ghost slots into the gas block,
        "eliminate" zero-mass ghost copies and shrink NumPart under the pool. */
     if(ghost_require_no_live_pool_for_layout_change("rearrange_particle_sequence")) {return;}
+    gravity_last_ninter_invalidate();
     int i, j, flag = 0, flag_sum, j_next;
     int count_elim, count_gaselim, count_sink_elim;
     long long tot_elim, tot_gaselim, tot_sink_elim;   /* summed over ranks */

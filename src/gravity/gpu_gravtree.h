@@ -40,6 +40,21 @@ extern "C" {
  * host_candidates_left (may be NULL) receives how many walk candidates this
  * pass leaves to the host loop -- an upper bound on any early return. */
 int gpu_gravtree_walk_primary(int *host_candidates_left);
+/* Return pre-filtered ActiveParticleList positions from the most recent
+ * gpu_gravtree_walk_primary() call when it routed candidates to the host walk.
+ * Returns the count (0 if unavailable or already walked on device). */
+int gpu_gravtree_host_candidates(const int **pos_out);
+/* Per-particle last-walk interaction count predictor for heavy-straggler GPU override
+ * (GravityHostWalkMaxWork). Epoch-stamped; invalidated on domain/rearrange/peano. */
+void gravity_last_ninter_invalidate(void);
+void gravity_last_ninter_free(void);
+void gravity_last_ninter_prepare(int nslots);
+void gravity_last_ninter_record(int target, int n_interactions);
+unsigned int gravity_last_ninter_get(int target);
+void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start);
+int  gravity_walk_should_override_host_to_gpu(const int *idx, int n_active);
+/* Release idle HBM leaf-pack cache under device memory pressure (called by gizmo_device_has_room). */
+int  gpu_gravtree_hbm_trim_if_idle(void);
 /* The device schedule the last primary walk used on this rank, written into the per-call timings
  * record. It carries the row the call ASKED for and the row it actually ran, because the two
  * differ exactly when the backend could not launch the requested one -- and a pricing arm that
