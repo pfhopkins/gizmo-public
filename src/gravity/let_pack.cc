@@ -4543,7 +4543,15 @@ static let_exchange_status_t let_unpack_and_install_peers(
                                                                        (int) dev_blocks_soa.size(),
                                                                        (integertime) All.Ti_Current, kind_sizes);
                         if(rc_soa == -3) {return LET_UNPACK_INTERNAL;}
-                        if(rc_soa == 0)  {gpu_soa_enqueued = 1;}
+                        if(rc_soa == 0)
+                        {
+                            /* Drain the fast (~0.3 ms) GPU SoA install BEFORE host OpenMP decodes
+                             * hipMallocManaged Nodes_base/Extnodes_base so GPU and CPU never contend
+                             * on the same KFD/HMM SVM range lock, while keeping foreign SoA pages
+                             * resident in GPU HBM (-20% treewalk+treeimbal) and skipping host mirror writes. */
+                            if(gpu_let_install_soa_finish() != 0) {return LET_UNPACK_INTERNAL;}
+                            gpu_soa_enqueued = 1;
+                        }
                     }
                     catch(const std::bad_alloc &)
                     {

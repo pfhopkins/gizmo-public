@@ -46,7 +46,11 @@ int gizmo_node_headroom_admits(long long bytes_this_rank);
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
-static constexpr uint64_t GIZMO_ALLGATHERV_STRIPE_MIN_BYTES = 4ULL * 1024ULL * 1024ULL;
+/* Striped Allgatherv trades log2(P) flat hops for log2(K)+log2(N)+K-1 hops while cutting off-node
+ * wire traffic by Kx across all node NICs; only profitable at >= 16 nodes and >= 32 MiB payloads
+ * (e.g. 128N g_cluster_all ~140 MiB), keeping smaller/8N calls on flat recursive doubling. */
+static constexpr uint64_t GIZMO_ALLGATHERV_STRIPE_MIN_BYTES = 32ULL * 1024ULL * 1024ULL;
+static constexpr int      GIZMO_ALLGATHERV_STRIPE_MIN_NODES = 16;
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -345,9 +349,10 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
              * GizmoNodeComm into recvbuf. Gated collectively by gizmo_node_headroom_admits()
              * before malloc to prevent Linux overcommit OOM-kills, falling back cleanly to flat RD. */
             if(comm == MPI_COMM_WORLD && GizmoNodeStripeAllgatherOk
+               && GizmoNodeCount >= GIZMO_ALLGATHERV_STRIPE_MIN_NODES
                && total_bytes >= GIZMO_ALLGATHERV_STRIPE_MIN_BYTES
                && GizmoNodeComm != MPI_COMM_NULL && GizmoNodeLaneComm != MPI_COMM_NULL
-               && GizmoUniformNodeSize > 1 && GizmoNodeCount > 1
+               && GizmoUniformNodeSize > 1
                && ntask == GizmoNodeCount * GizmoUniformNodeSize)
             {
                 const int K = GizmoUniformNodeSize;

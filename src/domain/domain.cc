@@ -2835,6 +2835,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                             c2_alloc_bad = 1;
                             cand2_map.clear();
                         }
+                        std::vector<double>().swap(seg_tbl);
                     }
 #ifdef _OPENMP
 #pragma omp section
@@ -2883,7 +2884,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         }
                     }
                 }
-                std::vector<double>().swap(seg_tbl);
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
             }
         }

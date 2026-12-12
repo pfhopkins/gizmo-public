@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <string>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
@@ -108,7 +109,61 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
    always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
    figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
    whose memory cannot be read answers no. */
-/* Rank-local physical + strict-overcommit headroom check against an already-summed node_bytes. */
+/* Cgroup v1/v2 headroom in bytes along /proc/self/cgroup (mirrors hbt_subfind.cc); returns -1 if none/unbounded. */
+static long long gizmo_cgroup_headroom_bytes(void)
+{
+    FILE *fs = fopen("/proc/self/cgroup", "r");
+    if(!fs) {return -1;}
+    char line[512];
+    std::string cg1, cg2;
+    bool has1 = false, has2 = false;
+    while(fgets(line, sizeof(line), fs)) {
+        const char *c1 = strchr(line, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if(!c2) {continue;}
+        const std::string ctl(c1 + 1, (size_t)(c2 - c1 - 1));
+        if(!strncmp(line, "0::", 3)) {cg2 = c2 + 1; has2 = true;}
+        else if(("," + ctl + ",").find(",memory,") != std::string::npos) {cg1 = c2 + 1; has1 = true;}
+    }
+    fclose(fs);
+    if(!has2 && !has1) {return -1;}
+    const bool v2 = has2 && !has1;
+    std::string cg = v2 ? cg2 : cg1;
+    const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
+    long long min_free = -1;
+    for(std::string p = cg;;) {
+        const std::string d = root + p;
+        double mx = -1.0, cur = -1.0, inact = 0.0;
+        if((fs = fopen((d + (v2 ? "/memory.max" : "/memory.limit_in_bytes")).c_str(), "r"))) {
+            if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);}
+            fclose(fs);
+        }
+        if(mx >= 1e18) {mx = -1.0;}
+        if(mx > 0.0 && (fs = fopen((d + (v2 ? "/memory.current" : "/memory.usage_in_bytes")).c_str(), "r"))) {
+            if(fgets(line, sizeof(line), fs)) {cur = atof(line);}
+            fclose(fs);
+        }
+        const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
+        const size_t il = strlen(ik);
+        if(mx > 0.0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {
+            while(fgets(line, sizeof(line), fs)) {
+                if(!strncmp(line, ik, il)) {inact = atof(line + il);}
+            }
+            fclose(fs);
+        }
+        if(mx > 0.0 && cur >= 0.0) {
+            const double rem = mx - cur + inact;
+            const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
+            if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
+        }
+        const size_t sl = p.rfind('/');
+        if(p.empty() || sl == std::string::npos) {break;}
+        p = p.substr(0, sl);
+    }
+    return min_free;
+}
+
+/* Rank-local physical + strict-overcommit + cgroup headroom check against an already-summed node_bytes. */
 int gizmo_node_physical_headroom_ok(long long node_bytes)
 {
     long long avail_kb = 0, commit_headroom_kb = 0;
@@ -120,7 +175,10 @@ int gizmo_node_physical_headroom_ok(long long node_bytes)
         if(strict_commit < 0 || strict_commit > 2) {ok = 0;}   /* the policy cannot be read: unknown, so no */
         long long headroom_kb = avail_kb;
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
-        ok = ok && (headroom_kb > 0) && (4 * node_bytes <= 1024LL * headroom_kb);
+        long long headroom_bytes = (headroom_kb > 0) ? (1024LL * headroom_kb) : 0LL;
+        const long long cg_bytes = gizmo_cgroup_headroom_bytes();
+        if(cg_bytes >= 0 && cg_bytes < headroom_bytes) {headroom_bytes = cg_bytes;}
+        ok = ok && (headroom_bytes > 0) && (4 * node_bytes <= headroom_bytes);
     }
     return ok;
 }
