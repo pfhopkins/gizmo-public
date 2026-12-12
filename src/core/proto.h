@@ -1138,6 +1138,12 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
 void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                  const int **d_send_slots_out, char **d_send_buf_out,
+                                                  int *tot_send_out);
+int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
+int  ghost_refresh_stride_plan_has_pending_async(void);
+int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);
 int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
 void ghost_refresh_stride_plan_release_all(void);

@@ -220,6 +220,7 @@ static struct transport_substep_cell_dyn     *g_substep_dev_dyn   = nullptr;
 static struct transport_substep_cell_dyn     *g_substep_host_dyn  = nullptr;
 static int g_substep_dev_cells_slots  = 0;
 static int g_substep_dev_dyn_cap      = 0;
+static int g_substep_dev_dyn_alloc_cap = 0;
 static int g_substep_host_dyn_cap     = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
@@ -314,11 +315,13 @@ static int g_substep_touch_active     = 0;
 static struct transport_substep_out *g_substep_dev_out  = nullptr;
 static struct transport_substep_out *g_substep_host_out = nullptr;
 static int g_substep_dev_out_rows = 0;
+static int g_substep_dev_out_alloc_cap = 0;
 static int g_substep_host_out_cap = 0;
 static int g_substep_host_out_pinned = 0;
 static int g_substep_host_dyn_pinned = 0;
 static int g_substep_host_dyn_inflight = 0;
 static int g_substep_dev_recv_inflight = 0;
+static int g_substep_dev_out_inflight = 0;
 static int g_substep_defer_out_dl    = 0;
 static std::string g_substep_cells_release_lbl;
 static const std::string g_substep_cached_kernel_lbl("hydro_substep_cached_compact_kernel");
@@ -348,6 +351,7 @@ static int g_substep_dev_geom_cap = 0;
 static struct transport_substep_cell_geom *g_substep_host_geom = nullptr;
 static int g_substep_host_geom_cap = 0;
 static int g_substep_first_geom_active = 0;
+static int g_substep_first_geom_inflight = 0;
 static int g_substep_first_sparse_only = 0;
 static int g_substep_first_any_inactive_local = 0;
 static int g_substep_first_wakeup_live = 0;
@@ -498,6 +502,7 @@ static void hydro_substep_first_geom_release(bool keep_row_wakeup = false, bool 
                        || (free_dev_geom && g_substep_dev_geom_cells != nullptr);
     if(free_any && !already_fenced) {
         hydro_substep_release_fence_checked(g_substep_first_geom_release_lbl, "hydro_substep_first_geom_release");
+        g_substep_first_geom_inflight = 0;
     }
     if(do_free_wk_meta) {
         if(g_substep_first_any_wakeup) {
@@ -586,25 +591,32 @@ static void hydro_substep_host_buffers_free(void)
     g_substep_touch_active = 0;
 }
 
+static size_t hydro_substep_dev_pool_total_bytes(void)
+{
+    return (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
+         + (size_t)g_substep_dev_dyn_alloc_cap * sizeof(struct transport_substep_cell_dyn)
+         + (size_t)g_substep_dev_out_alloc_cap * sizeof(struct transport_substep_out)
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+         + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom)
+#endif
+         ;
+}
+
 static void hydro_substep_cells_release(bool already_fenced = false, bool free_dev_pool = false)
 {
-    /* Retain g_substep_dev_cells / g_substep_dev_geom_cells up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
-     * across non-decomp steps to avoid raw hipMalloc/hipFree (>32 MiB bypasses arena cache);
-     * always freed on error/refused alloc, domain decomposition, and teardown. */
-    const size_t dev_pool_b = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
-#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-                            + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom)
-#endif
-                            ;
+    /* Retain g_substep_dev_{cells,geom_cells,dyn,out} up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+     * across non-decomp steps to avoid per-step raw hipMalloc/hipFree; always freed on
+     * error/refused alloc, domain decomposition, and teardown. */
+    const size_t dev_pool_b = hydro_substep_dev_pool_total_bytes();
     const bool drop_dev_pool = free_dev_pool || (dev_pool_b > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     const bool drop_wakeup_pool = drop_dev_pool || (hydro_substep_first_wakeup_dev_bytes() > GIZMO_SUBSTEP_WAKEUP_RETAIN_CAP_BYTES);
 #endif
     const bool need_fence = !already_fenced && (
-        g_substep_host_dyn_inflight || g_substep_dev_recv_inflight || g_substep_dev_out || g_substep_dev_dyn
-        || (drop_dev_pool && g_substep_dev_cells)
+        g_substep_host_dyn_inflight || g_substep_dev_recv_inflight || g_substep_dev_out_inflight
+        || (drop_dev_pool && (g_substep_dev_cells || g_substep_dev_dyn || g_substep_dev_out))
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-        || g_substep_first_wakeup_inflight
+        || g_substep_first_wakeup_inflight || g_substep_first_geom_inflight
         || (drop_wakeup_pool && hydro_substep_first_has_wakeup_dev_pool())
         || (drop_dev_pool && g_substep_dev_geom_cells)
 #endif
@@ -615,15 +627,25 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     }
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
+    g_substep_dev_out_inflight = 0;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     g_substep_first_wakeup_live = 0;
     g_substep_first_wakeup_inflight = 0;
+    g_substep_first_geom_inflight = 0;
     hydro_substep_first_geom_release(false, already_fenced, drop_dev_pool, drop_wakeup_pool);
 #endif
-    if(g_substep_dev_out)   {gizmo_gpu_free_device_unfenced(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+    if(drop_dev_pool && g_substep_dev_out) {
+        gizmo_gpu_free_device_unfenced(g_substep_dev_out);
+        g_substep_dev_out = nullptr;
+        g_substep_dev_out_alloc_cap = 0;
+    }
     g_substep_dev_out_rows = 0;
     g_substep_defer_out_dl = 0;
-    if(g_substep_dev_dyn)   {gizmo_gpu_free_device_unfenced(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
+    if(drop_dev_pool && g_substep_dev_dyn) {
+        gizmo_gpu_free_device_unfenced(g_substep_dev_dyn);
+        g_substep_dev_dyn = nullptr;
+        g_substep_dev_dyn_alloc_cap = 0;
+    }
     g_substep_dev_dyn_cap = 0;
     if(drop_dev_pool && g_substep_dev_cells) {
         gizmo_gpu_free_device_unfenced(g_substep_dev_cells);
@@ -755,10 +777,10 @@ void hydro_substep_dev_cache_release(void)
      * not trigger a global Kokkos fence on subsequent host-only tiny steps. */
     const bool any_dev = (g_substep_dev_csr_active != 0 || free_csr_pool)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-        || (g_substep_dev_cells_active != 0 || g_substep_host_dyn_inflight != 0 || g_substep_dev_recv_inflight != 0 || g_substep_dev_out != nullptr || g_substep_dev_dyn != nullptr)
+        || (g_substep_dev_cells_active != 0 || g_substep_host_dyn_inflight != 0 || g_substep_dev_recv_inflight != 0 || g_substep_dev_out_inflight != 0)
 #endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-        || (g_substep_first_wakeup_inflight != 0)
+        || (g_substep_first_wakeup_inflight != 0 || g_substep_first_geom_inflight != 0)
 #endif
         ;
     if(any_dev) {
@@ -890,12 +912,14 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
             gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
             g_substep_dev_geom_cells = nullptr;
             g_substep_dev_geom_cap = 0;
+            g_substep_first_geom_inflight = 0;
             return 1;
         }
 #endif
         return 0;
     }
-    bool have_pool = have_idle_csr || (g_substep_dev_cells != nullptr);
+    bool have_pool = have_idle_csr || (g_substep_dev_cells != nullptr)
+                  || (g_substep_dev_dyn != nullptr) || (g_substep_dev_out != nullptr);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     have_pool = have_pool || (g_substep_dev_geom_cells != nullptr)
                           || (!g_substep_first_wakeup_live && hydro_substep_first_has_wakeup_dev_pool());
@@ -979,6 +1003,10 @@ void hydro_substep_dev_cache_note_stream_fenced(void)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
+    g_substep_dev_out_inflight = 0;
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+    g_substep_first_geom_inflight = 0;
+#endif
 #endif
 }
 
@@ -1356,7 +1384,21 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         g_substep_dev_cells = nullptr;
         g_substep_dev_cells_cap = 0;
     }
+    if(g_substep_dev_dyn != nullptr && g_substep_dev_dyn_alloc_cap < dyn_cap) {
+        gizmo_gpu_free_device_unfenced(g_substep_dev_dyn);
+        g_substep_dev_dyn = nullptr;
+        g_substep_dev_dyn_alloc_cap = 0;
+    }
+    if(g_substep_dev_out != nullptr && g_substep_dev_out_alloc_cap < out_rows) {
+        gizmo_gpu_free_device_unfenced(g_substep_dev_out);
+        g_substep_dev_out = nullptr;
+        g_substep_dev_out_alloc_cap = 0;
+    }
     const bool reuse_cells   = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
+    const bool reuse_dyn     = (g_substep_dev_dyn != nullptr && g_substep_dev_dyn_alloc_cap >= dyn_cap);
+    const bool reuse_out     = (g_substep_dev_out != nullptr && g_substep_dev_out_alloc_cap >= out_rows);
+    const size_t dyn_need_b  = reuse_dyn ? 0 : dyn_bytes;
+    const size_t out_need_b  = reuse_out ? 0 : out_bytes;
     int cells_alloc_cap      = n_slots;
     if(!reuse_cells) {
         const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
@@ -1369,14 +1411,18 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #else
         const size_t geom_reserve_b = 0;
 #endif
-        if(padded_b + geom_reserve_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
-           && gizmo_device_has_room(padded_b + dyn_bytes + out_bytes, 0.5)) {
+        const size_t dyn_reserve_b = reuse_dyn
+            ? ((size_t)g_substep_dev_dyn_alloc_cap * sizeof(struct transport_substep_cell_dyn)) : dyn_bytes;
+        const size_t out_reserve_b = reuse_out
+            ? ((size_t)g_substep_dev_out_alloc_cap * sizeof(struct transport_substep_out)) : out_bytes;
+        if(padded_b + geom_reserve_b + dyn_reserve_b + out_reserve_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+           && gizmo_device_has_room(padded_b + dyn_need_b + out_need_b, 0.5)) {
             cells_alloc_cap = padded;
         }
     }
     const size_t cells_bytes = (size_t)cells_alloc_cap * sizeof(struct transport_substep_cell_compact);
     const size_t cells_need_b = reuse_cells ? 0 : cells_bytes;
-    if(!gizmo_device_has_room(cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+    if(!gizmo_device_has_room(cells_need_b + dyn_need_b + out_need_b, 0.5)) {
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         /* If an idle geometry pool is held from a prior step, try releasing it first before declining. */
         if(!want_first_compact && g_substep_dev_geom_cells != nullptr) {
@@ -1384,7 +1430,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             g_substep_dev_geom_cells = nullptr;
             g_substep_dev_geom_cap = 0;
         }
-        if(!gizmo_device_has_room(cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+        if(!gizmo_device_has_room(cells_need_b + dyn_need_b + out_need_b, 0.5)) {
             hydro_substep_cells_release(false, /*free_dev_pool=*/true);
             return;
         }
@@ -1403,8 +1449,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             if(g_substep_dev_cells) {g_substep_dev_cells_cap = n_slots;}
         }
     }
-    g_substep_dev_dyn   = (struct transport_substep_cell_dyn *)     gizmo_gpu_alloc_device(dyn_bytes, "tsub_dev_dyn");
-    g_substep_dev_out   = (struct transport_substep_out *)          gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
+    if(!reuse_dyn) {
+        g_substep_dev_dyn = (struct transport_substep_cell_dyn *) gizmo_gpu_alloc_device(dyn_bytes, "tsub_dev_dyn");
+        if(g_substep_dev_dyn) {g_substep_dev_dyn_alloc_cap = dyn_cap;}
+    }
+    if(!reuse_out) {
+        g_substep_dev_out = (struct transport_substep_out *) gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
+        if(g_substep_dev_out) {g_substep_dev_out_alloc_cap = out_rows;}
+    }
     if(!g_substep_host_dyn || g_substep_host_dyn_cap < dyn_cap) {
         if(g_substep_host_dyn) {
             if(g_substep_host_dyn_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_dyn);}
@@ -1458,7 +1510,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         int geom_alloc_cap = n_slots;
         if(!reuse_geom) {
             const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
-            const size_t cur_cells_b = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact);
+            const size_t cur_cells_b = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
+                                     + (size_t)g_substep_dev_dyn_alloc_cap * sizeof(struct transport_substep_cell_dyn)
+                                     + (size_t)g_substep_dev_out_alloc_cap * sizeof(struct transport_substep_out);
             const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_geom);
             /* CSR, compact cells, dyn staging, outputs, and prior caches are already allocated and
              * reflected in current free HBM, so check only the incremental geometry allocation. */
@@ -2448,26 +2502,35 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
 #endif
 }
 
-int hydro_substep_dev_cache_can_pack_ghosts_device(void)
+int hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick(void)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     return (g_substep_direct_gh_labels_ready && g_substep_dev_cells_active && g_substep_dev_cells_packed
             && g_substep_dev_cells != nullptr && g_substep_has_later_rows
-            && g_substep_prepacked_act_rows == 0 && transport_substep_kick_hbm_is_active()) ? 1 : 0;
+            && g_substep_prepacked_act_rows == 0) ? 1 : 0;
 #else
     return 0;
 #endif
 }
 
-int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, int n, size_t rb)
+int hydro_substep_dev_cache_can_pack_ghosts_device(void)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    return (hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick()
+            && transport_substep_kick_hbm_is_active()) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+int hydro_substep_dev_cache_pack_ghosts_device_enqueue(const Kokkos::DefaultExecutionSpace &exec,
+                                                       const int *d_slots, char *d_buf, int n, size_t rb)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!hydro_substep_dev_cache_can_pack_ghosts_device()) {return 0;}
-    /* Probe or call for a non-matching record layout declines cleanly to host-staged packing. */
     if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {return 0;}
-    if(n == 0) {return 1;} /* probe: ready */
+    if(n == 0) {return 1;}
     if(!d_slots || !d_buf || n < 0) {return 0;}
-    Kokkos::DefaultExecutionSpace exec;
     const struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const int max_slots = g_substep_dev_cells_slots;
     struct transport_substep_direct_ghost_wire_rec *d_wire =
@@ -2496,6 +2559,31 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
             dst.Rad_Kappa_IR          = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
             dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
         });
+    } catch(...) {
+        return -1;
+    }
+    return 1;
+#else
+    (void)exec; (void)d_slots; (void)d_buf; (void)n; (void)rb;
+    return 0;
+#endif
+}
+
+int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    if(!hydro_substep_dev_cache_can_pack_ghosts_device()) {return 0;}
+    /* Probe or call for a non-matching record layout declines cleanly to host-staged packing. */
+    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {return 0;}
+    if(n == 0) {return 1;} /* probe: ready */
+    if(!d_slots || !d_buf || n < 0) {return 0;}
+    Kokkos::DefaultExecutionSpace exec;
+    try {
+        const int enq_rc = hydro_substep_dev_cache_pack_ghosts_device_enqueue(exec, d_slots, d_buf, n, rb);
+        if(enq_rc <= 0) {
+            if(enq_rc == 0) {return 0;}
+            throw std::runtime_error("pack_ghosts_device_enqueue failed");
+        }
         /* Piggyback the 8-byte kick warn-flag D2H behind the same single fence required before GPU-aware MPI_Isend. */
         transport_substep_kick_hbm_copy_warn_async();
         exec.fence(g_substep_pack_gh_dev_fence_lbl);
@@ -3338,6 +3426,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
              * in-flight wakeup buffers. */
             const bool defer_out_dl = (g_substep_defer_out_dl != 0 && use_direct_cellp);
             const bool out_dl_batched = (!defer_out_dl && g_substep_host_out_pinned != 0);
+            const bool drop_geom_after = (hydro_substep_dev_pool_total_bytes() > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
+            const bool can_defer_first_fence = (defer_out_dl && !check_wakeup && !drop_geom_after);
             int first_err = 0;
             try {
                 Kokkos::DefaultExecutionSpace exec;
@@ -3377,9 +3467,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         Kokkos::deep_copy(exec, h_aw, v_aw_c);
                     }
                 }
-                exec.fence(first_k_lbl);
-                g_substep_first_wakeup_inflight = 0;
-                first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                if(can_defer_first_fence) {
+                    /* Chain directly into HBM kick(0) on the same in-order stream; kick(0) / next fence
+                     * owns device completion and error checking, while g_substep_dev_geom_cells stays retained. */
+                    g_substep_dev_out_inflight = 1;
+                    g_substep_first_geom_inflight = 1;
+                    first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                } else {
+                    exec.fence(first_k_lbl);
+                    g_substep_first_wakeup_inflight = 0;
+                    g_substep_first_geom_inflight = 0;
+                    g_substep_dev_out_inflight = 0;
+                    first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                }
             } catch(const std::exception &e) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "hydro_substep_first_compact_kernel failed: %s", e.what());
@@ -3389,9 +3489,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 fail_first_compact("hydro_substep_first_compact_kernel raised an unknown exception");
                 return;
             }
-            first_kernel_fenced = true;
+            first_kernel_fenced = !can_defer_first_fence;
             if(first_err != 0 || gizmo_controlled_stop_local_reason() != NULL) {
-                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true, /*free_wakeup=*/true);
+                hydro_substep_first_geom_release(false, /*already_fenced=*/first_kernel_fenced, /*free_dev_geom=*/true, /*free_wakeup=*/true);
                 return;
             }
 
@@ -3513,9 +3613,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         /* Keep wakeup buffers live (trim-protected) across the sparse wakeup pass below;
          * only drop g_substep_dev_geom_cells here if the combined HBM pool exceeds its cap. */
         {
-            const size_t geom_pool_bytes = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
-                                         + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom);
-            const bool drop_geom_now = (geom_pool_bytes > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
+            const bool drop_geom_now = (hydro_substep_dev_pool_total_bytes() > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
             hydro_substep_first_geom_release(wakeup_all_rows_fallback, /*already_fenced=*/first_kernel_fenced,
                                              /*free_dev_geom=*/drop_geom_now, /*free_wakeup=*/false);
         }
@@ -3850,6 +3948,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(defer_dl) {
                 /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
                  * runs next on the same stream and owns the fence + device error check. */
+                g_substep_dev_out_inflight = 1;
                 try {
 #ifdef __HIPCC__
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);

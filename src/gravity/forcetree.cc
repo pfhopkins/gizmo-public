@@ -1539,23 +1539,6 @@ struct DomainNODE
         Vec3<MyFloat> rt_source_lum_s;
         Vec3<MyFloat> rt_source_lum_vs;
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-        MyFloat sink_lum; Vec3<MyFloat> sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-        MyFloat sink_mass;
-        Vec3<MyFloat> sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-        int N_SINK;
-        Vec3<MyFloat> sink_vel;
-#ifdef SPECIAL_POINT_MOTION
-        Vec3<MyFloat> sink_acc;
-#endif
-#ifdef  SINGLE_STAR_FB_TIMESTEPLIMIT
-        MyFloat MaxFeedbackVel;
-#endif
-#endif
-#endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;
 #endif
@@ -1569,6 +1552,84 @@ struct DomainNODE
         int pad[3];
 #endif
     };
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+/* Sparse side-stream record for top-leaves with non-default sink moments:
+ * avoids shipping 64-120 B of sink fields on >99.9% of dark top-leaves while
+ * preserving exact bit-for-bit unpacked Nodes[] moments across all configs. */
+struct DomainSINK
+    {
+        int leaf_idx;
+#ifdef SINK_PHOTONMOMENTUM
+        MyFloat sink_lum;
+        Vec3<MyFloat> sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+        MyFloat sink_mass;
+        Vec3<MyFloat> sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+        int N_SINK;
+        Vec3<MyFloat> sink_vel;
+#ifdef SPECIAL_POINT_MOTION
+        Vec3<MyFloat> sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+        MyFloat MaxFeedbackVel;
+#endif
+#endif
+#endif
+    };
+
+static inline bool domain_sink_is_default(const struct NODE &nd)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    if(nd.sink_lum != (MyFloat)0 || nd.sink_lum_grad[0] != (MyFloat)0
+       || nd.sink_lum_grad[1] != (MyFloat)0 || nd.sink_lum_grad[2] != (MyFloat)1) {return false;}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    if(nd.sink_mass != (MyFloat)0 || nd.sink_pos[0] != (MyFloat)0
+       || nd.sink_pos[1] != (MyFloat)0 || nd.sink_pos[2] != (MyFloat)0) {return false;}
+#if defined(SINK_NODE_MOTION_TRACKED)
+    if(nd.N_SINK != 0 || nd.sink_vel[0] != (MyFloat)0
+       || nd.sink_vel[1] != (MyFloat)0 || nd.sink_vel[2] != (MyFloat)0) {return false;}
+#ifdef SPECIAL_POINT_MOTION
+    if(nd.sink_acc[0] != (MyFloat)0 || nd.sink_acc[1] != (MyFloat)0
+       || nd.sink_acc[2] != (MyFloat)0) {return false;}
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    if(nd.MaxFeedbackVel != (MyFloat)0) {return false;}
+#endif
+#endif
+#endif
+    return true;
+}
+
+static inline void domain_sink_set_default(struct NODE &nd)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    nd.sink_lum = (MyFloat)0;
+    nd.sink_lum_grad = Vec3<MyFloat>{(MyFloat)0, (MyFloat)0, (MyFloat)1};
+#endif
+#ifdef SINK_CALC_DISTANCES
+    nd.sink_mass = (MyFloat)0;
+    nd.sink_pos = Vec3<MyFloat>{};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    nd.N_SINK = 0;
+    nd.sink_vel = Vec3<MyFloat>{};
+#ifdef SPECIAL_POINT_MOTION
+    nd.sink_acc = Vec3<MyFloat>{};
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    nd.MaxFeedbackVel = (MyFloat)0;
+#endif
+#endif
+#endif
+}
+
+static std::vector<struct DomainSINK> pseudo_sink_local_pending;
+static std::vector<struct DomainSINK> pseudo_sink_global_pending;
+static int pseudo_sink_valid_pending = 0;
+#endif
 
 /*! State shared between force_exchange_pseudodata_post() and ..._complete().
  *  In the tree build, let_run_exchange runs between the two, concurrently with
@@ -1741,6 +1802,12 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
         off += cnt;
     }
 
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    pseudo_sink_local_pending.clear();
+    pseudo_sink_global_pending.clear();
+    pseudo_sink_valid_pending = 0;
+    int sink_local_alloc_ok = 1;
+#endif
     int pos = pseudo_elem_offset_pending[ThisTask];
     for(int m = 0; m < segments; m++)
         for(int i = DomainStartList[ThisTask * segments + m];
@@ -1781,23 +1848,32 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
             dm.rt_source_lum_s = Nodes[no].rt_source_lum_s;
             dm.rt_source_lum_vs = Extnodes[no].rt_source_lum_vs;
 #endif
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+            if(sink_local_alloc_ok && !domain_sink_is_default(Nodes[no]))
+            {
+                struct DomainSINK ds = {};
+                ds.leaf_idx = i;
 #ifdef SINK_PHOTONMOMENTUM
-            dm.sink_lum = Nodes[no].sink_lum;
-            dm.sink_lum_grad = Nodes[no].sink_lum_grad;
+                ds.sink_lum = Nodes[no].sink_lum;
+                ds.sink_lum_grad = Nodes[no].sink_lum_grad;
 #endif
 #ifdef SINK_CALC_DISTANCES
-            dm.sink_mass = Nodes[no].sink_mass;
-            dm.sink_pos = Nodes[no].sink_pos;
+                ds.sink_mass = Nodes[no].sink_mass;
+                ds.sink_pos = Nodes[no].sink_pos;
 #if defined(SINK_NODE_MOTION_TRACKED)
-            dm.sink_vel = Nodes[no].sink_vel;
-            dm.N_SINK = Nodes[no].N_SINK;
+                ds.sink_vel = Nodes[no].sink_vel;
+                ds.N_SINK = Nodes[no].N_SINK;
 #ifdef SPECIAL_POINT_MOTION
-            dm.sink_acc = Nodes[no].sink_acc;
+                ds.sink_acc = Nodes[no].sink_acc;
 #endif
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-            dm.MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
+                ds.MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
 #endif
 #endif
+#endif
+                try { pseudo_sink_local_pending.push_back(ds); }
+                catch(const std::bad_alloc &) { sink_local_alloc_ok = 0; }
+            }
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
             dm.tidal_tensorps_prevstep = Nodes[no].tidal_tensorps_prevstep;
@@ -1810,6 +1886,84 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
         }
 
     if(total_leaves == 0) {return;}
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    if(NTask > 1)
+    {
+        /* Exchange sparse non-default sink top-leaves (typically a few KB total).
+         * Uses gizmo_mpi_allgatherv_typed so large counts never overflow MPI int limits. */
+        int my_sink_cnt = sink_local_alloc_ok ? (int)pseudo_sink_local_pending.size() : -1;
+        std::vector<int> sink_rcounts;
+        std::vector<int> sink_displs;
+        int sink_ok = sink_local_alloc_ok;
+        try {
+            sink_rcounts.resize((size_t)NTask, 0);
+            sink_displs.resize((size_t)NTask, 0);
+        } catch(const std::bad_alloc &) {
+            sink_ok = 0;
+            my_sink_cnt = -1;
+        }
+        int all_sink_ok = 0;
+        MPI_Allreduce(&sink_ok, &all_sink_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!all_sink_ok)
+        {
+            gizmo_request_controlled_stop(90000077,
+                "force_exchange_pseudodata_post: OOM allocating sparse DomainSINK side-stream",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        else
+        {
+            MPI_Allgather(&my_sink_cnt, 1, MPI_INT, sink_rcounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            int64_t tot_sinks = 0;
+            int cnt_overflow = 0;
+            for(int ta = 0; ta < NTask; ta++)
+            {
+                if(tot_sinks > (int64_t)INT_MAX - (int64_t)sink_rcounts[(size_t)ta]) {cnt_overflow = 1; break;}
+                sink_displs[(size_t)ta] = (int)tot_sinks;
+                tot_sinks += (int64_t)sink_rcounts[(size_t)ta];
+            }
+            if(tot_sinks > 0)
+            {
+                int glob_ok = !cnt_overflow;
+                if(glob_ok)
+                {
+                    try { pseudo_sink_global_pending.resize((size_t)tot_sinks); }
+                    catch(const std::bad_alloc &) { glob_ok = 0; }
+                }
+                int all_glob_ok = 0;
+                MPI_Allreduce(&glob_ok, &all_glob_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(!all_glob_ok)
+                {
+                    pseudo_sink_global_pending.clear();
+                    gizmo_request_controlled_stop(90000077,
+                        "force_exchange_pseudodata_post: OOM or overflow in global DomainSINK side-stream",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                else
+                {
+                    if(my_sink_cnt > 0)
+                    {
+                        memcpy(pseudo_sink_global_pending.data() + sink_displs[(size_t)ThisTask],
+                               pseudo_sink_local_pending.data(),
+                               (size_t)my_sink_cnt * sizeof(struct DomainSINK));
+                    }
+                    gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, pseudo_sink_global_pending.data(),
+                                               sink_rcounts.data(), sink_displs.data(),
+                                               sizeof(struct DomainSINK), MPI_COMM_WORLD);
+                    pseudo_sink_valid_pending = 1;
+                }
+            }
+            else
+            {
+                pseudo_sink_valid_pending = 1;
+            }
+        }
+    }
+    else
+    {
+        pseudo_sink_valid_pending = 1;
+    }
+#endif
 
     const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
     const int is_pow2 = (NTask > 1 && (NTask & (NTask - 1)) == 0);
@@ -1948,23 +2102,8 @@ int force_exchange_pseudodata_complete(void)
                 Nodes[no].rt_source_lum_s = dm.rt_source_lum_s;
                 Extnodes[no].rt_source_lum_vs = dm.rt_source_lum_vs;
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-                Nodes[no].sink_lum = dm.sink_lum;
-                Nodes[no].sink_lum_grad = dm.sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-                Nodes[no].sink_mass = dm.sink_mass;
-                Nodes[no].sink_pos = dm.sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-                Nodes[no].sink_vel = dm.sink_vel;
-                Nodes[no].N_SINK = dm.N_SINK;
-#ifdef SPECIAL_POINT_MOTION
-                Nodes[no].sink_acc = dm.sink_acc;
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-                Nodes[no].MaxFeedbackVel = dm.MaxFeedbackVel;
-#endif
-#endif
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+                domain_sink_set_default(Nodes[no]);
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
                 Nodes[no].tidal_tensorps_prevstep = dm.tidal_tensorps_prevstep;
@@ -1976,6 +2115,38 @@ int force_exchange_pseudodata_complete(void)
 #endif
             }
     }
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    if(pseudo_sink_valid_pending)
+    {
+        for(size_t sk = 0; sk < pseudo_sink_global_pending.size(); sk++)
+        {
+            const struct DomainSINK &ds = pseudo_sink_global_pending[sk];
+            if(ds.leaf_idx < 0 || ds.leaf_idx >= NTopleaves || DomainTask[ds.leaf_idx] == ThisTask) {continue;}
+            const int no = DomainNodeIndex[ds.leaf_idx];
+#ifdef SINK_PHOTONMOMENTUM
+            Nodes[no].sink_lum = ds.sink_lum;
+            Nodes[no].sink_lum_grad = ds.sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+            Nodes[no].sink_mass = ds.sink_mass;
+            Nodes[no].sink_pos = ds.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+            Nodes[no].sink_vel = ds.sink_vel;
+            Nodes[no].N_SINK = ds.N_SINK;
+#ifdef SPECIAL_POINT_MOTION
+            Nodes[no].sink_acc = ds.sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+            Nodes[no].MaxFeedbackVel = ds.MaxFeedbackVel;
+#endif
+#endif
+#endif
+        }
+    }
+    pseudo_sink_local_pending.clear();
+    pseudo_sink_global_pending.clear();
+    pseudo_sink_valid_pending = 0;
+#endif
 
     /* Free count/offset/payload buffers in strict LIFO order. */
     myfree(pseudo_recvoffset_pending);
@@ -2245,6 +2416,19 @@ void force_treeupdate_pseudos(int no)
 #endif
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
         Nodes[no].MaxFeedbackVel = max_feedback_vel;
+#endif
+#endif
+    }
+    else
+    {
+        Nodes[no].sink_pos = Vec3<MyFloat>{};
+#if defined(SINK_NODE_MOTION_TRACKED)
+        Nodes[no].sink_vel = Vec3<MyFloat>{};
+#if defined(SPECIAL_POINT_MOTION)
+        Nodes[no].sink_acc = Vec3<MyFloat>{};
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+        Nodes[no].MaxFeedbackVel = (MyFloat)0;
 #endif
 #endif
     }

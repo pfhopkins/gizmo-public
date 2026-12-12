@@ -51,7 +51,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
-extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
+extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
@@ -808,6 +808,9 @@ void transport_substep_geom_pool_release_all(void)
 
 static void transport_substep_cache_release(void)
 {
+    if(ghost_refresh_stride_plan_has_pending_async()) {
+        (void)ghost_refresh_stride_plan_finish_async(NULL);
+    }
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
     hydro_substep_dev_cache_release();
     if(g_substep_run_on_host) {
@@ -1127,6 +1130,14 @@ int transport_subcycle_round_step(void) {return g_level_round_step;}
 static int transport_subcycle_last_round(int transport_sub) {return transport_sub + g_level_round_step >= All.Transport_Subcycle_N;}
 
 static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; l++;} return l;}
+
+/* Shared stride-plan class index for the cells that updated on producing round s
+ * (s == 0: all classes; s > 0: floor_log2(s & -s)). Used identically by both the
+ * synchronous refresh and kick-only dual-stream async overlap. */
+static inline int transport_level_stride_class_for_round(int s)
+{
+    return (s <= 0) ? (g_level_rows.n_classes - 1) : transport_level_floor_log2(s & (-s));
+}
 
 /* the number of rows updating at sub-step s: every row at s = 0, else the rows with k_i <= the largest power of two dividing s */
 static int transport_level_rows_at(int transport_sub)
@@ -1640,41 +1651,53 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     later_ok = 1;
 #endif
     if(transport_sub == 0) {g_transport_substep_flush_failed = 0;}
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    static struct ghost_compact_record transport_record = {
+        transport_substep_ghost_record_bytes(),
+        transport_substep_ghost_pack,
+        transport_substep_ghost_unpack,
+        transport_substep_ghost_unpack_batch,
+        transport_substep_kick_hbm_ensure_host_export,
+        transport_substep_ghost_pack_device,
+        transport_substep_ghost_unpack_device
+    };
+#else
+    static struct ghost_compact_record transport_record = {
+        transport_substep_ghost_record_bytes(),
+        transport_substep_ghost_pack,
+        transport_substep_ghost_unpack,
+        NULL,
+        transport_substep_kick_hbm_ensure_host_export,
+        NULL,
+        NULL
+    };
+#endif
+#endif
+    /* Always complete any overlapped GPU-direct ghost exchange launched by the previous
+     * round's kick BEFORE any stop/flush/release branch so in-flight MPI requests are
+     * drained exactly once and received wire payloads unpack into g_substep_dev_cells. */
+    int async_ghost_completed = 0;
+    if(ghost_refresh_stride_plan_has_pending_async()) {
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
+#else
+        async_ghost_completed = ghost_refresh_stride_plan_finish_async(NULL);
+#endif
+    }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
-    if(transport_sub > 0 && NTask > 1) {
+    if(transport_sub > 0 && NTask > 1 && !async_ghost_completed) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-        static struct ghost_compact_record transport_record = {
-            transport_substep_ghost_record_bytes(),
-            transport_substep_ghost_pack,
-            transport_substep_ghost_unpack,
-            transport_substep_ghost_unpack_batch,
-            transport_substep_kick_hbm_ensure_host_export,
-            transport_substep_ghost_pack_device,
-            transport_substep_ghost_unpack_device
-        };
-#else
-        static struct ghost_compact_record transport_record = {
-            transport_substep_ghost_record_bytes(),
-            transport_substep_ghost_pack,
-            transport_substep_ghost_unpack,
-            NULL,
-            transport_substep_kick_hbm_ensure_host_export,
-            NULL,
-            NULL
-        };
-#endif
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
                 const int s_prev = transport_sub - g_level_round_step;
-                const int c_max = (s_prev <= 0) ? (g_level_rows.n_classes - 1)
-                                                : transport_level_floor_log2(s_prev & (-s_prev));
+                const int c_max = transport_level_stride_class_for_round(s_prev);
                 if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
                     refreshed = GHOST_REFRESH_OK;
                 } else {
@@ -1998,7 +2021,10 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
     if(was_hbm_active) {
-        const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last);
+        const int overlap_c_max = (!is_last && NTask > 1 && g_level_ghost_strides_valid
+                                   && ghost_provenance_epoch() == g_level_ghost_epoch)
+            ? transport_level_stride_class_for_round(transport_sub) : -1;
+        const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
             transport_substep_cache_release();

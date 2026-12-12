@@ -2767,6 +2767,14 @@ struct GhostStridePlan {
     size_t d_recv_flat_cap[16] = {0};
     std::vector<MPI_Request> reqs;
     std::vector<MPI_Status>  statuses;
+    /* Single in-flight overlapped GPU-direct P2P exchange state (kick-only dual-stream overlap). */
+    int    async_pending = 0;
+    int    async_c_idx = 0;
+    size_t async_rb = 0;
+    int    async_n_req = 0;
+    int    async_n_recv_req = 0;
+    int    async_tot_recv = 0;
+    int    async_local_aborted = 0;
 };
 static GhostStridePlan g_stride_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -2963,6 +2971,16 @@ static void gx_stride_flat_release_class(int c)
 
 void ghost_refresh_stride_plan_clear(void)
 {
+    if(g_stride_plan.async_pending) {
+        if(g_stride_plan.async_n_req > 0 && !g_stride_plan.reqs.empty()) {
+            MPI_Waitall(g_stride_plan.async_n_req, g_stride_plan.reqs.data(), g_stride_plan.statuses.data());
+        }
+        g_stride_plan.async_pending = 0;
+        g_stride_plan.async_n_req = 0;
+        g_stride_plan.async_n_recv_req = 0;
+        g_stride_plan.async_tot_recv = 0;
+        g_stride_plan.async_local_aborted = 0;
+    }
     g_stride_plan.valid = 0;
     g_stride_plan.n_classes = 0;
     g_stride_plan.epoch = 0;
@@ -3184,6 +3202,26 @@ void ghost_refresh_stride_plan_preupload_device(void)
     if(nreg > 0 && !gizmo_gpu_copy_to_device_staged_batch(regs, nreg)) {return;}
     for(int c = 0; c < n_cls; c++) {
         if(uploaded_cls[c]) {g_stride_plan.dev_flat_built[c] = 1;}
+    }
+    /* Also pre-allocate GPU-direct wire buffers up to the largest built class so
+     * mid-substep overlapped exchanges never call hipMalloc/cudaMalloc while kernels run. */
+    if(g_stride_plan.max_rec_bytes > 0) {
+        int max_send = 0, max_recv = 0;
+        for(int c = 0; c < n_cls; c++) {
+            if(!g_stride_plan.dev_flat_built[c]) {continue;}
+            const int ns = g_stride_plan.send_peer_off[c][(size_t)n_peers];
+            const int nr = g_stride_plan.recv_peer_off[c][(size_t)n_peers];
+            if(ns > max_send) {max_send = ns;}
+            if(nr > max_recv) {max_recv = nr;}
+        }
+        if(max_send > 0) {
+            (void)gx_stride_ensure_dev_buf(g_stride_plan.d_send_buf, g_stride_plan.d_send_cap,
+                                           (size_t)max_send * g_stride_plan.max_rec_bytes, "gx_stride_dev_sbuf");
+        }
+        if(max_recv > 0 && gizmo_controlled_stop_local_reason() == NULL) {
+            (void)gx_stride_ensure_dev_buf(g_stride_plan.d_recv_buf, g_stride_plan.d_recv_cap,
+                                           (size_t)max_recv * g_stride_plan.max_rec_bytes, "gx_stride_dev_rbuf");
+        }
     }
 }
 
@@ -3614,6 +3652,154 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             }
         }
     }
+    ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+    return 1;
+}
+
+int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                 const int **d_send_slots_out, char **d_send_buf_out,
+                                                 int *tot_send_out)
+{
+    if(d_send_slots_out) {*d_send_slots_out = nullptr;}
+    if(d_send_buf_out)   {*d_send_buf_out   = nullptr;}
+    if(tot_send_out)     {*tot_send_out     = 0;}
+    if(!g_stride_plan.valid || g_stride_plan.async_pending || rb == 0 || rb > g_stride_plan.max_rec_bytes
+       || g_stride_plan.epoch != g_ghost_provenance_epoch
+       || g_ghost_pool_current_ti != All.Ti_Current
+       || gizmo_mpi_gpu_direct_enabled() == 0
+       || gizmo_controlled_stop_local_reason() != NULL) {
+        return 0;
+    }
+    const int n_peers = (int)g_stride_plan.peers.size();
+    if(n_peers <= 0) {return 0;}
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return 0;}
+    const int tot_send = g_stride_plan.send_peer_off[c_idx][(size_t)n_peers];
+    const int tot_recv = g_stride_plan.recv_peer_off[c_idx][(size_t)n_peers];
+    if(tot_send > 0 && (!g_stride_plan.d_send_buf || g_stride_plan.d_send_cap < (size_t)tot_send * rb
+                        || !g_stride_plan.d_send_flat[c_idx])) {
+        return 0;
+    }
+    if(tot_recv > 0 && (!g_stride_plan.d_recv_buf || g_stride_plan.d_recv_cap < (size_t)tot_recv * rb
+                        || !g_stride_plan.d_recv_flat[c_idx])) {
+        return 0;
+    }
+    if(d_send_slots_out) {*d_send_slots_out = g_stride_plan.d_send_flat[c_idx];}
+    if(d_send_buf_out)   {*d_send_buf_out   = g_stride_plan.d_send_buf;}
+    if(tot_send_out)     {*tot_send_out     = tot_send;}
+    return 1;
+}
+
+int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted)
+{
+    if(!g_stride_plan.valid || g_stride_plan.async_pending || rb == 0 || rb > g_stride_plan.max_rec_bytes
+       || g_stride_plan.epoch != g_ghost_provenance_epoch
+       || g_ghost_pool_current_ti != All.Ti_Current) {
+        return 0;
+    }
+    const int n_peers = (int)g_stride_plan.peers.size();
+    if(n_peers <= 0) {return 0;}
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return 0;}
+    const auto &soff = g_stride_plan.send_peer_off[c_idx];
+    const auto &roff = g_stride_plan.recv_peer_off[c_idx];
+    const int tot_send = soff[(size_t)n_peers];
+    const int tot_recv = roff[(size_t)n_peers];
+    if(tot_send > 0 && !local_aborted && (!g_stride_plan.d_send_buf || g_stride_plan.d_send_cap < (size_t)tot_send * rb)) {return 0;}
+    if(tot_recv > 0 && (!g_stride_plan.d_recv_buf || g_stride_plan.d_recv_cap < (size_t)tot_recv * rb)) {return 0;}
+
+    const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
+    MPI_Request *reqs = g_stride_plan.reqs.data();
+    int n_req = 0;
+    for(int p = 0; p < n_peers; p++) {
+        const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
+        if(nr > 0) {
+            const int nbytes = (int)((size_t)nr * rb);
+            MPI_Irecv(g_stride_plan.d_recv_buf + (size_t)roff[(size_t)p] * rb, nbytes, MPI_BYTE,
+                      g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+        }
+    }
+    const int n_recv_req = n_req;
+    if(tot_send > 0) {
+        static char abort_dummy_byte = 0;
+        for(int p = 0; p < n_peers; p++) {
+            const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
+            if(ns > 0) {
+                const int nbytes = local_aborted ? 0 : (int)((size_t)ns * rb);
+                void *const send_ptr = local_aborted
+                    ? (void *)&abort_dummy_byte
+                    : (void *)(g_stride_plan.d_send_buf + (size_t)soff[(size_t)p] * rb);
+                MPI_Isend(send_ptr, nbytes, MPI_BYTE,
+                          g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+            }
+        }
+    }
+    g_stride_plan.async_pending       = 1;
+    g_stride_plan.async_c_idx         = c_idx;
+    g_stride_plan.async_rb            = rb;
+    g_stride_plan.async_n_req         = n_req;
+    g_stride_plan.async_n_recv_req    = n_recv_req;
+    g_stride_plan.async_tot_recv      = tot_recv;
+    g_stride_plan.async_local_aborted = local_aborted ? 1 : 0;
+    return 1;
+}
+
+int ghost_refresh_stride_plan_has_pending_async(void)
+{
+    return g_stride_plan.async_pending ? 1 : 0;
+}
+
+int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec)
+{
+    if(!g_stride_plan.async_pending) {return 0;}
+    const int c_idx          = g_stride_plan.async_c_idx;
+    const size_t rb          = g_stride_plan.async_rb;
+    const int n_req          = g_stride_plan.async_n_req;
+    const int n_recv_req     = g_stride_plan.async_n_recv_req;
+    const int tot_recv       = g_stride_plan.async_tot_recv;
+    const bool local_aborted = (g_stride_plan.async_local_aborted != 0)
+                            || (gizmo_controlled_stop_local_reason() != NULL);
+    g_stride_plan.async_pending       = 0;
+    g_stride_plan.async_n_req         = 0;
+    g_stride_plan.async_n_recv_req    = 0;
+    g_stride_plan.async_tot_recv      = 0;
+    g_stride_plan.async_local_aborted = 0;
+
+    MPI_Request *reqs     = g_stride_plan.reqs.data();
+    MPI_Status  *statuses = g_stride_plan.statuses.data();
+    if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+    bool peer_aborted = false;
+    for(int r = 0; r < n_recv_req; r++) {
+        int got_bytes = 0;
+        MPI_Get_count(&statuses[r], MPI_BYTE, &got_bytes);
+        if(got_bytes == 0) {peer_aborted = true;}
+    }
+    if(local_aborted || peer_aborted) {
+        if(peer_aborted && gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009004, "ghost_refresh_stride_plan_finish_async: peer aborted transport exchange",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
+    }
+    if(!rec || tot_recv <= 0) {return 1;}
+    const int *rflat = g_stride_plan.recv_flat[c_idx].data();
+    if(rec->unpack_device
+       && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], g_stride_plan.d_recv_buf,
+                             tot_recv, rb, rflat, c_idx)) {
+        return 1;
+    }
+    /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H safely. */
+    char *rbuf = g_stride_plan.recv_buf;
+    if(!gizmo_gpu_copy_from_device_staged(rbuf, g_stride_plan.d_recv_buf, (size_t)tot_recv * rb)) {
+        return 1;
+    }
+    if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
+        return 1;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_recv))
+#endif
+    for(int k = 0; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     return 1;
 }

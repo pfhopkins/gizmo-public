@@ -250,9 +250,8 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
      * H2D prefetch/migration of hundreds of MB of AoS pages that host walks would fault back. */
     {
         int bound_invalid_host = 0;
-        int any_foreign_written = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:bound_invalid_host, any_foreign_written) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_nodes))
+#pragma omp parallel for schedule(static) reduction(|:bound_invalid_host) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_nodes))
 #endif
         for(int kk = 0; kk < n_nodes; kk++) {
             const int k  = (kk < n_local_nodes) ? kk : (maxNodes_snap + (kk - n_local_nodes));
@@ -269,10 +268,8 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
             if(gpu_node_drift_apply(Nodes_uvm, Extnodes_uvm, no, ti_target,
                                     dt_drift, dt_widen, /*fold_kick=*/!node_already_current, max_kernel_radius)) {bound_invalid_host = 1;}
             gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
-            if(kk >= n_local_nodes) {any_foreign_written = 1;}
         }
         node_bound_invalid_report(&bound_invalid_host, "gpu_force_drift_nodes");
-        if(any_foreign_written && n_foreign_nodes > 0) {gpu_gravity_tree_mark_foreign_soa_dirty(0, n_foreign_nodes);}
         gpu_gravity_soa_mark_drift_certified(time1);
         if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
         return 0;

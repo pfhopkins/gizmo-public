@@ -116,6 +116,9 @@ extern void hydro_substep_dev_cache_set_defer_out_dl(int);
 extern void hydro_substep_dev_cache_note_stream_fenced(void);
 extern void hydro_substep_dev_cache_get_kick_views(int *, int **, void **, int *, void **, int *, int *, int *);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
+extern int  hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick(void);
+extern int  hydro_substep_dev_cache_pack_ghosts_device_enqueue(const Kokkos::DefaultExecutionSpace &exec,
+                                                               const int *d_slots, char *d_buf, int n, size_t rb);
 #endif
 /* NOTE: set_eos_pressure and finish_cooling_host_deferred_dust_updates are
  * intentionally NOT called inside do_the_cooling_for_particle (host or device).
@@ -4959,10 +4962,29 @@ static struct transport_substep_kick_ir_cache *g_kick_dev_ir_cache = nullptr;
 static struct transport_substep_kick_ghost_export *g_kick_dev_exp_buf = nullptr;
 static struct transport_substep_kick_raw_in *g_kick_dev_raw_buf = nullptr;
 static int *g_kick_dev_warn_flags = nullptr; /* [0]: NaN Rad_E_gamma count, [1]: large mom_fac count */
+static int *g_kick_dev_halo_warn_flags = nullptr; /* isolated warn counters for dual-stream halo kick */
+static int *g_kick_dev_exp_rows = nullptr;
+static int *g_kick_dev_int_rows = nullptr;
 static int g_kick_dev_rows_cap = 0;          /* allocated row capacity of static/dyn/ir_cache */
 static int g_kick_dev_exp_cap  = 0;          /* allocated export capacity of g_kick_dev_exp_buf */
-static int g_kick_dev_raw_cap  = 0;          /* allocated chunk capacity (<= 8 MiB) of g_kick_dev_raw_buf */
+static int g_kick_dev_exp_rows_cap = 0;
+static int g_kick_dev_int_rows_cap = 0;
+static int g_kick_dev_raw_cap  = 0;          /* allocated chunk capacity (<= 32 MiB) of g_kick_dev_raw_buf */
 static int g_kick_pool_acquiring = 0;        /* pin during prepare() so OOM trims never free in-flight allocs */
+static int *g_kick_host_halo_warn_pin = nullptr;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+#if defined(KOKKOS_ENABLE_HIP)
+static hipStream_t g_tsub_halo_raw_stream = nullptr;
+#elif defined(KOKKOS_ENABLE_CUDA)
+static cudaStream_t g_tsub_halo_raw_stream = nullptr;
+#endif
+static Kokkos::DefaultExecutionSpace *g_tsub_halo_exec = nullptr;
+static GizmoGpuEvent g_tsub_ev_flux_done;
+static GizmoGpuEvent g_tsub_ev_pack_halo_done;
+static int g_tsub_halo_stream_ready = 0;
+static int g_tsub_halo_stream_failed = 0;
+static int g_tsub_halo_stream_inflight = 0;
+#endif
 
 static struct transport_substep_kick_static *g_kick_host_static = nullptr;
 static int g_kick_host_static_cap = 0;
@@ -4997,12 +5019,15 @@ static void transport_substep_kick_exp_lookup_release(void)
 }
 
 static std::vector<int> g_kick_export_rows;
+static std::vector<int> g_kick_interior_rows;
 static std::vector<int> g_kick_cell_idx;
 static std::vector<int> g_kick_row_to_exp_slot;
 static std::vector<uint8_t> g_kick_is_exp_scratch;
+static int g_kick_exp_lookup_deferred = 0;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
 static int g_kick_hbm_exp_n  = 0;
+static int g_kick_hbm_int_n  = 0;
 static int g_kick_host_exp_high_n = 0;
 static int g_kick_hbm_dirty  = 0;
 static int g_kick_hbm_streamed = 0;
@@ -5015,12 +5040,87 @@ static int g_kick_last_n_act = 0;
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_DEV_RETAIN_CAP_BYTES    = 1536ULL * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_KICK_RAW_CHUNK_CAP_BYTES     = 8ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_KICK_RAW_CHUNK_CAP_BYTES     = 32ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_KICK_RAW_CHUNK_FALLBACK_BYTES = 8ULL * 1024ULL * 1024ULL;
 static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
 static const std::string g_tsub_kick_release_lbl("transport_substep_kick_release");
 static const std::string g_tsub_kick_flush_lbl("transport_substep_kick_hbm_flush");
 static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
+static const std::string g_tsub_kick_halo_kernel_lbl("transport_substep_kick_halo_kernel");
+static const std::string g_tsub_kick_int_kernel_lbl("transport_substep_kick_int_kernel");
 static const std::string g_tsub_kick_init_gpu_lbl("transport_substep_kick_init_gpu");
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+static int transport_substep_halo_stream_ensure(void)
+{
+    if(g_tsub_halo_stream_ready) {return 1;}
+    if(g_tsub_halo_stream_failed) {return 0;}
+    int least_p = 0, greatest_p = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+    hipStream_t s = nullptr;
+    if(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p) != hipSuccess
+       || hipStreamCreateWithPriority(&s, hipStreamNonBlocking, greatest_p) != hipSuccess || !s) {
+        g_tsub_halo_stream_failed = 1;
+        return 0;
+    }
+#elif defined(KOKKOS_ENABLE_CUDA)
+    cudaStream_t s = nullptr;
+    if(cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p) != cudaSuccess
+       || cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, greatest_p) != cudaSuccess || !s) {
+        g_tsub_halo_stream_failed = 1;
+        return 0;
+    }
+#endif
+    try {
+        g_tsub_halo_exec = new Kokkos::DefaultExecutionSpace(s);
+    } catch(...) {
+        g_tsub_halo_exec = nullptr;
+#if defined(KOKKOS_ENABLE_HIP)
+        (void)hipStreamDestroy(s);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        (void)cudaStreamDestroy(s);
+#endif
+        g_tsub_halo_stream_failed = 1;
+        return 0;
+    }
+    if(g_tsub_ev_flux_done.create() != 0 || g_tsub_ev_pack_halo_done.create() != 0) {
+        g_tsub_ev_pack_halo_done.destroy();
+        g_tsub_ev_flux_done.destroy();
+        delete g_tsub_halo_exec; g_tsub_halo_exec = nullptr;
+#if defined(KOKKOS_ENABLE_HIP)
+        (void)hipStreamDestroy(s);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        (void)cudaStreamDestroy(s);
+#endif
+        g_tsub_halo_stream_failed = 1;
+        return 0;
+    }
+    g_tsub_halo_raw_stream = s;
+    timing_breakdown_register_instance(*g_tsub_halo_exec);
+    g_tsub_halo_stream_ready = 1;
+    return 1;
+}
+
+static void transport_substep_halo_stream_destroy(void)
+{
+    g_tsub_ev_pack_halo_done.destroy();
+    g_tsub_ev_flux_done.destroy();
+    if(g_tsub_halo_exec) {
+        delete g_tsub_halo_exec;
+        g_tsub_halo_exec = nullptr;
+    }
+    if(g_tsub_halo_raw_stream) {
+#if defined(KOKKOS_ENABLE_HIP)
+        (void)hipStreamDestroy(g_tsub_halo_raw_stream);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        (void)cudaStreamDestroy(g_tsub_halo_raw_stream);
+#endif
+        g_tsub_halo_raw_stream = nullptr;
+    }
+    g_tsub_halo_stream_ready = 0;
+    g_tsub_halo_stream_inflight = 0;
+}
+#endif
 
 static void transport_substep_kick_release_fence_checked(const char *site)
 {
@@ -5056,38 +5156,54 @@ static void transport_substep_kick_release_fence_checked(const char *site)
 static size_t transport_substep_kick_dev_pool_bytes(void)
 {
     size_t b = 0;
-    if(g_kick_dev_static)     {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_static);}
-    if(g_kick_dev_dyn)        {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_dyn);}
-    if(g_kick_dev_ir_cache)   {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_ir_cache);}
-    if(g_kick_dev_exp_buf)    {b += (size_t)g_kick_dev_exp_cap  * sizeof(struct transport_substep_kick_ghost_export);}
-    if(g_kick_dev_raw_buf)    {b += (size_t)g_kick_dev_raw_cap  * sizeof(struct transport_substep_kick_raw_in);}
-    if(g_kick_dev_warn_flags) {b += 2 * sizeof(int);}
+    if(g_kick_dev_static)          {b += (size_t)g_kick_dev_rows_cap     * sizeof(struct transport_substep_kick_static);}
+    if(g_kick_dev_dyn)             {b += (size_t)g_kick_dev_rows_cap     * sizeof(struct transport_substep_kick_dyn);}
+    if(g_kick_dev_ir_cache)        {b += (size_t)g_kick_dev_rows_cap     * sizeof(struct transport_substep_kick_ir_cache);}
+    if(g_kick_dev_exp_buf)         {b += (size_t)g_kick_dev_exp_cap      * sizeof(struct transport_substep_kick_ghost_export);}
+    if(g_kick_dev_exp_rows)        {b += (size_t)g_kick_dev_exp_rows_cap * sizeof(int);}
+    if(g_kick_dev_int_rows)        {b += (size_t)g_kick_dev_int_rows_cap * sizeof(int);}
+    if(g_kick_dev_raw_buf)         {b += (size_t)g_kick_dev_raw_cap      * sizeof(struct transport_substep_kick_raw_in);}
+    if(g_kick_dev_warn_flags)      {b += 2 * sizeof(int);}
+    if(g_kick_dev_halo_warn_flags) {b += 2 * sizeof(int);}
     return b;
 }
 
 static void transport_substep_kick_dev_free_unfenced(void)
 {
-    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
-    if(g_kick_dev_raw_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_raw_buf);    g_kick_dev_raw_buf = nullptr;}
-    if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
-    if(g_kick_dev_ir_cache)   {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache);   g_kick_dev_ir_cache = nullptr;}
-    if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
-    if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
-    g_kick_dev_rows_cap = 0;
-    g_kick_dev_exp_cap  = 0;
-    g_kick_dev_raw_cap  = 0;
+    if(g_kick_dev_halo_warn_flags) {gizmo_gpu_free_device_unfenced(g_kick_dev_halo_warn_flags); g_kick_dev_halo_warn_flags = nullptr;}
+    if(g_kick_dev_warn_flags)      {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags);      g_kick_dev_warn_flags = nullptr;}
+    if(g_kick_dev_int_rows)        {gizmo_gpu_free_device_unfenced(g_kick_dev_int_rows);        g_kick_dev_int_rows = nullptr;}
+    if(g_kick_dev_exp_rows)        {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_rows);        g_kick_dev_exp_rows = nullptr;}
+    if(g_kick_dev_raw_buf)         {gizmo_gpu_free_device_unfenced(g_kick_dev_raw_buf);         g_kick_dev_raw_buf = nullptr;}
+    if(g_kick_dev_exp_buf)         {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);         g_kick_dev_exp_buf = nullptr;}
+    if(g_kick_dev_ir_cache)        {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache);        g_kick_dev_ir_cache = nullptr;}
+    if(g_kick_dev_dyn)             {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);             g_kick_dev_dyn = nullptr;}
+    if(g_kick_dev_static)          {gizmo_gpu_free_device_unfenced(g_kick_dev_static);          g_kick_dev_static = nullptr;}
+    g_kick_dev_rows_cap     = 0;
+    g_kick_dev_exp_cap      = 0;
+    g_kick_dev_exp_rows_cap = 0;
+    g_kick_dev_int_rows_cap = 0;
+    g_kick_dev_raw_cap      = 0;
 }
 
 extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 {
     if(g_kick_hbm_active || g_kick_pool_acquiring) {return 0;}
-    if(!g_kick_dev_warn_flags && !g_kick_dev_raw_buf && !g_kick_dev_exp_buf && !g_kick_dev_ir_cache
+    if(!g_kick_dev_halo_warn_flags && !g_kick_dev_warn_flags && !g_kick_dev_int_rows && !g_kick_dev_exp_rows
+       && !g_kick_dev_raw_buf && !g_kick_dev_exp_buf && !g_kick_dev_ir_cache
        && !g_kick_dev_dyn && !g_kick_dev_static) {
         return 0;
     }
-    if(g_kick_host_dyn_h2d_inflight) {
+    if(g_kick_host_dyn_h2d_inflight
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+       || g_tsub_halo_stream_inflight
+#endif
+    ) {
         transport_substep_kick_release_fence_checked("transport_substep_kick_pool_trim_if_idle");
         g_kick_host_dyn_h2d_inflight = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        g_tsub_halo_stream_inflight = 0;
+#endif
         hydro_substep_dev_cache_note_stream_fenced();
     }
     transport_substep_kick_dev_free_unfenced();
@@ -5096,15 +5212,27 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 
 void transport_substep_kick_hbm_release_all(void)
 {
-    if(g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags
-       || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache || g_kick_dev_dyn || g_kick_dev_static) {
+    if(g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || g_kick_dev_halo_warn_flags || g_kick_dev_warn_flags
+       || g_kick_dev_int_rows || g_kick_dev_exp_rows
+       || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache || g_kick_dev_dyn || g_kick_dev_static
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+       || g_tsub_halo_stream_inflight || g_tsub_halo_stream_ready
+#endif
+    ) {
         transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_release_all");
         g_kick_host_dyn_h2d_inflight = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        g_tsub_halo_stream_inflight = 0;
+#endif
         hydro_substep_dev_cache_note_stream_fenced();
     }
     transport_substep_kick_dev_free_unfenced();
-    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_host_exp_high_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    transport_substep_halo_stream_destroy();
+#endif
+    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_hbm_int_n = 0; g_kick_host_exp_high_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
     g_kick_exp_dl_pending = 0; g_kick_exp_dev_dirty_hi = 0; g_kick_warn_async_pending = 0; g_kick_last_n_act = 0;
+    g_kick_exp_lookup_deferred = 0;
     hydro_substep_dev_cache_set_defer_out_dl(0);
     if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
     if(g_kick_host_dyn) {
@@ -5119,8 +5247,10 @@ void transport_substep_kick_hbm_release_all(void)
     }
     if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
+    if(g_kick_host_halo_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_halo_warn_pin); g_kick_host_halo_warn_pin = nullptr;}
     transport_substep_kick_exp_lookup_release();
     std::vector<int>().swap(g_kick_export_rows);
+    std::vector<int>().swap(g_kick_interior_rows);
     std::vector<int>().swap(g_kick_cell_idx);
     std::vector<int>().swap(g_kick_row_to_exp_slot);
     std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
@@ -5129,11 +5259,21 @@ void transport_substep_kick_hbm_release_all(void)
 static void transport_substep_kick_hbm_device_release(int already_fenced = 0, int free_dev_pool = 0)
 {
     const int need_free_dev = free_dev_pool || (transport_substep_kick_dev_pool_bytes() > GIZMO_KICK_DEV_RETAIN_CAP_BYTES);
-    const int has_dev_ptrs = (g_kick_dev_warn_flags || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache
+    const int has_dev_ptrs = (g_kick_dev_halo_warn_flags || g_kick_dev_warn_flags || g_kick_dev_int_rows || g_kick_dev_exp_rows
+                              || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache
                               || g_kick_dev_dyn || g_kick_dev_static) ? 1 : 0;
-    if(!already_fenced && (g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || (need_free_dev && has_dev_ptrs))) {
+    const int halo_busy =
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        g_tsub_halo_stream_inflight;
+#else
+        0;
+#endif
+    if((!already_fenced || halo_busy) && (g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || halo_busy || (need_free_dev && has_dev_ptrs))) {
         transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_device_release");
         g_kick_host_dyn_h2d_inflight = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        g_tsub_halo_stream_inflight = 0;
+#endif
         hydro_substep_dev_cache_note_stream_fenced();
     } else if(already_fenced) {
         g_kick_host_dyn_h2d_inflight = 0;
@@ -5143,12 +5283,14 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     }
     g_kick_exp_ht_mask = 0;
     g_kick_exp_use_sorted = 0;
+    g_kick_exp_lookup_deferred = 0;
     g_kick_exp_ht_key.clear();
     g_kick_exp_ht_val.clear();
     g_kick_exp_sorted.clear();
     g_kick_hbm_active = 0;
     g_kick_hbm_rows   = 0;
     g_kick_hbm_exp_n  = 0;
+    g_kick_hbm_int_n  = 0;
     g_kick_host_exp_high_n = 0;
     g_kick_hbm_dirty  = 0;
     g_kick_exp_dl_pending = 0;
@@ -5157,6 +5299,7 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     g_kick_last_n_act = 0;
     g_kick_hbm_streamed = 0;
     g_kick_export_rows.clear();
+    g_kick_interior_rows.clear();
     g_kick_cell_idx.clear();
     g_kick_row_to_exp_slot.clear();
     g_kick_is_exp_scratch.clear();
@@ -5179,7 +5322,8 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     const size_t cur_dyn_b = (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn);
     const size_t cur_exp_b = (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export);
     const size_t lookup_b  = (g_kick_exp_ht_key.capacity() + g_kick_exp_ht_val.capacity()
-                              + g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
+                              + g_kick_export_rows.capacity() + g_kick_interior_rows.capacity()
+                              + g_kick_cell_idx.capacity()
                               + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
                              + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t)
                              + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
@@ -5188,6 +5332,7 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
         if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
         transport_substep_kick_exp_lookup_release();
         std::vector<int>().swap(g_kick_export_rows);
+        std::vector<int>().swap(g_kick_interior_rows);
         std::vector<int>().swap(g_kick_cell_idx);
         std::vector<int>().swap(g_kick_row_to_exp_slot);
         std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
@@ -5261,19 +5406,25 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
         if(can_stream_flush) {
             Kokkos::DefaultExecutionSpace exec;
             int pre_copy_err = 0;
+            int halo_warn_h[2] = {0, 0};
             try {
                 if(g_kick_dev_warn_flags) {
                     Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
                     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
                     Kokkos::deep_copy(exec, hw_v, dw_v);
                 }
+                if(g_kick_dev_halo_warn_flags) {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_h(halo_warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_h(g_kick_dev_halo_warn_flags, 2);
+                    Kokkos::deep_copy(exec, hw_h, dw_h);
+                }
             } catch(const std::exception &) {
                 pre_copy_err = 1;
             }
-            try { exec.fence(g_tsub_kick_flush_lbl); }
+            try { Kokkos::fence(g_tsub_kick_flush_lbl); }
             catch(...) {
                 pre_copy_err = 1;
-                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &re) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush recovery fence failed: %s", re.what());
@@ -5283,8 +5434,13 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                                                    __FILE__, __LINE__, __FUNCTION__);
                 }
             }
+            warn_h[0] += halo_warn_h[0];
+            warn_h[1] += halo_warn_h[1];
             did_fence = 1;
             g_kick_host_dyn_h2d_inflight = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            g_tsub_halo_stream_inflight = 0;
+#endif
             hydro_substep_dev_cache_note_stream_fenced();
             const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
             if(pre_copy_err || pre_err) {
@@ -5370,19 +5526,25 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
              * recovery fencing when pinned staging is unavailable, avoiding any full-n_rows alloc). */
             Kokkos::DefaultExecutionSpace exec;
             int pre_copy_err = 0;
+            int halo_warn_h[2] = {0, 0};
             try {
                 if(g_kick_dev_warn_flags) {
                     Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
                     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
                     Kokkos::deep_copy(exec, hw_v, dw_v);
                 }
+                if(g_kick_dev_halo_warn_flags) {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_h(halo_warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_h(g_kick_dev_halo_warn_flags, 2);
+                    Kokkos::deep_copy(exec, hw_h, dw_h);
+                }
             } catch(const std::exception &) {
                 pre_copy_err = 1;
             }
-            try { exec.fence(g_tsub_kick_flush_lbl); }
+            try { Kokkos::fence(g_tsub_kick_flush_lbl); }
             catch(...) {
                 pre_copy_err = 1;
-                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &re) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback recovery fence failed: %s", re.what());
@@ -5392,8 +5554,13 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                                                    __FILE__, __LINE__, __FUNCTION__);
                 }
             }
+            warn_h[0] += halo_warn_h[0];
+            warn_h[1] += halo_warn_h[1];
             did_fence = 1;
             g_kick_host_dyn_h2d_inflight = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            g_tsub_halo_stream_inflight = 0;
+#endif
             hydro_substep_dev_cache_note_stream_fenced();
             const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
             if(pre_copy_err || ferr) {
@@ -5456,6 +5623,109 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
     }
     transport_substep_kick_hbm_device_release(did_fence);
     return flush_ok;
+}
+
+static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int n_rows)
+{
+    const int q_exp = (int)g_kick_export_rows.size();
+    g_kick_exp_lookup_deferred = 0;
+    if(q_exp <= 0) {return 1;}
+    if(!cell_idx_map || n_rows <= 0) {return 0;}
+    try {
+        const size_t base_host_b =
+            (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
+            + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
+            + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
+            + (g_kick_export_rows.capacity() + g_kick_interior_rows.capacity()
+               + g_kick_cell_idx.capacity() + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+            + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t);
+        const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
+            ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
+        const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
+        size_t ht_sz = 16;
+        while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
+        const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
+                           && (ht_sz <= (size_t)UINT32_MAX)
+                           && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
+        const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
+        int use_sorted_lookup = 0;
+        if(ht_bytes <= lookup_budget_b) {
+            std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+            g_kick_exp_ht_key.assign(ht_sz, -1);
+            g_kick_exp_ht_val.assign(ht_sz, -1);
+            const uint32_t mask = (uint32_t)(ht_sz - 1);
+            g_kick_exp_ht_mask = mask;
+            int *ht_key_p = g_kick_exp_ht_key.data();
+            int *ht_val_p = g_kick_exp_ht_val.data();
+            const int *exp_rows_data = g_kick_export_rows.data();
+            const int ht_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, q_exp);
+            if(ht_threaded) {
+                int ht_overflow = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int q = 0; q < q_exp; q++) {
+                    if(__atomic_load_n(&ht_overflow, __ATOMIC_RELAXED)) {continue;}
+                    const int row = exp_rows_data[q];
+                    const int ci = (row >= 0 && row < n_rows) ? cell_idx_map[row] : -1;
+                    if(ci < 0) {continue;}
+                    uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                    int probes = 0;
+                    for(;;) {
+                        int expected = -1;
+                        if(__atomic_compare_exchange_n(&ht_key_p[h], &expected, ci, /*weak=*/false,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                            ht_val_p[h] = q;
+                            break;
+                        }
+                        if(++probes >= KICK_HT_MAX_PROBE) {
+                            __atomic_store_n(&ht_overflow, 1, __ATOMIC_RELAXED);
+                            break;
+                        }
+                        h = (h + 1u) & mask;
+                    }
+                }
+                if(ht_overflow) {use_sorted_lookup = 1;}
+            } else {
+                for(int q = 0; q < q_exp; q++) {
+                    const int row = exp_rows_data[q];
+                    const int ci = (row >= 0 && row < n_rows) ? cell_idx_map[row] : -1;
+                    if(ci < 0) {continue;}
+                    uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                    int probes = 0;
+                    while(ht_key_p[h] != -1) {
+                        if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
+                        h = (h + 1u) & mask;
+                    }
+                    if(use_sorted_lookup) {break;}
+                    ht_key_p[h] = ci;
+                    ht_val_p[h] = q;
+                }
+            }
+        } else if(sorted_bytes <= lookup_budget_b) {
+            use_sorted_lookup = 1;
+        } else {
+            transport_substep_kick_exp_lookup_release();
+            return 0;
+        }
+        if(use_sorted_lookup) {
+            transport_substep_kick_exp_lookup_release();
+            if(sorted_bytes > lookup_budget_b) {return 0;}
+            g_kick_exp_sorted.reserve((size_t)q_exp);
+            for(int q = 0; q < q_exp; q++) {
+                const int row = g_kick_export_rows[(size_t)q];
+                const int ci = (row >= 0 && row < n_rows) ? cell_idx_map[row] : -1;
+                if(ci >= 0) {g_kick_exp_sorted.push_back(std::make_pair(ci, q));}
+            }
+            std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
+                      [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
+            g_kick_exp_use_sorted = 1;
+        }
+        return 1;
+    } catch(const std::bad_alloc &) {
+        transport_substep_kick_exp_lookup_release();
+        return 0;
+    }
 }
 
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
@@ -5578,11 +5848,16 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
+    g_kick_interior_rows.clear();
+    g_kick_exp_lookup_deferred = 0;
     if(check_exp && q_exp_cnt > 0) {
         try {
+            const int q_int_cnt = n_rows_all - q_exp_cnt;
             g_kick_export_rows.resize((size_t)q_exp_cnt);
+            g_kick_interior_rows.resize((size_t)(q_int_cnt > 0 ? q_int_cnt : 0));
             g_kick_row_to_exp_slot.resize((size_t)n_rows_all);
             int *exp_rows_p = g_kick_export_rows.data();
+            int *int_rows_p = (q_int_cnt > 0) ? g_kick_interior_rows.data() : nullptr;
             int *r2e_p = g_kick_row_to_exp_slot.data();
             constexpr int kChunk = 4096;
             const int n_chunks = 1 + (n_rows_all - 1) / kChunk;
@@ -5614,146 +5889,123 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     const int rem = n_rows_all - a0;
                     const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
                     int w = cc_p[c];
+                    int wi = a0 - w;
                     for(int aa = a0; aa < a1; aa++) {
                         if(is_exp_p[aa]) {
                             exp_rows_p[w] = aa;
                             r2e_p[aa] = w++;
                         } else {
+                            if(int_rows_p) {int_rows_p[wi++] = aa;}
                             r2e_p[aa] = -1;
                         }
                     }
                 }
             } else {
-                int w = 0;
+                int w = 0, wi = 0;
                 for(int aa = 0; aa < n_rows_all; aa++) {
                     if(is_exp_p[aa]) {
                         exp_rows_p[w] = aa;
                         r2e_p[aa] = w++;
                     } else {
+                        if(int_rows_p) {int_rows_p[wi++] = aa;}
                         r2e_p[aa] = -1;
                     }
                 }
             }
             has_exp_map = 1;
             const int q_exp = q_exp_cnt;
-            /* Enforce the host retention cap BEFORE allocating the power-of-two hash
-             * table (>= 16 B/row): prefer the hash table when it fits, fall back to
-             * the compact sorted representation (8 B/row) if that fits, and decline
-             * compact HBM kick preparation if neither fits. */
+            /* Always check host retention budget up front so decline happens cleanly before
+             * HBM activation; defer constructing the host-fallback lookup table when GPU-direct
+             * device packing is ready (materialized on demand in ensure_host_export). */
             const size_t base_host_b =
                 (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
                 + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
                 + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
-                + (g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
-                   + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+                + (g_kick_export_rows.capacity() + g_kick_interior_rows.capacity()
+                   + g_kick_cell_idx.capacity() + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
                 + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t);
             const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
                 ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
             const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
-            size_t ht_sz = 16;
-            while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
-            const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
-                               && (ht_sz <= (size_t)UINT32_MAX)
-                               && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
-            const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
-            int use_sorted_lookup = 0;
-            if(ht_bytes <= lookup_budget_b) {
-                std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
-                g_kick_exp_ht_key.assign(ht_sz, -1);
-                g_kick_exp_ht_val.assign(ht_sz, -1);
-                const uint32_t mask = (uint32_t)(ht_sz - 1);
-                g_kick_exp_ht_mask = mask;
-                int *ht_key_p = g_kick_exp_ht_key.data();
-                int *ht_val_p = g_kick_exp_ht_val.data();
-                const int *exp_rows_data = g_kick_export_rows.data();
-                const int ht_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, q_exp);
-                if(ht_threaded) {
-                    /* Keys ci are unique across g_kick_export_rows[]; probe-overflow fallback to
-                     * sorted lookup depends on thread scheduling only for lookup structure, never results. */
-                    int ht_overflow = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-                    for(int q = 0; q < q_exp; q++) {
-                        if(__atomic_load_n(&ht_overflow, __ATOMIC_RELAXED)) {continue;}
-                        const int ci = active_indices[exp_rows_data[q]];
-                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
-                        int probes = 0;
-                        for(;;) {
-                            int expected = -1;
-                            if(__atomic_compare_exchange_n(&ht_key_p[h], &expected, ci, /*weak=*/false,
-                                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                                ht_val_p[h] = q;
-                                break;
-                            }
-                            if(++probes >= KICK_HT_MAX_PROBE) {
-                                __atomic_store_n(&ht_overflow, 1, __ATOMIC_RELAXED);
-                                break;
-                            }
-                            h = (h + 1u) & mask;
-                        }
-                    }
-                    if(ht_overflow) {use_sorted_lookup = 1;}
-                } else {
-                    for(int q = 0; q < q_exp; q++) {
-                        const int ci = active_indices[exp_rows_data[q]];
-                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
-                        int probes = 0;
-                        while(ht_key_p[h] != -1) {
-                            if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
-                            h = (h + 1u) & mask;
-                        }
-                        if(use_sorted_lookup) {break;}
-                        ht_key_p[h] = ci;
-                        ht_val_p[h] = q;
-                    }
-                }
-            } else if(sorted_bytes <= lookup_budget_b) {
-                use_sorted_lookup = 1;
-            } else {
+            if(sorted_bytes > lookup_budget_b) {
                 g_kick_export_rows.clear();
+                g_kick_interior_rows.clear();
                 transport_substep_kick_exp_lookup_release();
                 return 0;
             }
-            if(use_sorted_lookup) {
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+            const int defer_lookup = (ghost_refresh_stride_plan_gpu_direct_ready()
+                                      && hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick()) ? 1 : 0;
+#else
+            const int defer_lookup = 0;
+#endif
+            if(defer_lookup) {
+                g_kick_exp_ht_mask = 0;
+                g_kick_exp_use_sorted = 0;
+                g_kick_exp_lookup_deferred = 1;
+            } else if(!transport_substep_kick_build_exp_lookup(cidx_ptr, n_rows_all)) {
+                g_kick_export_rows.clear();
+                g_kick_interior_rows.clear();
                 transport_substep_kick_exp_lookup_release();
-                if(sorted_bytes > lookup_budget_b) {
-                    g_kick_export_rows.clear();
-                    return 0;
-                }
-                g_kick_exp_sorted.reserve((size_t)q_exp);
-                for(int q = 0; q < q_exp; q++) {
-                    g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
-                }
-                std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
-                          [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
-                g_kick_exp_use_sorted = 1;
+                return 0;
             }
         } catch(const std::bad_alloc &) {
             g_kick_export_rows.clear();
+            g_kick_interior_rows.clear();
             transport_substep_kick_exp_lookup_release();
             return 0;
         }
+    } else if(NTask > 1 && n_rows_all > 0) {
+        /* All rows are interior (zero exports on this rank): populate ascending 0..n_rows_all-1
+         * so kick-only dual-stream MPI overlap can still post receives ahead of kick_int. */
+        try {
+            g_kick_interior_rows.resize((size_t)n_rows_all);
+            int *int_rows_p = g_kick_interior_rows.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_all))
+#endif
+            for(int aa = 0; aa < n_rows_all; aa++) {int_rows_p[aa] = aa;}
+        } catch(const std::bad_alloc &) {
+            g_kick_interior_rows.clear();
+        }
     }
     const int n_exp = (int)g_kick_export_rows.size();
+    const int n_int = (int)g_kick_interior_rows.size();
     const size_t exp_buf_bytes  = (size_t)(n_exp > 0 ? n_exp : 1) * sizeof(struct transport_substep_kick_ghost_export);
     void *pin_slots[2] = {NULL, NULL};
     size_t pin_slot_bytes = 0;
     const size_t raw_sz = sizeof(struct transport_substep_kick_raw_in);
     const int can_stream = gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
                         && pin_slot_bytes >= raw_sz + 64;
-    const size_t chunk_byte_budget = can_stream
+    const size_t chunk_cap_hi = can_stream
         ? ((pin_slot_bytes < GIZMO_KICK_RAW_CHUNK_CAP_BYTES) ? pin_slot_bytes : GIZMO_KICK_RAW_CHUNK_CAP_BYTES)
         : GIZMO_KICK_RAW_CHUNK_CAP_BYTES;
-    int chunk_max = (int)(chunk_byte_budget / raw_sz);
-    if(chunk_max < 1) {chunk_max = 1;}
-    if(chunk_max > n_rows_all) {chunk_max = n_rows_all;}
-    const size_t raw_chunk_bytes = (size_t)chunk_max * raw_sz;
+    const size_t chunk_cap_lo = (chunk_cap_hi < GIZMO_KICK_RAW_CHUNK_FALLBACK_BYTES)
+        ? chunk_cap_hi : GIZMO_KICK_RAW_CHUNK_FALLBACK_BYTES;
+    auto calc_chunk_max = [&](size_t budget) -> int {
+        int cm = (int)(budget / raw_sz);
+        if(cm < 1) {cm = 1;}
+        if(cm > n_rows_all) {cm = n_rows_all;}
+        return cm;
+    };
+    int chunk_max = calc_chunk_max(chunk_cap_hi);
 
-    const int need_row_alloc = (!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_ir_cache || g_kick_dev_rows_cap < n_rows_all) ? 1 : 0;
-    const int need_exp_alloc = (n_exp > 0 && (!g_kick_dev_exp_buf || g_kick_dev_exp_cap < n_exp)) ? 1 : 0;
-    const int need_raw_alloc = (!g_kick_dev_raw_buf || g_kick_dev_raw_cap < chunk_max) ? 1 : 0;
+    const int need_row_alloc  = (!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_ir_cache || g_kick_dev_rows_cap < n_rows_all) ? 1 : 0;
+    const int need_exp_alloc  = (n_exp > 0 && (!g_kick_dev_exp_buf || g_kick_dev_exp_cap < n_exp)) ? 1 : 0;
     const int need_warn_alloc = (!g_kick_dev_warn_flags) ? 1 : 0;
+    const int need_halo_warn_alloc = (!g_kick_dev_halo_warn_flags) ? 1 : 0;
+    const size_t base_inc_bytes = (need_row_alloc ? (st_bytes + dyn_bytes + ir_bytes) : 0)
+                                + (need_exp_alloc ? exp_buf_bytes : 0)
+                                + (need_warn_alloc ? 2 * sizeof(int) : 0)
+                                + (need_halo_warn_alloc ? 2 * sizeof(int) : 0);
+    /* Step down raw chunk cap (32 MiB -> 8 MiB) BEFORE freeing retained raw buffer or declining HBM kick. */
+    int need_raw_alloc = (!g_kick_dev_raw_buf || g_kick_dev_raw_cap < chunk_max) ? 1 : 0;
+    size_t raw_chunk_bytes = (size_t)chunk_max * raw_sz;
+    if(need_raw_alloc && !gizmo_device_has_room(base_inc_bytes + raw_chunk_bytes, 0.5)) {
+        chunk_max = calc_chunk_max(chunk_cap_lo);
+        raw_chunk_bytes = (size_t)chunk_max * raw_sz;
+        need_raw_alloc = (!g_kick_dev_raw_buf || g_kick_dev_raw_cap < chunk_max) ? 1 : 0;
+    }
     if(need_row_alloc && (g_kick_dev_static || g_kick_dev_dyn || g_kick_dev_ir_cache)) {
         if(g_kick_dev_ir_cache) {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache); g_kick_dev_ir_cache = nullptr;}
         if(g_kick_dev_dyn)      {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);      g_kick_dev_dyn = nullptr;}
@@ -5770,12 +6022,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         g_kick_dev_raw_buf = nullptr;
         g_kick_dev_raw_cap = 0;
     }
-    const size_t inc_dev_bytes = (need_row_alloc ? (st_bytes + dyn_bytes + ir_bytes) : 0)
-                               + (need_exp_alloc ? exp_buf_bytes : 0)
-                               + (need_raw_alloc ? raw_chunk_bytes : 0)
-                               + (need_warn_alloc ? 2 * sizeof(int) : 0);
+    const size_t inc_dev_bytes = base_inc_bytes + (need_raw_alloc ? raw_chunk_bytes : 0);
     if(inc_dev_bytes > 0 && !gizmo_device_has_room(inc_dev_bytes, 0.5)) {
         g_kick_export_rows.clear();
+        g_kick_interior_rows.clear();
         transport_substep_kick_exp_lookup_release();
         return 0;
     }
@@ -5807,6 +6057,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     if(need_warn_alloc) {
         g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_warn");
     }
+    if(need_halo_warn_alloc) {
+        g_kick_dev_halo_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_hwarn");
+    }
     if(need_exp_alloc) {
         g_kick_dev_exp_buf = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_device(exp_buf_bytes, "tsub_kick_dev_exp_buf");
         g_kick_dev_exp_cap = g_kick_dev_exp_buf ? n_exp : 0;
@@ -5816,10 +6069,44 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         g_kick_dev_raw_cap = g_kick_dev_raw_buf ? chunk_max : 0;
     }
     if(!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_ir_cache || !g_kick_dev_warn_flags
-       || !g_kick_dev_raw_buf || (n_exp > 0 && !g_kick_dev_exp_buf)) {
+       || !g_kick_dev_halo_warn_flags || !g_kick_dev_raw_buf || (n_exp > 0 && !g_kick_dev_exp_buf)) {
         transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/1);
         return 0;
     }
+    /* Optional pooled device row-partition maps for kick-only dual-stream MPI overlap (non-fatal if tight). */
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(NTask > 1 && n_int > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
+        const size_t er_b = (n_exp > 0) ? ((size_t)n_exp * sizeof(int)) : 0;
+        const size_t ir_b = (size_t)n_int * sizeof(int);
+        const int need_er = (n_exp > 0 && (!g_kick_dev_exp_rows || g_kick_dev_exp_rows_cap < n_exp)) ? 1 : 0;
+        const int need_ir = (!g_kick_dev_int_rows || g_kick_dev_int_rows_cap < n_int) ? 1 : 0;
+        const size_t map_add_b = (need_er ? er_b : 0) + (need_ir ? ir_b : 0);
+        if(map_add_b == 0 || gizmo_device_has_room(map_add_b, 0.5)) {
+            if(need_er) {
+                if(g_kick_dev_exp_rows) {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_rows); g_kick_dev_exp_rows = nullptr; g_kick_dev_exp_rows_cap = 0;}
+                g_kick_dev_exp_rows = (int *) gizmo_gpu_alloc_device(er_b, "tsub_kick_dev_exp_rows");
+                if(g_kick_dev_exp_rows) {g_kick_dev_exp_rows_cap = n_exp;}
+            }
+            if(need_ir) {
+                if(g_kick_dev_int_rows) {gizmo_gpu_free_device_unfenced(g_kick_dev_int_rows); g_kick_dev_int_rows = nullptr; g_kick_dev_int_rows_cap = 0;}
+                g_kick_dev_int_rows = (int *) gizmo_gpu_alloc_device(ir_b, "tsub_kick_dev_int_rows");
+                if(g_kick_dev_int_rows) {g_kick_dev_int_rows_cap = n_int;}
+            }
+            struct gizmo_gpu_copy_region map_regs[2];
+            int nmap = 0;
+            if(n_exp > 0 && g_kick_dev_exp_rows && g_kick_dev_exp_rows_cap >= n_exp) {
+                map_regs[nmap++] = {g_kick_dev_exp_rows, g_kick_export_rows.data(), er_b};
+            }
+            if(g_kick_dev_int_rows && g_kick_dev_int_rows_cap >= n_int) {
+                map_regs[nmap++] = {g_kick_dev_int_rows, g_kick_interior_rows.data(), ir_b};
+            }
+            if(nmap > 0 && !gizmo_gpu_copy_to_device_staged_batch(map_regs, nmap)) {
+                /* Non-fatal: overlap will simply be declined on this step. */
+                g_kick_interior_rows.clear();
+            }
+        }
+    }
+#endif
 
     /* Release any legacy giant whole-array host buffers if previously allocated. */
     if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
@@ -5932,6 +6219,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_host_dyn_h2d_inflight = 1; /* mark async device init work in-flight so any later prepare/trim/release fences first */
     try {
         Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
+        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_halo_warn_flags, 2), 0);
     } catch(const std::exception &) {
         try { exec.fence(g_tsub_kick_err_recover_lbl); }
         catch(const std::exception &e) {
@@ -6206,6 +6494,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_hbm_active = 1;
     g_kick_hbm_rows   = n_rows_all;
     g_kick_hbm_exp_n  = n_exp;
+    g_kick_hbm_int_n  = (int)g_kick_interior_rows.size();
     g_kick_hbm_dirty  = 0;
     g_kick_exp_dl_pending = 0;
     g_kick_exp_dev_dirty_hi = 0;
@@ -6215,70 +6504,30 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     return 1;
 }
 
-int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host,
-                                   int n_act, double sub_frac, struct transport_level_rows levels_now,
-                                   int use_levels, int is_last_round)
+/* Single-source device kick launcher shared by unified kick, halo kick, and interior kick
+ * (top-level function so nvcc extended-lambda rules are satisfied on CUDA as well as HIP/OpenMP). */
+static void transport_substep_kick_launch_slice(
+    const Kokkos::DefaultExecutionSpace &space, const std::string &lbl,
+    int count, const int *d_row_map,
+    const struct transport_substep_kick_static *kstat,
+    struct transport_substep_kick_dyn *kdyn,
+    struct transport_substep_kick_ir_cache *kir_arr,
+    const struct transport_substep_out *kout,
+    struct transport_substep_cell_compact *kcells,
+    struct transport_substep_kick_ghost_export *kexp_buf,
+    int k_exp_limit, int *kwarn, const int *kwarn_other,
+    int kcells_slots, struct transport_level_rows klevels,
+    double ksub_frac, int kuse_levels, int k_update_cells)
 {
-    if(!g_kick_hbm_active) {return 0;}
-    if(n_act > g_kick_hbm_rows) {
-        gizmo_request_controlled_stop(7717,
-            "transport_substep_kick_hbm_run: n_act exceeds prepared HBM kick row count after deferred output",
-            __FILE__, __LINE__, __FUNCTION__);
-        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
-        return 1;
-    }
-    try {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-    } catch(...) {
-        try {
-            Kokkos::fence(g_tsub_kick_err_recover_lbl);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009003,
-                "transport_substep_kick_hbm_run: All-mirror sync recovery fence failed",
-                __FILE__, __LINE__, __FUNCTION__);
-        }
-        gizmo_request_controlled_stop(7717,
-            "transport_substep_kick_hbm_run: All-mirror synchronization failed",
-            __FILE__, __LINE__, __FUNCTION__);
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
-        return 1;
-    }
-    int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0, cells_packed = 0;
-    int *dev_active = nullptr;
-    void *dev_out_v = nullptr, *dev_cells_v = nullptr;
-    hydro_substep_dev_cache_get_kick_views(&csr_rows, &dev_active, &dev_out_v, &out_rows,
-                                           &dev_cells_v, &cells_slots, &cells_active, &cells_packed);
-    if(!cells_active || !cells_packed || !dev_out_v || !dev_cells_v || n_act > out_rows) {
-        gizmo_request_controlled_stop(7717,
-            "transport_substep_kick_hbm_run: HBM cache views unavailable after deferred output",
-            __FILE__, __LINE__, __FUNCTION__);
-        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
-        return 1;
-    }
-
-    const int n_exp_now = (!is_last_round && n_act > 0 && NTask > 1 && g_kick_hbm_exp_n > 0)
-        ? (int)(std::upper_bound(g_kick_export_rows.begin(), g_kick_export_rows.end(), n_act - 1) - g_kick_export_rows.begin())
-        : 0;
-
-    if(n_act > 0) {
-        const struct transport_substep_kick_static *kstat = g_kick_dev_static;
-        struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
-        struct transport_substep_kick_ir_cache *kir_arr = g_kick_dev_ir_cache;
-        const struct transport_substep_out *kout = (const struct transport_substep_out *)dev_out_v;
-        struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
-        struct transport_substep_kick_ghost_export *kexp_buf = (n_exp_now > 0) ? g_kick_dev_exp_buf : nullptr;
-        const int k_exp_limit = n_exp_now;
-        int *kwarn = g_kick_dev_warn_flags;
-        const int kcells_slots = cells_slots;
-        const struct transport_level_rows klevels = levels_now;
-        const double ksub_frac = sub_frac;
-        const int kuse_levels = use_levels;
-        const int k_update_cells = (!is_last_round) ? 1 : 0;
-
-        try {
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
-            Kokkos::parallel_for(g_tsub_kick_compact_kernel_lbl, kick_policy, KOKKOS_LAMBDA(int aa) {
+    if(count <= 0) {return;}
+    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, count);
+    Kokkos::parallel_for(lbl, kick_policy, KOKKOS_LAMBDA(int q_idx) {
             if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
+            if(kwarn_other && Kokkos::atomic_load(&kwarn_other[0]) > 0) {
+                if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                return;
+            }
+            const int aa = (d_row_map != nullptr) ? d_row_map[q_idx] : q_idx;
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
             const int exp_q = (kexp_buf != nullptr && ks.exp_slot >= 0 && ks.exp_slot < k_exp_limit) ? ks.exp_slot : -1;
@@ -6731,7 +6980,207 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 edst.Radiation_Temperature = kd.Radiation_Temperature;
                 edst.Dust_Temperature      = kd.Dust_Temperature;
             }
-            });
+    });
+}
+
+int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host,
+                                   int n_act, double sub_frac, struct transport_level_rows levels_now,
+                                   int use_levels, int is_last_round, int overlap_c_max)
+{
+    if(!g_kick_hbm_active) {return 0;}
+    if(n_act > g_kick_hbm_rows) {
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: n_act exceeds prepared HBM kick row count after deferred output",
+            __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
+        return 1;
+    }
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_substep_kick_hbm_run: All-mirror sync recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: All-mirror synchronization failed",
+            __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+        return 1;
+    }
+    int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0, cells_packed = 0;
+    int *dev_active = nullptr;
+    void *dev_out_v = nullptr, *dev_cells_v = nullptr;
+    hydro_substep_dev_cache_get_kick_views(&csr_rows, &dev_active, &dev_out_v, &out_rows,
+                                           &dev_cells_v, &cells_slots, &cells_active, &cells_packed);
+    if(!cells_active || !cells_packed || !dev_out_v || !dev_cells_v || n_act > out_rows) {
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: HBM cache views unavailable after deferred output",
+            __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
+        return 1;
+    }
+
+    const int n_exp_now = (!is_last_round && n_act > 0 && NTask > 1 && g_kick_hbm_exp_n > 0)
+        ? (int)(std::upper_bound(g_kick_export_rows.begin(), g_kick_export_rows.end(), n_act - 1) - g_kick_export_rows.begin())
+        : 0;
+    const int n_int_now = (!is_last_round && n_act > 0 && NTask > 1 && g_kick_hbm_int_n > 0)
+        ? (int)(std::upper_bound(g_kick_interior_rows.begin(), g_kick_interior_rows.end(), n_act - 1) - g_kick_interior_rows.begin())
+        : 0;
+
+    const struct transport_substep_kick_static *kstat = g_kick_dev_static;
+    struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
+    struct transport_substep_kick_ir_cache *kir_arr = g_kick_dev_ir_cache;
+    const struct transport_substep_out *kout = (const struct transport_substep_out *)dev_out_v;
+    struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
+    struct transport_substep_kick_ghost_export *kexp_buf = (n_exp_now > 0) ? g_kick_dev_exp_buf : nullptr;
+    const int k_update_cells = (!is_last_round) ? 1 : 0;
+
+    /* Kick-only dual-stream MPI overlap:
+     * Flux(s) finished on default stream. Run the small boundary-export kick slice + GPU wire pack
+     * on a high-priority stream while the 80-90% interior kick slice runs concurrently on default
+     * stream; post non-blocking GPU-direct MPI_Irecv/Isend as soon as the halo pack finishes so
+     * Slingshot P2P exchange overlaps interior kick execution completely (100% bit-exact). */
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(!is_last_round && overlap_c_max >= 0 && NTask > 1 && n_act > 0 && n_int_now > 0
+       && (n_exp_now + n_int_now == n_act)
+       && g_kick_dev_int_rows && g_kick_dev_int_rows_cap >= n_int_now
+       && (n_exp_now == 0 || (g_kick_dev_exp_rows && g_kick_dev_exp_rows_cap >= n_exp_now))
+       && g_kick_dev_halo_warn_flags && hydro_substep_dev_cache_can_pack_ghosts_device()) {
+        const int *d_send_slots = nullptr;
+        char *d_send_buf = nullptr;
+        int tot_send = 0;
+        const size_t wire_rb = TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+        if(ghost_refresh_stride_plan_async_prepare_send(overlap_c_max, wire_rb, &d_send_slots, &d_send_buf, &tot_send)
+           && transport_substep_halo_stream_ensure()) {
+            if(!g_kick_host_halo_warn_pin) {
+                g_kick_host_halo_warn_pin = (int *) gizmo_gpu_alloc_pinned_host(2 * sizeof(int), "tsub_kick_hwarn_pin");
+            }
+            Kokkos::DefaultExecutionSpace exec_int;
+            Kokkos::DefaultExecutionSpace &exec_halo = *g_tsub_halo_exec;
+            int ov_err = 0;
+            try {
+                if(g_tsub_ev_flux_done.record(exec_int) != 0) {ov_err = 1;}
+                if(!ov_err && g_tsub_ev_flux_done.stream_wait(exec_halo) != 0) {ov_err = 1;}
+                if(!ov_err) {
+                    g_tsub_halo_stream_inflight = 1;
+                    /* 1. High-priority halo stream: kick exported rows + pack GPU-direct wire buffer + copy isolated halo warn flags */
+                    if(n_exp_now > 0) {
+                        transport_substep_kick_launch_slice(
+                            exec_halo, g_tsub_kick_halo_kernel_lbl, n_exp_now, g_kick_dev_exp_rows,
+                            kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
+                            g_kick_dev_halo_warn_flags, g_kick_dev_warn_flags,
+                            cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                    }
+                    if(tot_send > 0) {
+                        if(hydro_substep_dev_cache_pack_ghosts_device_enqueue(exec_halo, d_send_slots, d_send_buf, tot_send, wire_rb) != 1) {
+                            ov_err = 1;
+                        }
+                    }
+                    if(!ov_err && g_kick_host_halo_warn_pin) {
+                        Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_halo_warn_flags, 2);
+                        Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(g_kick_host_halo_warn_pin, 2);
+                        Kokkos::deep_copy(exec_halo, hw_v, dw_v);
+                    }
+                    if(!ov_err && g_tsub_ev_pack_halo_done.record(exec_halo) != 0) {ov_err = 1;}
+                    /* 2. Default stream: queue 80-90% interior kick asynchronously BEFORE host waits on halo stream */
+                    if(!ov_err) {
+                        transport_substep_kick_launch_slice(
+                            exec_int, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
+                            kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                            g_kick_dev_warn_flags, g_kick_dev_halo_warn_flags,
+                            cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                    }
+                }
+            } catch(...) {
+                ov_err = 1;
+            }
+            g_kick_hbm_dirty = 1;
+            g_kick_last_n_act = n_act;
+            if(!ov_err && g_tsub_ev_pack_halo_done.synchronize() != 0) {ov_err = 1;}
+            if(!ov_err) {
+                g_tsub_halo_stream_inflight = 0;
+                /* Prior unpack_device ran before ev_flux_done which completed before ev_pack_halo_done,
+                 * so d_recv_buf is guaranteed idle before MPI_Irecv posts below. */
+                int halo_warn_h[2] = {0, 0};
+                if(g_kick_host_halo_warn_pin) {
+                    halo_warn_h[0] = g_kick_host_halo_warn_pin[0];
+                    halo_warn_h[1] = g_kick_host_halo_warn_pin[1];
+                } else {
+                    try {
+                        gizmo_gpu_copy_to_host(halo_warn_h, g_kick_dev_halo_warn_flags, 2 * sizeof(int));
+                    } catch(...) {
+                        ov_err = 1;
+                    }
+                }
+                const int dev_err = (!ov_err) ? gizmo_gpu_check_last_error("transport_substep_kick_halo_kernel", n_exp_now, -1) : 1;
+                if(ov_err || dev_err != 0 || halo_warn_h[0] > 0) {
+                    /* Drain BOTH streams before releasing any device buffers (never free while kick_int runs). */
+                    try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "transport_substep_kick_hbm_run: overlap abort recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    g_kick_host_dyn_h2d_inflight = 0;
+                    g_tsub_halo_stream_inflight = 0;
+                    hydro_substep_dev_cache_note_stream_fenced();
+                    if(halo_warn_h[0] > 0) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg),
+                                 "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before boundary export",
+                                 ThisTask, halo_warn_h[0]);
+                        PRINT_WARNING("%s\n", msg);
+                        gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+                    } else if(dev_err == 0) {
+                        gizmo_request_controlled_stop(90009001,
+                            "transport_substep_kick_hbm_run: overlapped halo pack/warn sync failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/1);
+                    transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+                    return 1;
+                }
+                if(n_exp_now > 0) {
+                    g_kick_exp_dl_pending = 1;
+                    if(n_exp_now > g_kick_exp_dev_dirty_hi) {g_kick_exp_dev_dirty_hi = n_exp_now;}
+                }
+                (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
+                return 1;
+            } else {
+                try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "transport_substep_kick_hbm_run: overlap launch recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                g_kick_host_dyn_h2d_inflight = 0;
+                g_tsub_halo_stream_inflight = 0;
+                hydro_substep_dev_cache_note_stream_fenced();
+                gizmo_request_controlled_stop(7717,
+                    "transport_substep_kick_hbm_run: overlapped dual-stream kick launch failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+                (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/1);
+                transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+                return 1;
+            }
+        }
+    }
+#else
+    (void)overlap_c_max; (void)n_int_now;
+#endif
+
+    if(n_act > 0) {
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            transport_substep_kick_launch_slice(
+                exec, g_tsub_kick_compact_kernel_lbl, n_act, nullptr,
+                kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
+                g_kick_dev_warn_flags, nullptr,
+                cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
         } catch(...) {
             try {
                 Kokkos::fence(g_tsub_kick_err_recover_lbl);
@@ -6983,7 +7432,19 @@ int transport_substep_kick_hbm_check_warn_fenced(void)
 void transport_substep_kick_hbm_ensure_host_export(void)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-    if(!g_kick_hbm_active || !g_kick_exp_dl_pending || g_kick_exp_dev_dirty_hi <= 0) {return;}
+    if(!g_kick_hbm_active) {return;}
+    /* Materialize deferred host export lookup table BEFORE any host-pack path runs;
+     * if OOM prevents building it, request controlled stop so stale host CellP is never packed. */
+    if(g_kick_exp_lookup_deferred && g_kick_hbm_exp_n > 0) {
+        if(!transport_substep_kick_build_exp_lookup(g_kick_cell_idx.data(), (int)g_kick_cell_idx.size())) {
+            gizmo_request_controlled_stop(7718,
+                "transport_substep_kick_hbm_ensure_host_export: deferred host export lookup build failed",
+                __FILE__, __LINE__, __FUNCTION__);
+            transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
+            return;
+        }
+    }
+    if(!g_kick_exp_dl_pending || g_kick_exp_dev_dirty_hi <= 0) {return;}
     const int dl_count = g_kick_exp_dev_dirty_hi;
     g_kick_exp_dl_pending = 0;
     g_kick_exp_dev_dirty_hi = 0;
@@ -7075,7 +7536,7 @@ void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
 int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
-int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; return 0;}
+int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round, int overlap_c_max) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; (void)overlap_c_max; return 0;}
 int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 void transport_substep_kick_hbm_copy_warn_async(void) {}
 int  transport_substep_kick_hbm_check_warn_fenced(void) {return 1;}
