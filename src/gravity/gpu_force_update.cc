@@ -41,6 +41,7 @@
 #include <vector>
 
 #include <Kokkos_Core.hpp>
+#include <Kokkos_Sort.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -1567,6 +1568,142 @@ static PmSparsePair<KeyT> *pm_sparse_radix_sort(PmSparsePair<KeyT> *a, PmSparseP
     return src;
 }
 
+static void pm_sparse_deposit_team(const PmMeshGeometry &geom, const particle_data *pp, int n_valid,
+                                   const int *valid_pid, const int *sparse_corner_map, double *rho, int count)
+{
+    Kokkos::parallel_for("gpu_pm_sparse_zero", Kokkos::RangePolicy<PmExec>(0, count),
+        KOKKOS_LAMBDA(int j) {rho[j] = 0.0;});
+    constexpr int kTeamSize = 256;
+    const int nteams = (n_valid + kTeamSize - 1) / kTeamSize;
+    using PmTeamPolicy = Kokkos::TeamPolicy<PmExec>;
+    using PmMember = PmTeamPolicy::member_type;
+    const size_t team_scratch_bytes =
+        Kokkos::View<double *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>::shmem_size(8)
+      + Kokkos::View<int *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>::shmem_size(10);
+    PmTeamPolicy team_pol(nteams, kTeamSize);
+    team_pol.set_scratch_size(0, Kokkos::PerTeam(team_scratch_bytes));
+    Kokkos::parallel_for("gpu_pm_sparse_deposit", team_pol, KOKKOS_LAMBDA(const PmMember &team) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        Kokkos::View<double *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            s_sum(team.team_scratch(0), 8);
+        Kokkos::View<int *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            s_meta(team.team_scratch(0), 10); /* [0]=base_cid, [1]=has_base, [2..9]=cids */
+        const int r = team.team_rank();
+        const int p = team.league_rank() * kTeamSize + r;
+        if(r < 8) {s_sum(r) = 0.0;}
+        if(r == 0) {s_meta(0) = -1; s_meta(1) = 0;}
+        team.team_barrier();
+
+        const bool valid = (p < n_valid);
+        const int i = valid ? (valid_pid ? valid_pid[p] : p) : 0;
+        const size_t base = (size_t) p * 8u;
+        const int base_cid = valid ? sparse_corner_map[base] : -1;
+
+        if(r == 0 && valid) {
+            s_meta(0) = base_cid;
+            s_meta(1) = 1;
+            for(int c = 0; c < 8; ++c) {s_meta(2 + c) = sparse_corner_map[base + (size_t) c];}
+        }
+        team.team_barrier();
+
+        const int team_base = s_meta(0);
+        if(valid) {
+            const double mass = pp[i].GravitatingMass();
+            if(mass > 0.0) {
+                int cell[3];
+                double f[3];
+                geom.particle(pp[i], cell, f, true);
+                if(team_base >= 0 && base_cid == team_base) {
+                    for(int c = 0; c < 8; ++c) {
+                        const double term = mass * ((c & 4) ? f[0] : 1.0 - f[0])
+                                                 * ((c & 2) ? f[1] : 1.0 - f[1])
+                                                 * ((c & 1) ? f[2] : 1.0 - f[2]);
+                        Kokkos::atomic_add(&s_sum(c), term);
+                    }
+                } else {
+                    for(int c = 0; c < 8; ++c) {
+                        const int cid = sparse_corner_map[base + (size_t) c];
+                        const double term = mass * ((c & 4) ? f[0] : 1.0 - f[0])
+                                                 * ((c & 2) ? f[1] : 1.0 - f[1])
+                                                 * ((c & 1) ? f[2] : 1.0 - f[2]);
+                        Kokkos::atomic_add(rho + cid, term);
+                    }
+                }
+            }
+        }
+        team.team_barrier();
+
+        if(r < 8 && s_meta(1)) {
+            const double val = s_sum(r);
+            if(val != 0.0) {Kokkos::atomic_add(rho + s_meta(2 + r), val);}
+        }
+    });
+}
+
+/* Fast sparse builder for grid <= 1625 (30-bit cell key packed with 32-bit corner id into uint64_t,
+ * sorted via Kokkos::sort / rocPRIM / Thrust hardware radix sort). */
+static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const particle_data *pp,
+                                         int n_valid, int *valid_pid, int *sparse_corner_map,
+                                         uint64_t *packed, uint64_t *gidx_dev,
+                                         uint64_t **gidx_dev_out, double **rho_dev_out)
+{
+    const int M = n_valid * 8;
+    const uint64_t grid_u = (uint64_t) geom.grid;
+    const uint64_t pitch  = 2ULL * (grid_u / 2ULL + 1ULL);
+
+    Kokkos::parallel_for("gpu_pm_sparse_emit64", Kokkos::RangePolicy<PmExec>(0, n_valid),
+        KOKKOS_LAMBDA(int p) {
+            const int i = valid_pid ? valid_pid[p] : p;
+            int cell[3];
+            double f[3];
+            geom.particle(pp[i], cell, f, true);
+            for(int c = 0; c < 8; ++c) {
+                int ax = cell[0] + ((c >> 2) & 1);
+                int ay = cell[1] + ((c >> 1) & 1);
+                int az = cell[2] + (c & 1);
+                if(geom.grnr < 0) {
+                    if(ax == geom.grid) {ax = 0;}
+                    if(ay == geom.grid) {ay = 0;}
+                    if(az == geom.grid) {az = 0;}
+                }
+                const uint64_t key = ((uint64_t) ax * grid_u + (uint64_t) ay) * grid_u + (uint64_t) az;
+                const uint32_t corner_id = (uint32_t)((p << 3) | c);
+                packed[corner_id] = (key << 32) | (uint64_t) corner_id;
+            }
+        });
+
+    Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
+
+    int count = 0;
+    Kokkos::parallel_scan("gpu_pm_sparse_dedup64", Kokkos::RangePolicy<PmExec>(0, M),
+        KOKKOS_LAMBDA(int k, int &sum, bool final) {
+            const uint64_t pk = packed[k];
+            const uint64_t key = pk >> 32;
+            const bool is_head = (k == 0) || (key != (packed[k - 1] >> 32));
+            if(is_head) {++sum;}
+            if(final) {
+                const int cid = sum - 1;
+                sparse_corner_map[(int)(pk & 0xFFFFFFFFull)] = cid;
+                if(is_head) {
+                    const uint64_t az  = key % grid_u;
+                    const uint64_t tmp = key / grid_u;
+                    const uint64_t ay  = tmp % grid_u;
+                    const uint64_t ax  = tmp / grid_u;
+                    gidx_dev[cid] = pitch * (grid_u * ax + ay) + az;
+                }
+            }
+        }, count);
+
+    double *rho = reinterpret_cast<double *>(packed);
+    pm_sparse_deposit_team(geom, pp, n_valid, valid_pid, sparse_corner_map, rho, count);
+
+    *gidx_dev_out = gidx_dev;
+    *rho_dev_out  = rho;
+    return count;
+}
+
 template <class KeyT>
 static int pm_sparse_build_mesh(const PmMeshGeometry &geom, const particle_data *pp, int npart_local,
                                 int n_valid, int *valid_pid, int *sparse_corner_map,
@@ -1626,29 +1763,7 @@ static int pm_sparse_build_mesh(const PmMeshGeometry &geom, const particle_data 
         }, count);
 
     double *rho = reinterpret_cast<double *>(sorted);
-    Kokkos::parallel_for("gpu_pm_sparse_zero", Kokkos::RangePolicy<PmExec>(0, count),
-        KOKKOS_LAMBDA(int j) {rho[j] = 0.0;});
-
-    Kokkos::parallel_for("gpu_pm_sparse_deposit", Kokkos::RangePolicy<PmExec>(0, n_valid),
-        KOKKOS_LAMBDA(int p) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-            const int i = valid_pid ? valid_pid[p] : p;
-            const double mass = pp[i].GravitatingMass();
-            if(mass <= 0.0) {return;}
-            int cell[3];
-            double f[3];
-            geom.particle(pp[i], cell, f, true);
-            const size_t base = (size_t) p * 8u;
-            for(int c = 0; c < 8; ++c) {
-                const int cid = sparse_corner_map[base + (size_t) c];
-                const double term = mass * ((c & 4) ? f[0] : 1.0 - f[0])
-                                         * ((c & 2) ? f[1] : 1.0 - f[1])
-                                         * ((c & 1) ? f[2] : 1.0 - f[2]);
-                Kokkos::atomic_add(rho + cid, term);
-            }
-        });
+    pm_sparse_deposit_team(geom, pp, n_valid, valid_pid, sparse_corner_map, rho, count);
 
     *gidx_dev_out = gidx_dev;
     *rho_dev_out  = rho;
@@ -1807,7 +1922,6 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(geom.width[d] <= 0 || volume > max_dense_cells / geom.width[d]) {dense_fits = false;}
             else {volume *= geom.width[d];}
         }
-        if(dense_fits && volume > 8LL * (long long) n_valid) {dense_fits = false;}
 
         int count = 0;
         uint64_t *gidx_dev = nullptr;
@@ -1936,20 +2050,27 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             mesh->map = map;
             mesh->sparse_mode = false;
         } else {
-            /* Sparse GPU mode for wide outer-halo ranks whose 3D bounding box exceeds the dense cap.
-             * Avoids host CPU XNACK fallback and host O(N log N) sorting while keeping memory O(n_valid). */
+            /* Sparse GPU mode for wide outer-halo ranks whose 3D bounding box exceeds max_dense_cells.
+             * Uses packed uint64 Kokkos::sort (rocPRIM/Thrust radix sort) for grid <= 1625 and
+             * team-coalesced LDS scratch deposit so outer-halo ranks stay on GPU in O(ms). */
             if(n_valid > INT_MAX / 8 || (uint64_t) grid > 65535ULL) {return nullptr;}
             const size_t M = (size_t) n_valid * 8u;
             const bool use_u32_key = ((uint64_t) grid * (uint64_t) grid * (uint64_t) grid <= (uint64_t) UINT32_MAX);
-            const size_t pair_sz = use_u32_key ? sizeof(PmSparsePair<uint32_t>) : sizeof(PmSparsePair<uint64_t>);
-            const size_t n_tiles = (M + 255u) / 256u;
-            size_t n_hist = 0, cmap_bytes = 0, pid_bytes = 0, pair_bytes = 0, hist_bytes = 0;
+            size_t cmap_bytes = 0, pid_bytes = 0, pair_bytes = 0, hist_bytes = 0, sort_extra = 0;
             size_t off_pid = 0, off_pa = 0, off_pb = 0, off_hist = 0, work_bytes = 0, field_bound = 0, need_new = 0;
-            if(!pm_checked_mul(16u, n_tiles, &n_hist) || n_hist > (size_t) INT_MAX) {return nullptr;}
             if(!pm_checked_mul(M, sizeof(int), &cmap_bytes)) {return nullptr;}
             if(n_valid < NumPart && !pm_checked_mul((size_t) n_valid, sizeof(int), &pid_bytes)) {return nullptr;}
-            if(!pm_checked_mul(M, pair_sz, &pair_bytes) || !pm_checked_mul(n_hist, sizeof(int), &hist_bytes)) {return nullptr;}
-            off_pid  = pm_align16(cmap_bytes);
+            if(use_u32_key) {
+                if(!pm_checked_mul(M, sizeof(uint64_t), &pair_bytes)) {return nullptr;}
+                if(!pm_checked_mul(2u, pair_bytes, &sort_extra)) {return nullptr;} /* Kokkos::sort internal temp */
+            } else {
+                const size_t n_tiles = (M + 255u) / 256u;
+                size_t n_hist = 0;
+                if(!pm_checked_mul(16u, n_tiles, &n_hist) || n_hist > (size_t) INT_MAX) {return nullptr;}
+                if(!pm_checked_mul(M, sizeof(PmSparsePair<uint64_t>), &pair_bytes) ||
+                   !pm_checked_mul(n_hist, sizeof(int), &hist_bytes)) {return nullptr;}
+            }
+            off_pid = pm_align16(cmap_bytes);
             if(!pm_checked_add(off_pid, pm_align16(pid_bytes), &off_pa)) {return nullptr;}
             if(!pm_checked_add(off_pa, pm_align16(pair_bytes), &off_pb)) {return nullptr;}
             if(!pm_checked_add(off_pb, pm_align16(pair_bytes), &off_hist)) {return nullptr;}
@@ -1958,6 +2079,7 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             const size_t work_add  = (mesh->uses_pool && g_pm_pool.workspace && g_pm_pool.workspace_cap >= work_bytes) ? 0 : work_bytes;
             const size_t field_add = (mesh->uses_pool && g_pm_pool.field && g_pm_pool.field_cap >= field_bound) ? 0 : field_bound;
             if(!pm_checked_add(work_add, field_add, &need_new)) {return nullptr;}
+            if(!pm_checked_add(need_new, sort_extra, &need_new)) {return nullptr;}
             if(need_new > 0 && !gizmo_device_has_room(need_new, 0.5)) {return nullptr;}
             mesh->workspace = pm_acquire_dev_buf(mesh->uses_pool, g_pm_pool.workspace, g_pm_pool.workspace_cap,
                                                  GIZMO_PM_DEV_WORK_RETAIN_CAP, work_bytes, "pm_cic_sparse", mesh->owns_workspace);
@@ -1983,11 +2105,11 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
 
             double *rho = nullptr;
             if(use_u32_key) {
-                count = pm_sparse_build_mesh<uint32_t>(
-                    geom, pp, NumPart, n_valid, valid_pid, sparse_cmap,
-                    reinterpret_cast<PmSparsePair<uint32_t> *>(base + off_pa),
-                    reinterpret_cast<PmSparsePair<uint32_t> *>(base + off_pb),
-                    hist, &gidx_dev, &rho);
+                count = pm_sparse_build_mesh_packed64(
+                    geom, pp, n_valid, valid_pid, sparse_cmap,
+                    reinterpret_cast<uint64_t *>(base + off_pa),
+                    reinterpret_cast<uint64_t *>(base + off_pb),
+                    &gidx_dev, &rho);
             } else {
                 count = pm_sparse_build_mesh<uint64_t>(
                     geom, pp, NumPart, n_valid, valid_pid, sparse_cmap,
