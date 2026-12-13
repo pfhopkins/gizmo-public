@@ -17,6 +17,9 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
@@ -175,6 +178,28 @@ KOKKOS_FUNCTION void nuclear_fixup_mass_fractions(int j, struct particle_data *p
 }
 
 
+#if !defined(CHIMES) && (!defined(NUCLEAR_NETWORK_SOLVER) || (NUCLEAR_NETWORK_SOLVER == 0))
+#ifndef GPU_NUCLEAR_IN_PLACE_BATCH_CELLS
+#define GPU_NUCLEAR_IN_PLACE_BATCH_CELLS 32768
+#endif
+#if GPU_NUCLEAR_IN_PLACE_BATCH_CELLS <= 0
+#error "GPU_NUCLEAR_IN_PLACE_BATCH_CELLS must be a positive number of cells"
+#endif
+static int *g_nuclear_map_buf = NULL;
+static size_t g_nuclear_map_cap = 0;
+#endif
+
+void nuclear_gpu_buffers_release(void)
+{
+#if !defined(CHIMES) && (!defined(NUCLEAR_NETWORK_SOLVER) || (NUCLEAR_NETWORK_SOLVER == 0))
+    if (g_nuclear_map_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nuclear_map_buf);
+        g_nuclear_map_buf = NULL;
+        g_nuclear_map_cap = 0;
+    }
+#endif
+}
+
 /* =========================================================================
    nuclear_parent_routine — main driver, called from core/run.cc.
    Gather-dispatch-scatter pattern identical to cooling_parent_routine.
@@ -184,13 +209,61 @@ void nuclear_parent_routine(void)
     PRINT_STATUS("Nuclear burning update");
 
     /* Step 1: determine active gas particles eligible for burning */
+    const double T_threshold = (All.NuclearBurningFloor_T > 0) ? All.NuclearBurningFloor_T : 1.0e8;
     std::vector<int> burn_indices;
-    burn_indices.reserve(ActiveParticleList.size());
-    for (int i : ActiveParticleList) {
-        if (P[i].Type != 0 || P[i].Mass <= 0) continue;
-        double T_threshold = (All.NuclearBurningFloor_T > 0) ? All.NuclearBurningFloor_T : 1.0e8;
-        if (CellP[i].Temperature < T_threshold) continue;
-        burn_indices.push_back(i);
+    const size_t n_act_all = ActiveParticleList.size();
+#ifdef _OPENMP
+    if (n_act_all >= 8192) {
+        const int nthr = omp_get_max_threads();
+        std::vector<size_t> thr_cnt;
+        try {
+            burn_indices.resize(n_act_all);
+            thr_cnt.assign((size_t) nthr, 0);
+        } catch (const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7720, "nuclear burning: failed to allocate burn_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        int *bi_ptr = burn_indices.data();
+        const int *act_ptr = ActiveParticleList.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for (int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t b1 = (n_act_all * (size_t) (t + 1)) / (size_t) nthr;
+            size_t w = 0;
+            for (size_t k = b0; k < b1; k++) {
+                const int i = act_ptr[k];
+                if (P[i].Type != 0 || P[i].Mass <= 0) continue;
+                if (CellP[i].Temperature < T_threshold) continue;
+                bi_ptr[b0 + w++] = i;
+            }
+            thr_cnt[(size_t) t] = w;
+        }
+        size_t tot = 0;
+        for (int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t w = thr_cnt[(size_t) t];
+            if (w > 0 && tot != b0) {
+                memmove(bi_ptr + tot, bi_ptr + b0, w * sizeof(int));
+            }
+            tot += w;
+        }
+        burn_indices.resize(tot);
+    } else
+#endif
+    {
+        try {
+            burn_indices.reserve(n_act_all);
+        } catch (const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7720, "nuclear burning: failed to reserve burn_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        for (int i : ActiveParticleList) {
+            if (P[i].Type != 0 || P[i].Mass <= 0) continue;
+            if (CellP[i].Temperature < T_threshold) continue;
+            burn_indices.push_back(i);
+        }
     }
     int N_active = (int) burn_indices.size();
     if (N_active == 0) return;
@@ -199,16 +272,31 @@ void nuclear_parent_routine(void)
 #if !defined(CHIMES) && (!defined(NUCLEAR_NETWORK_SOLVER) || (NUCLEAR_NETWORK_SOLVER == 0)) /* the external solvers are host libraries */
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device nuclear network reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_BURN_BATCH_SIZE = 32768;
+    static const int GPU_BURN_STAGED_BATCH_SIZE = 32768;
     const int in_place = gizmo_particle_storage_device_reads_in_place();
+    const int batch_limit = in_place ? GPU_NUCLEAR_IN_PLACE_BATCH_CELLS : GPU_BURN_STAGED_BATCH_SIZE;
 
-    int batch_cap = (N_active < GPU_BURN_BATCH_SIZE) ? N_active : GPU_BURN_BATCH_SIZE;
+    int batch_cap = (N_active < batch_limit) ? N_active : batch_limit;
     int *burn_map = NULL;
     struct particle_data *compact_P    = NULL;
     struct gas_cell_data *compact_Cell = NULL;
     int buffers_ready = 1;
     if(in_place) {
-        burn_map = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+        if ((size_t) N_active > g_nuclear_map_cap) {
+            Kokkos::fence();
+            if (g_nuclear_map_buf) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nuclear_map_buf);
+                g_nuclear_map_buf = NULL;
+                g_nuclear_map_cap = 0;
+            }
+            size_t want_cap = (size_t) N_active;
+            int *nb = (int *) gizmo_gpu_alloc_shared(want_cap * sizeof(int), NULL);
+            if (nb) {
+                g_nuclear_map_buf = nb;
+                g_nuclear_map_cap = want_cap;
+            }
+        }
+        burn_map = g_nuclear_map_buf;
         if(burn_map) {memcpy(burn_map, burn_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
     } else {
         compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct particle_data), NULL);
@@ -231,9 +319,9 @@ void nuclear_parent_routine(void)
         N_active = 0;
     }
 
-    for (int batch_start = 0; batch_start < N_active; batch_start += GPU_BURN_BATCH_SIZE) {
+    for (int batch_start = 0; batch_start < N_active; batch_start += batch_limit) {
         int batch_n = N_active - batch_start;
-        if (batch_n > GPU_BURN_BATCH_SIZE) batch_n = GPU_BURN_BATCH_SIZE;
+        if (batch_n > batch_limit) batch_n = batch_limit;
 
         struct particle_data *kp = in_place ? P : compact_P;
         struct gas_cell_data *kc = in_place ? CellP : compact_Cell;
@@ -241,9 +329,13 @@ void nuclear_parent_routine(void)
 
         if (!in_place) {
             /* Gather + fixup */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
             for (int j = 0; j < batch_n; j++) {
-                compact_P[j]    = P[burn_indices[batch_start + j]];
-                compact_Cell[j] = CellP[burn_indices[batch_start + j]];
+                const int i = burn_indices[batch_start + j];
+                compact_P[j]    = P[i];
+                compact_Cell[j] = CellP[i];
                 nuclear_fixup_mass_fractions(j, compact_P, compact_Cell);
             }
         }
@@ -262,6 +354,9 @@ void nuclear_parent_routine(void)
 
         /* Scatter */
         if (!in_place) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
             for (int j = 0; j < batch_n; j++) {
                 int i = burn_indices[batch_start + j];
                 CellP[i] = compact_Cell[j];
@@ -271,42 +366,25 @@ void nuclear_parent_routine(void)
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(burn_map)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(burn_map);}
     if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
     if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
 
   } else
 #endif
-  { /* CPU path: OpenMP-parallel dispatch (also used as fallback for small N on GPU builds) */
-    struct particle_data *compact_P = (struct particle_data *) mymalloc("nuclear_P",
-            N_active * sizeof(struct particle_data));
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) mymalloc("nuclear_Cell",
-            N_active * sizeof(struct gas_cell_data));
-    for (int j = 0; j < N_active; j++) {
-        compact_P[j]    = P[burn_indices[j]];
-        compact_Cell[j] = CellP[burn_indices[j]];
-    }
-    for (int j = 0; j < N_active; j++) {
-        nuclear_fixup_mass_fractions(j, compact_P, compact_Cell);
-    }
+  { /* CPU path: in-place OpenMP-parallel dispatch (also used as fallback for small N on GPU builds) */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
     for (int j = 0; j < N_active; j++) {
-        if (compact_P[j].Type != 0 || compact_Cell[j].Mass <= 0) continue;
-        struct nuclear_input  in  = pack_nuclear_input(j, compact_P, compact_Cell);
+        const int i = burn_indices[j];
+        nuclear_fixup_mass_fractions(i, P, CellP);
+        if (P[i].Type != 0 || CellP[i].Mass <= 0) continue;
+        struct nuclear_input  in  = pack_nuclear_input(i, P, CellP);
         if (in.dt <= 0) continue;
         struct nuclear_output out;
         int ierr = CallNuclearNetwork(&in, &out);
-        if (ierr == 0) { unpack_nuclear_output(j, &out, compact_P, compact_Cell); }
+        if (ierr == 0) { unpack_nuclear_output(i, &out, P, CellP); }
     }
-    for (int j = 0; j < N_active; j++) {
-        int i = burn_indices[j];
-        CellP[i] = compact_Cell[j];
-        P[i]     = compact_P[j];
-    }
-    myfree(compact_Cell);
-    myfree(compact_P);
   } /* end CPU/GPU path selection */
 }
 

@@ -1499,11 +1499,14 @@ double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Td
     dust_absorption += e_IR_final * rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio) * ctx.ir_abs_prefac;
     double result = LambdaDust * ctx.lambda_to_dErad + dust_absorption - dust_emission;
 
-    double Tdust_fixed1_tmp = Tgas + (dust_absorption - dust_emission)/(alpha_gd*ctx.lambda_to_dErad + MIN_REAL_NUMBER); // the MIN_REAL_NUMBER in the denominator guards against a zero denominator
-    double Tdust_fixed2_tmp = sqrt(sqrt(DMAX(0,LambdaDust * ctx.lambda_to_dErad + dust_absorption)/(ctx.fac_emission * kappa_dust_emission + MIN_REAL_NUMBER)));
-
-    *Tdust_fixedpoint_1 = DMAX(Tdust_fixed1_tmp, 0); // check against overshoot into negative values
-    *Tdust_fixedpoint_2 = DMAX(Tdust_fixed2_tmp, 0); // check against overshoot into negative values
+    if(Tdust_fixedpoint_1) {
+        double Tdust_fixed1_tmp = Tgas + (dust_absorption - dust_emission)/(alpha_gd*ctx.lambda_to_dErad + MIN_REAL_NUMBER); // the MIN_REAL_NUMBER in the denominator guards against a zero denominator
+        *Tdust_fixedpoint_1 = DMAX(Tdust_fixed1_tmp, 0); // check against overshoot into negative values
+    }
+    if(Tdust_fixedpoint_2) {
+        double Tdust_fixed2_tmp = sqrt(sqrt(DMAX(0,LambdaDust * ctx.lambda_to_dErad + dust_absorption)/(ctx.fac_emission * kappa_dust_emission + MIN_REAL_NUMBER)));
+        *Tdust_fixedpoint_2 = DMAX(Tdust_fixed2_tmp, 0); // check against overshoot into negative values
+    }
     return result;
 }
 
@@ -1521,24 +1524,27 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
                              const struct dust_dE_cooling_cell_invariants *inv_opt)
 {
     double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
-    double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
+    double Tdust_fixedpoint_1, Tdust_fixedpoint_2;
     double last_T_IR_final = cell[i].Radiation_Temperature;
     const struct dust_dE_cooling_context cool_ctx = inv_opt
         ? dust_dE_cooling_make_context_from_invariants(i, T, pp, cell, *inv_opt)
         : dust_dE_cooling_make_context(i, T, pp, cell);
     auto dust_dE_rootfn = [&](double dTdust) {
         const double Tdust_eval = DMIN(MAX_DUST_TEMP, DMAX(T + dTdust, MIN_REAL_NUMBER));
-        return dust_dE_cooling_with_context(i, T, Tdust_eval, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx, &last_T_IR_final);
+        return dust_dE_cooling_with_context(i, T, Tdust_eval, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);
     };
     if((All.Time==0 )|| (!isfinite(cell[i].Dust_Temperature))) {Tdust=T;} else {Tdust = DMIN(MAX_DUST_TEMP, cell[i].Dust_Temperature);}
 
-    dE = dE_guess = dust_dE_rootfn(Tdust-T);
+    {
+        const double Tdust_eval0 = DMIN(MAX_DUST_TEMP, DMAX(Tdust, MIN_REAL_NUMBER));
+        dE = dE_guess = dust_dE_cooling_with_context(i, T, Tdust_eval0, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx, &last_T_IR_final);
+    }
     if(Tdust_fixedpoint_1 <= 0) {Tdust_fixedpoint_1 = T;} // this means overshot to <0 from dust-gas coupling term, so set to equilibrium with gas temp as a guess
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
     /* a guess capped at the ceiling is not a usable start: with no dust there its residual is near zero, and starting from it would sublimate a cell that has its own dusty equilibrium */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell, cool_ctx, &last_T_IR_final);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell, cool_ctx, &last_T_IR_final);} else {dE2 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);} else {dE1 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);} else {dE2 = MAX_REAL_NUMBER;}
 
     double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
     if(fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}

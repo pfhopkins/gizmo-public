@@ -546,63 +546,86 @@ KOKKOS_INLINE_FUNCTION static void compute_rates(double T9, double fwd[nuclear_a
 
 
 /* =========================================================================
-   Right-hand side: dY/dt for the 13 species.
+   Cached temperature/density-invariant rates for a single cell's burn solve.
+   fwd_eff[0] = fwd[0] * rhoNA * rhoNA (3-body), fwd_eff[r] = fwd[r] * rhoNA (2-body).
    ========================================================================= */
-KOKKOS_INLINE_FUNCTION static void nuclear_rhs(double rho, double T9, const double Y[nuclear_aprox13_internal::NS],
-                        double dYdt[nuclear_aprox13_internal::NS], double *edot_out)
+struct NuclearRateCache {
+    double fwd_eff[nuclear_aprox13_internal::NR];
+    double rev[nuclear_aprox13_internal::NR];
+};
+
+KOKKOS_INLINE_FUNCTION static void compute_rate_cache(double rho, double T9, NuclearRateCache &cache)
 {
     using namespace nuclear_aprox13_internal;
-    double fwd[NR], rev[NR];
-    compute_rates(T9, fwd, rev);
-    memset(dYdt, 0, NS * sizeof(double));
-
-    double rhoNA = rho * avo;
-
-    /* reaction 0: triple-alpha: 3 He4 -> C12 */
-    double Ya3 = Y[0] * Y[0] * Y[0];
-    double r0f = fwd[0] * rhoNA * rhoNA * Ya3 / 6.0;
-    double r0r = rev[0] * Y[1]; /* C12 photo-disintegration */
-    double net0 = r0f - r0r;
-    dYdt[0] -= 3.0 * net0;
-    dYdt[1] += net0;
-
-    /* reactions 1-11: A_i(a,g)A_{i+1} */
+    double fwd[NR];
+    compute_rates(T9, fwd, cache.rev);
+    const double rhoNA = rho * avo;
+    cache.fwd_eff[0] = fwd[0] * rhoNA * rhoNA;
     for (int r = 1; r < NR; r++) {
-        double rf = fwd[r] * rhoNA * Y[0] * Y[r];
-        double rr = rev[r] * Y[r + 1];
-        double net = rf - rr;
-        dYdt[0]     -= net;
-        dYdt[r]     -= net;
-        dYdt[r + 1] += net;
+        cache.fwd_eff[r] = fwd[r] * rhoNA;
     }
-
-    /* energy generation */
-    double edot = net0 * Q_MeV(0);
-    for (int r = 1; r < NR; r++) {
-        double rf = fwd[r] * rhoNA * Y[0] * Y[r];
-        double rr = rev[r] * Y[r + 1];
-        edot += (rf - rr) * Q_MeV(r);
-    }
-    *edot_out = edot * MeV_to_erg * avo;
 }
 
 
 /* =========================================================================
-   Analytic Jacobian: J[i][j] = d(dY_i/dt) / dY_j
+   Right-hand side: dY/dt for the 13 species (using precomputed rate cache).
    ========================================================================= */
-KOKKOS_INLINE_FUNCTION static void nuclear_jacobian(double rho, double T9, const double Y[nuclear_aprox13_internal::NS], double J[nuclear_aprox13_internal::NS][nuclear_aprox13_internal::NS])
+KOKKOS_INLINE_FUNCTION static void nuclear_rhs_cached(const NuclearRateCache &rates,
+                        const double Y[nuclear_aprox13_internal::NS],
+                        double dYdt[nuclear_aprox13_internal::NS], double *edot_out)
 {
     using namespace nuclear_aprox13_internal;
-    double fwd[NR], rev[NR];
-    compute_rates(T9, fwd, rev);
+    for (int k = 0; k < NS; k++) dYdt[k] = 0.0;
+
+    /* reaction 0: triple-alpha: 3 He4 -> C12 */
+    const double Y0 = Y[0];
+    const double Ya3 = Y0 * Y0 * Y0;
+    const double r0f = rates.fwd_eff[0] * Ya3 / 6.0;
+    const double r0r = rates.rev[0] * Y[1]; /* C12 photo-disintegration */
+    const double net0 = r0f - r0r;
+    dYdt[0] -= 3.0 * net0;
+    dYdt[1] += net0;
+
+    double edot = edot_out ? (net0 * Q_MeV(0)) : 0.0;
+
+    /* reactions 1-11: A_i(a,g)A_{i+1} */
+    for (int r = 1; r < NR; r++) {
+        const double rf = rates.fwd_eff[r] * Y0 * Y[r];
+        const double rr = rates.rev[r] * Y[r + 1];
+        const double net = rf - rr;
+        dYdt[0]     -= net;
+        dYdt[r]     -= net;
+        dYdt[r + 1] += net;
+        if (edot_out) edot += net * Q_MeV(r);
+    }
+
+    if (edot_out) *edot_out = edot * MeV_to_erg * avo;
+}
+
+KOKKOS_INLINE_FUNCTION static void nuclear_rhs(double rho, double T9, const double Y[nuclear_aprox13_internal::NS],
+                        double dYdt[nuclear_aprox13_internal::NS], double *edot_out)
+{
+    NuclearRateCache rates;
+    compute_rate_cache(rho, T9, rates);
+    nuclear_rhs_cached(rates, Y, dYdt, edot_out);
+}
+
+
+/* =========================================================================
+   Analytic Jacobian: J[i][j] = d(dY_i/dt) / dY_j (using precomputed rate cache).
+   ========================================================================= */
+KOKKOS_INLINE_FUNCTION static void nuclear_jacobian_cached(const NuclearRateCache &rates,
+                        const double Y[nuclear_aprox13_internal::NS],
+                        double J[nuclear_aprox13_internal::NS][nuclear_aprox13_internal::NS])
+{
+    using namespace nuclear_aprox13_internal;
     memset(J, 0, NS * NS * sizeof(double));
 
-    double rhoNA = rho * avo;
-
     /* reaction 0: triple-alpha */
-    double Ya2 = Y[0] * Y[0];
-    double df0_dYa = fwd[0] * rhoNA * rhoNA * Ya2 / 2.0;
-    double df0_dYc = -rev[0];
+    const double Y0 = Y[0];
+    const double Ya2 = Y0 * Y0;
+    const double df0_dYa = rates.fwd_eff[0] * Ya2 / 2.0;
+    const double df0_dYc = -rates.rev[0];
 
     J[0][0] += -3.0 * df0_dYa;
     J[0][1] += -3.0 * df0_dYc;
@@ -611,12 +634,12 @@ KOKKOS_INLINE_FUNCTION static void nuclear_jacobian(double rho, double T9, const
 
     /* reactions 1-11: A_i(a,g)A_{i+1} */
     for (int r = 1; r < NR; r++) {
-        int i = r;
-        int ip = r + 1;
+        const int i = r;
+        const int ip = r + 1;
 
-        double dfr_dYa = fwd[r] * rhoNA * Y[i];
-        double dfr_dYi = fwd[r] * rhoNA * Y[0];
-        double drr_dYp = -rev[r];
+        const double dfr_dYa = rates.fwd_eff[r] * Y[i];
+        const double dfr_dYi = rates.fwd_eff[r] * Y0;
+        const double drr_dYp = -rates.rev[r];
 
         J[0][0] += -dfr_dYa;
         J[0][i] += -dfr_dYi;
@@ -630,6 +653,13 @@ KOKKOS_INLINE_FUNCTION static void nuclear_jacobian(double rho, double T9, const
         J[ip][i] += dfr_dYi;
         J[ip][ip] += drr_dYp;
     }
+}
+
+KOKKOS_INLINE_FUNCTION static void nuclear_jacobian(double rho, double T9, const double Y[nuclear_aprox13_internal::NS], double J[nuclear_aprox13_internal::NS][nuclear_aprox13_internal::NS])
+{
+    NuclearRateCache rates;
+    compute_rate_cache(rho, T9, rates);
+    nuclear_jacobian_cached(rates, Y, J);
 }
 
 
@@ -677,9 +707,9 @@ KOKKOS_INLINE_FUNCTION static int solve_13x13(double A[nuclear_aprox13_internal:
 
 
 /* =========================================================================
-   Backward-Euler solver with Newton iteration.
+   Backward-Euler solver with Newton iteration (using precomputed rate cache).
    ========================================================================= */
-KOKKOS_INLINE_FUNCTION static int backward_euler_step(double rho, double T9, double dt,
+KOKKOS_INLINE_FUNCTION static int backward_euler_step_cached(const NuclearRateCache &rates, double dt,
                                const double Y_old[nuclear_aprox13_internal::NS], double Y_new[nuclear_aprox13_internal::NS])
 {
     using namespace nuclear_aprox13_internal;
@@ -687,33 +717,32 @@ KOKKOS_INLINE_FUNCTION static int backward_euler_step(double rho, double T9, dou
     const double tol = 1.0e-8;
 
     double dYdt[NS];
-    double edot_dummy;
-    for (int k = 0; k < NS; k++) { Y_new[k] = Y_old[k]; }
+    double Y_max = 0.0;
+    for (int k = 0; k < NS; k++) {
+        Y_new[k] = Y_old[k];
+        const double ay = fabs(Y_old[k]);
+        if (ay > Y_max) Y_max = ay;
+    }
+    const double atol = tol * Y_max;
 
     for (int iter = 0; iter < max_newton; iter++) {
-        nuclear_rhs(rho, T9, Y_new, dYdt, &edot_dummy);
+        nuclear_rhs_cached(rates, Y_new, dYdt, nullptr);
         double residual[NS];
+        double rnorm = 0.0;
         for (int k = 0; k < NS; k++) {
             residual[k] = Y_new[k] - Y_old[k] - dt * dYdt[k];
-        }
-
-        double Y_max = 0;
-        for (int k = 0; k < NS; k++) { if (fabs(Y_old[k]) > Y_max) Y_max = fabs(Y_old[k]); }
-        double atol = tol * Y_max;
-        double rnorm = 0;
-        for (int k = 0; k < NS; k++) {
-            double scale = fabs(Y_new[k]) + atol;
-            double rel = fabs(residual[k]) / scale;
+            const double scale = fabs(Y_new[k]) + atol;
+            const double rel = fabs(residual[k]) / scale;
             if (rel > rnorm) rnorm = rel;
         }
         if (rnorm < tol) return 0;
 
-        double Jac[NS][NS];
-        nuclear_jacobian(rho, T9, Y_new, Jac);
+        /* Build M = I - dt * J in-place using a single 13x13 matrix buffer. */
         double M[NS][NS];
+        nuclear_jacobian_cached(rates, Y_new, M);
         for (int i = 0; i < NS; i++) {
             for (int j = 0; j < NS; j++) {
-                M[i][j] = -dt * Jac[i][j];
+                M[i][j] = -dt * M[i][j];
             }
             M[i][i] += 1.0;
         }
@@ -732,6 +761,14 @@ KOKKOS_INLINE_FUNCTION static int backward_euler_step(double rho, double T9, dou
     }
 
     return 1;
+}
+
+KOKKOS_INLINE_FUNCTION static int backward_euler_step(double rho, double T9, double dt,
+                               const double Y_old[nuclear_aprox13_internal::NS], double Y_new[nuclear_aprox13_internal::NS])
+{
+    NuclearRateCache rates;
+    compute_rate_cache(rho, T9, rates);
+    return backward_euler_step_cached(rates, dt, Y_old, Y_new);
 }
 
 
@@ -784,10 +821,13 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
         Y_old[k] = (in->X[k] > 0) ? in->X[k] / (double)A_sp(k) : 0.0;
     }
 
+    /* Precompute temperature/density-invariant reaction rates once for this cell */
+    NuclearRateCache rates;
+    compute_rate_cache(rho_cgs, T9, rates);
+
     /* estimate shortest burning timescale for subcycling */
     double dYdt[NS];
-    double edot_cgs;
-    nuclear_rhs(rho_cgs, T9, Y_old, dYdt, &edot_cgs);
+    nuclear_rhs_cached(rates, Y_old, dYdt, nullptr);
 
     double tau_min = 1.0e30;
     for (int k = 0; k < NS; k++) {
@@ -797,7 +837,6 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
         }
     }
 
-    double total_energy = 0;
     memcpy(Y_new, Y_old, sizeof(Y_old));
     double dt_remaining = dt_cgs;
 
@@ -808,27 +847,21 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
         for (int s = 0; s < nfast && dt_remaining > 0; s++) {
             double dt_step = DMIN(dt_fast, dt_remaining);
             double Y_step[NS];
-            int ierr = backward_euler_step(rho_cgs, T9, dt_step, Y_new, Y_step);
+            int ierr = backward_euler_step_cached(rates, dt_step, Y_new, Y_step);
             if (ierr != 0) {
                 int ns2 = 10;
                 double dt2 = dt_step / ns2;
                 for (int s2 = 0; s2 < ns2; s2++) {
                     double Y2[NS];
-                    if (backward_euler_step(rho_cgs, T9, dt2, Y_new, Y2) == 0) {
-                        double Y_mid[NS]; for (int k = 0; k < NS; k++) Y_mid[k] = 0.5*(Y_new[k]+Y2[k]);
-                        nuclear_rhs(rho_cgs, T9, Y_mid, dYdt, &edot_cgs);
-                        if (isfinite(edot_cgs)) total_energy += edot_cgs * dt2;
+                    if (backward_euler_step_cached(rates, dt2, Y_new, Y2) == 0) {
                         memcpy(Y_new, Y2, sizeof(Y_new));
                     }
                 }
             } else {
-                double Y_mid[NS]; for (int k = 0; k < NS; k++) Y_mid[k] = 0.5*(Y_new[k]+Y_step[k]);
-                nuclear_rhs(rho_cgs, T9, Y_mid, dYdt, &edot_cgs);
-                if (isfinite(edot_cgs)) total_energy += edot_cgs * dt_step;
                 memcpy(Y_new, Y_step, sizeof(Y_new));
             }
             dt_remaining -= dt_step;
-            nuclear_rhs(rho_cgs, T9, Y_new, dYdt, &edot_cgs);
+            nuclear_rhs_cached(rates, Y_new, dYdt, nullptr);
             double tau_new = 1e30;
             for (int k = 0; k < NS; k++) {
                 if (fabs(dYdt[k]) > 1e-50 && Y_new[k] > 1e-30) {
@@ -837,10 +870,6 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
                 }
             }
             if (tau_new > dt_remaining * 0.01) break;
-        }
-        if (dt_remaining > 0) {
-            nuclear_rhs(rho_cgs, T9, Y_new, dYdt, &edot_cgs);
-            total_energy += edot_cgs * dt_remaining;
         }
     } else {
         /* moderate stiffness: standard subcycled backward-Euler */
@@ -853,24 +882,18 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
 
         for (int step = 0; step < nsub; step++) {
             double Y_step[NS];
-            int ierr = backward_euler_step(rho_cgs, T9, dt_sub, Y_new, Y_step);
+            int ierr = backward_euler_step_cached(rates, dt_sub, Y_new, Y_step);
             if (ierr != 0) {
                 int nsub2 = 10;
                 double dt2 = dt_sub / nsub2;
                 for (int s2 = 0; s2 < nsub2; s2++) {
                     double Y2[NS];
-                    if (backward_euler_step(rho_cgs, T9, dt2, Y_new, Y2) == 0) {
-                        double Y_mid[NS]; for (int k = 0; k < NS; k++) Y_mid[k] = 0.5*(Y_new[k]+Y2[k]);
-                        nuclear_rhs(rho_cgs, T9, Y_mid, dYdt, &edot_cgs);
-                        if (isfinite(edot_cgs)) total_energy += edot_cgs * dt2;
+                    if (backward_euler_step_cached(rates, dt2, Y_new, Y2) == 0) {
                         memcpy(Y_new, Y2, sizeof(Y_new));
                     }
                 }
                 continue;
             }
-            double Y_mid[NS]; for (int k = 0; k < NS; k++) Y_mid[k] = 0.5*(Y_new[k]+Y_step[k]);
-            nuclear_rhs(rho_cgs, T9, Y_mid, dYdt, &edot_cgs);
-            if (isfinite(edot_cgs)) total_energy += edot_cgs * dt_sub;
             memcpy(Y_new, Y_step, sizeof(Y_new));
         }
     }
@@ -903,7 +926,7 @@ KOKKOS_INLINE_FUNCTION int nuclear_aprox13_solve(const struct nuclear_input *in,
               ? de_binding / dt_cgs / (UNIT_SPECEGY_IN_CGS / UNIT_TIME_IN_CGS) : 0;
 
     /* recompute burning timescale from the FINAL state */
-    nuclear_rhs(rho_cgs, T9, Y_new, dYdt, &edot_cgs);
+    nuclear_rhs_cached(rates, Y_new, dYdt, nullptr);
     double tau_final = 1.0e30;
     for (int k = 0; k < NS; k++) {
         if (fabs(dYdt[k]) > 1.0e-50 && Y_new[k] > 1.0e-30) {

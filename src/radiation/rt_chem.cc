@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
@@ -286,9 +290,22 @@ void rt_get_sigma(void)
 }
 
 
+static int *g_rt_chem_map_buf = NULL;
+static size_t g_rt_chem_map_cap = 0;
+
+void rt_chem_gpu_buffers_release(void)
+{
+    if(g_rt_chem_map_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_rt_chem_map_buf);
+        g_rt_chem_map_buf = NULL;
+        g_rt_chem_map_cap = 0;
+    }
+}
+
 /* Unified rt_update_chemistry: single-freq and multi-freq paths are both handled
- * by rt_update_chemistry_for_particle(). GPU path uses gather-dispatch-scatter;
- * discrete-HBM path works in place through the active particle indices. */
+ * by rt_update_chemistry_for_particle(). Discrete-HBM and coherent in-place GPU
+ * paths work directly through active indices; staged GPU fallback uses bounded
+ * OpenMP tiles; small-N/CPU path runs in place with OpenMP. */
 void rt_update_chemistry(void)
 {
     const int n_active = (int) ActiveParticleList.size();
@@ -328,78 +345,177 @@ void rt_update_chemistry(void)
         }
     }
 
-    /* Build index of active gas particles */
-    int N_active = 0;
-    for(int i : ActiveParticleList) {if(P[i].Type == 0) N_active++;}
-    int *chem_indices = (int *) malloc(N_active * sizeof(int));
-    if(N_active > 0 && !chem_indices)
+    /* Build index of active gas particles in a single pass */
+    std::vector<int> chem_indices;
+    const size_t n_act_all = ActiveParticleList.size();
+#ifdef _OPENMP
+    if(n_act_all >= 8192) {
+        const int nthr = omp_get_max_threads();
+        std::vector<size_t> thr_cnt;
+        try {
+            chem_indices.resize(n_act_all);
+            thr_cnt.assign((size_t) nthr, 0);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7719, "rt_update_chemistry: failed to allocate chem_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        int *ci_ptr = chem_indices.data();
+        const int *act_ptr = ActiveParticleList.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t b1 = (n_act_all * (size_t) (t + 1)) / (size_t) nthr;
+            size_t w = 0;
+            for(size_t k = b0; k < b1; k++) {
+                const int i = act_ptr[k];
+                if(P[i].Type == 0) ci_ptr[b0 + w++] = i;
+            }
+            thr_cnt[(size_t) t] = w;
+        }
+        size_t tot = 0;
+        for(int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t w = thr_cnt[(size_t) t];
+            if(w > 0 && tot != b0) {
+                memmove(ci_ptr + tot, ci_ptr + b0, w * sizeof(int));
+            }
+            tot += w;
+        }
+        chem_indices.resize(tot);
+    } else
+#endif
     {
-        for(int i : ActiveParticleList) {rt_update_chemistry_for_particle(i, P, CellP);}
-        return;
+        try {
+            chem_indices.reserve(n_act_all);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7719, "rt_update_chemistry: failed to reserve chem_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices.push_back(i);}
     }
-    {int j = 0; for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices[j++] = i;}}
+    int N_active = (int) chem_indices.size();
+    if(N_active == 0) return;
 
     if(!in_place_done && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))
     {
-        /* Gather into compact SharedSpace arrays */
-        int batch_n = N_active;
-        const size_t chem_stage_bytes = (size_t) batch_n * (sizeof(struct particle_data)
-                                                            + sizeof(struct gas_cell_data));
-        struct particle_data *compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_n * sizeof(struct particle_data), NULL);
-        struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) batch_n * sizeof(struct gas_cell_data), NULL);
+        if(gizmo_particle_storage_device_reads_in_place()) {
+            if((size_t) N_active > g_rt_chem_map_cap) {
+                Kokkos::fence();
+                if(g_rt_chem_map_buf) {
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_rt_chem_map_buf);
+                    g_rt_chem_map_buf = NULL;
+                    g_rt_chem_map_cap = 0;
+                }
+                size_t want_cap = (size_t) N_active;
+                int *nb = (int *) gizmo_gpu_alloc_shared(want_cap * sizeof(int), NULL);
+                if(nb) {
+                    g_rt_chem_map_buf = nb;
+                    g_rt_chem_map_cap = want_cap;
+                }
+            }
+            if(!g_rt_chem_map_buf) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "radiative chemistry: could not allocate index map for %d cells (%.1f MB); "
+                         "their ionization states are not advanced",
+                         N_active, (double) ((size_t) N_active * sizeof(int)) / (1024.0 * 1024.0));
+                gizmo_request_controlled_stop(7719, msg, __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            memcpy(g_rt_chem_map_buf, chem_indices.data(), (size_t) N_active * sizeof(int));
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kmap = g_rt_chem_map_buf;
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                gizmo_gpu_kernel_launch("rt_chem_loop", N_active, KOKKOS_LAMBDA(int jslot) {
+                    rt_update_chemistry_for_particle(kmap[jslot], kp, kc);
+                });
+                gpu_particles_arena_invalidate();
+            } catch(...) {
+                try {Kokkos::fence("rt_chem_loop_recover");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7719, "RT chemistry in-place recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7719, "in-place RT chemistry kernel failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return;
+        }
+
+        /* Bounded tiled gather into compact SharedSpace arrays */
+        static const int GPU_RT_CHEM_STAGED_BATCH_SIZE = 32768;
+        int batch_cap = (N_active < GPU_RT_CHEM_STAGED_BATCH_SIZE) ? N_active : GPU_RT_CHEM_STAGED_BATCH_SIZE;
+        const size_t chem_stage_bytes = (size_t) batch_cap * (sizeof(struct particle_data)
+                                                              + sizeof(struct gas_cell_data));
+        struct particle_data *compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct particle_data), NULL);
+        struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct gas_cell_data), NULL);
         if(!compact_P || !compact_Cell) {
-            /* Released here and nulled, because this path falls through to the
-             * shared release at the end of the block rather than returning. */
             if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell); compact_Cell = NULL;}
             if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);    compact_P = NULL;}
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "radiative chemistry: could not stage %d cells (%.1f MB); "
                      "their ionization states are not advanced",
-                     batch_n, (double) chem_stage_bytes / (1024.0 * 1024.0));
+                     batch_cap, (double) chem_stage_bytes / (1024.0 * 1024.0));
             gizmo_request_controlled_stop(7719, msg, __FILE__, __LINE__, __FUNCTION__);
-            batch_n = 0;
+            N_active = 0;
         }
-        for(int j = 0; j < batch_n; j++)
-        {
-            compact_P[j]    = P[chem_indices[j]];
-            compact_Cell[j] = CellP[chem_indices[j]];
-        }
+        bool any_scattered = false;
+        for(int batch_start = 0; batch_start < N_active; batch_start += GPU_RT_CHEM_STAGED_BATCH_SIZE) {
+            int batch_n = N_active - batch_start;
+            if(batch_n > GPU_RT_CHEM_STAGED_BATCH_SIZE) batch_n = GPU_RT_CHEM_STAGED_BATCH_SIZE;
 
-        /* Dispatch batch to GPU */
-        bool compact_ok = (batch_n > 0);
-        if(batch_n > 0)
-        {
-            struct particle_data *kp = compact_P;
-            struct gas_cell_data *kc = compact_Cell;
-            try {
-                GIZMO_GPU_ENSURE_ALL_FRESH(); /* device RT chemistry kernel reads All mirrors; tiny-N CPU path reads host All directly */
-                gizmo_gpu_kernel_launch("rt_chem_loop", batch_n, KOKKOS_LAMBDA(int j) {
-                    rt_update_chemistry_for_particle(j, kp, kc);
-                });
-            } catch(...) {
-                compact_ok = false;
-                try {Kokkos::fence("rt_chem_loop_recover");}
-                catch(...) {
-                    gizmo_fatal_hard_exit_reviewed(7719, "RT chemistry compact recovery fence failed",
-                                                   __FILE__, __LINE__, __FUNCTION__);
-                }
-                gizmo_request_controlled_stop(7719, "compact RT chemistry kernel failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
+            for(int j = 0; j < batch_n; j++) {
+                const int ii = chem_indices[batch_start + j];
+                compact_P[j]    = P[ii];
+                compact_Cell[j] = CellP[ii];
             }
-        }
 
-        /* Scatter batch back */
-        if(compact_ok)
-        {
-            for(int j = 0; j < batch_n; j++)
+            /* Dispatch batch to GPU */
+            bool compact_ok = true;
             {
-                int ii = chem_indices[j];
-                CellP[ii] = compact_Cell[j];
-                P[ii]     = compact_P[j];
+                struct particle_data *kp = compact_P;
+                struct gas_cell_data *kc = compact_Cell;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH(); /* device RT chemistry kernel reads All mirrors; tiny-N CPU path reads host All directly */
+                    gizmo_gpu_kernel_launch("rt_chem_loop", batch_n, KOKKOS_LAMBDA(int j) {
+                        rt_update_chemistry_for_particle(j, kp, kc);
+                    }, batch_start);
+                } catch(...) {
+                    compact_ok = false;
+                    try {Kokkos::fence("rt_chem_loop_recover");}
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7719, "RT chemistry compact recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7719, "compact RT chemistry kernel failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
             }
-            gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
+
+            /* Scatter batch back */
+            if(compact_ok) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
+                for(int j = 0; j < batch_n; j++) {
+                    const int ii = chem_indices[batch_start + j];
+                    CellP[ii] = compact_Cell[j];
+                    P[ii]     = compact_P[j];
+                }
+                any_scattered = true;
+            } else {
+                break;
+            }
         }
+        if(any_scattered) { gpu_particles_arena_invalidate(); } /* host P/CellP scattered; arena stale */
 
         if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
         if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
@@ -408,9 +524,7 @@ void rt_update_chemistry(void)
     { /* CPU path: OpenMP-parallel dispatch (fallback for small N on GPU builds) */
         /* Updated in place. rt_update_chemistry_for_particle reads and writes only
          * element i of the arrays it is handed, so the host gains nothing by
-         * compacting first: the copy in and the copy back are pure overhead here.
-         * The device path above still stages, because there the compaction is what
-         * puts the elements somewhere the kernel can read. */
+         * compacting first: the copy in and the copy back are pure overhead here. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
@@ -419,8 +533,6 @@ void rt_update_chemistry(void)
             rt_update_chemistry_for_particle(chem_indices[j], P, CellP);
         }
     } /* end CPU/GPU path selection */
-
-    free(chem_indices);
 }
 
 
@@ -497,4 +609,6 @@ void rt_write_chemistry_stats(void)
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
 
 
+#else
+void rt_chem_gpu_buffers_release(void) {}
 #endif /* RT_CHEM_PHOTOION */

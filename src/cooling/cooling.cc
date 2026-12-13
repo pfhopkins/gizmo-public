@@ -283,6 +283,17 @@ struct CoolingShockDebit {
     double energy = 0.;
     double heating_rate_before_debit = 0.;
 };
+struct CoolingFinalState {
+    double temperature = 0.;
+    double ne = 0.;
+    double nHI = 0.;
+    double nHII = 0.;
+    double nHeI = 0.;
+    double nHeII = 0.;
+    double nHeIII = 0.;
+    double lgm = -1.;
+    int valid = 0;
+};
 #if defined(CHIMES) && !defined(COOLING_OPERATOR_SPLIT) && defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
 static double chimes_heating_rate_conversion(double density_cgs)
 {
@@ -290,10 +301,11 @@ static double chimes_heating_rate_conversion(double density_cgs)
 }
 #endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
+KOKKOS_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -1995,7 +2007,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if !defined(CHIMES)
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit);
+        struct CoolingFinalState docooling_state;
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state);
+        const double u_after_docooling = unew;
+#if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)
+        docooling_state.valid = 0;
+#endif
         bool cooling_failed = gizmo_gpu_device_has_error();
 #if defined(CHIMES) && (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2))
         /* CHIMES is host-only and an error stops the entire local cooling loop. */
@@ -2021,6 +2038,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2) && defined(GALSF_FB_FIRE_RT_HIIHEATING) /* for older model, set internal energy to minimum level if marked as ionized by stars */
         if(cell[i].DelayTimeHII > 0)
         {
+            docooling_state.valid = 0;
             if(unew<uion) {unew=uion; if(cell[i].DtInternalEnergy<0) cell[i].DtInternalEnergy=0;}
 #ifndef CHIMES
             cell[i].Ne = 1.0 + 2.0*yhelium(i, pp); /* fully ionized. note that this gives Ne as free electron fraction per H */
@@ -2102,6 +2120,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             }
         }
         
+#if defined(RT_CHEM_PHOTOION)
+        if(de_rad_tot_final != 0.0) { docooling_state.valid = 0; }
+#endif
 #endif // done with RHD-cooling block update
         
 
@@ -2179,7 +2200,15 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        {
+            const struct CoolingFinalState *fs_opt =
+                (docooling_state.valid
+                 && cell[i].InternalEnergy == u_after_docooling
+                 && docooling_state.temperature > 0.0
+                 && isfinite(docooling_state.temperature))
+                ? &docooling_state : nullptr;
+            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        }
 #endif
         
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) /* count off time which has passed since ionization 'clock' */
@@ -2194,6 +2223,8 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif
 #endif // GALSF_FB_FIRE_RT_HIIHEATING
 #endif // !defined(GALSF_ISMDUSTCHEM_MODEL)
+        (void)u_after_docooling;
+        (void)docooling_state;
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         cell[i].CRShockCoolingPayment = shock_debit.energy;
@@ -2250,9 +2281,10 @@ static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, doub
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out)
 {
     double u, du; u=0; du=0;
+    if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
 
 #ifdef COOL_GRACKLE
@@ -2660,6 +2692,17 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cell[target].Ne = ne_final; cell[target].HI = nHI;
         cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
         cell[target].Temperature = temp_final;
+        if(final_state_out) {
+            final_state_out->temperature = temp_final;
+            final_state_out->ne          = ne_final;
+            final_state_out->nHI         = nHI;
+            final_state_out->nHII        = nHII;
+            final_state_out->nHeI        = nHeI;
+            final_state_out->nHeII       = nHeII;
+            final_state_out->nHeIII      = nHeIII;
+            final_state_out->lgm         = lgm_fin;
+            final_state_out->valid       = 1;
+        }
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         cell[target].u_anchor = u / UNIT_SPECEGY_IN_CGS; /* exact re-anchor at the converged state */
 #endif
@@ -3974,7 +4017,7 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 KOKKOS_FUNCTION
-void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell)
+static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt)
 {
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
@@ -3984,17 +4027,29 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     /* this runs inside the cooling solver, where the helium ionization state is wanted at full
        accuracy for the molecular rates below, so solve for it here as this always has [assumes a
        fixed value of fH2 at the previous update value] */
-    xn_e = cell[i].Ne; nh0 = cell[i].HI;
-    const double lgm_mol = return_local_gammamultiplier(i, cell);
-    struct PhysicsTablesView tables_view_mol = cooling_owner_tables_view();
+    double lgm_mol;
+    if(final_state_opt && final_state_opt->valid) {
+        temperature = final_state_opt->temperature;
+        xn_e        = final_state_opt->ne;
+        nh0         = final_state_opt->nHI;
+        nhp         = final_state_opt->nHII;
+        nHe0        = final_state_opt->nHeI;
+        nHep        = final_state_opt->nHeII;
+        nHepp       = final_state_opt->nHeIII;
+        lgm_mol     = (final_state_opt->lgm >= 0.0) ? final_state_opt->lgm : return_local_gammamultiplier(i, cell);
+    } else {
+        xn_e = cell[i].Ne; nh0 = cell[i].HI;
+        lgm_mol = return_local_gammamultiplier(i, cell);
+        struct PhysicsTablesView tables_view_mol = cooling_owner_tables_view();
 #if defined(RT_CHEM_PHOTOION)
-    double rt_sums_mol[3] = {0.0, 0.0, 0.0};
-    cooling_rt_photoion_band_sums(i, cell, &rt_sums_mol[0], &rt_sums_mol[1], &rt_sums_mol[2], nullptr);
-    const double *rt_sums_mol_ptr = rt_sums_mol;
+        double rt_sums_mol[3] = {0.0, 0.0, 0.0};
+        cooling_rt_photoion_band_sums(i, cell, &rt_sums_mol[0], &rt_sums_mol[1], &rt_sums_mol[2], nullptr);
+        const double *rt_sums_mol_ptr = rt_sums_mol;
 #else
-    const double *rt_sums_mol_ptr = nullptr;
+        const double *rt_sums_mol_ptr = nullptr;
 #endif
-    temperature = convert_u_to_temp_impl(u0*UNIT_SPECEGY_IN_CGS, rho*UNIT_DENSITY_IN_CGS, i, &xn_e, &nh0, &nhp, &nHe0, &nHep, &nHepp, &mu_meanwt, pp, cell, &tables_view_mol, rt_sums_mol_ptr, lgm_mol);
+        temperature = convert_u_to_temp_impl(u0*UNIT_SPECEGY_IN_CGS, rho*UNIT_DENSITY_IN_CGS, i, &xn_e, &nh0, &nhp, &nHe0, &nHep, &nHepp, &mu_meanwt, pp, cell, &tables_view_mol, rt_sums_mol_ptr, lgm_mol);
+    }
     double T=1, f_dustgas_solar=1, urad_G0=1, xH0=1, x_e=0, nH_cgs=HYDROGEN_MASSFRAC*rho*UNIT_DENSITY_IN_NHCGS; // nH_cgs is the number density of hydrogen nuclei, which the abundances below are relative to
     f_dustgas_solar=1; urad_G0=1; // initialize metal/dust and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef RT_ISRF_BACKGROUND
@@ -4010,7 +4065,7 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     xH0 = DMIN(DMAX(nh0, 0.),1.); // get neutral fraction [given by call to this program]
     if(xH0 <= MIN_REAL_NUMBER) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // no neutral gas, no molecules!
     x_e = DMIN(DMAX(xn_e, 0.),2.); // get free electron ratio [number per H nucleon]
-    double log_T=log10(T), ln_T=log(T), gamma_12=return_local_gammamultiplier(i, cell)*CoolTables.gJH0/1.0e-12, shieldfac=return_uvb_shieldfac(i,gamma_12,nH_cgs,log_T, cell), urad_from_uvb_in_G0=sqrt(shieldfac)*(CoolTables.gJH0/2.29e-10); // estimate UVB contribution if we have partial shielding, to full photo-dissociation rates //
+    double log_T=log10(T), ln_T=log(T), gamma_12=lgm_mol*CoolTables.gJH0/1.0e-12, shieldfac=return_uvb_shieldfac(i,gamma_12,nH_cgs,log_T, cell), urad_from_uvb_in_G0=sqrt(shieldfac)*(CoolTables.gJH0/2.29e-10); // estimate UVB contribution if we have partial shielding, to full photo-dissociation rates //
 #ifdef METALS
     f_dustgas_solar=(pp[i].Metallicity[0]/All.SolarAbundances[0])*return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // this is only used for the dust-phase formation rates below, so just the dust term here
 #endif
@@ -4186,7 +4241,15 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     if(!isfinite(fH2)) {fH2=0;} else {if(fH2>1) {fH2=1;} else if(fH2<0) {fH2=0;}} // check vs nans, valid values
     cell[i].MolecularMassFraction_perNeutralH = fH2; // record variable -- this will be used for the next update, meanwhile the total fraction will be used in various routines through the code
     cell[i].MolecularMassFraction = xH0 * cell[i].MolecularMassFraction_perNeutralH; // record variable -- this is largely what is needed below
+#else
+    (void)i; (void)pp; (void)cell; (void)final_state_opt;
 #endif
+}
+
+KOKKOS_FUNCTION
+void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    update_explicit_molecular_fraction_impl(i, dtime_cgs, pp, cell, nullptr);
 }
 
 KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded){
@@ -4858,6 +4921,14 @@ void gizmo_kokkos_finalize(void)
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif
+#ifdef NUCLEAR_NETWORK
+    extern void nuclear_gpu_buffers_release(void);
+    nuclear_gpu_buffers_release();
+#endif
+    extern void grain_drag_gpu_buffers_release(void);
+    grain_drag_gpu_buffers_release();
+    extern void rt_chem_gpu_buffers_release(void);
+    rt_chem_gpu_buffers_release();
 #ifdef GALSF_FB_MECHANICAL
     mechfb_release_touched_tracker();
 #endif

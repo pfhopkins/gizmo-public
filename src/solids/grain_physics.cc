@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
@@ -45,14 +49,58 @@ void apply_grain_dragforce(void)
         auto drag_eligible_caller = [](int ii) {
             return IS_PARTICLE_DRAGVALID(P[ii].Type, P[ii].FluidType) && (P[ii].Mass > 0);
         };
-        int num_grain = 0;
-        for(int ii : ActiveParticleList) if(drag_eligible_caller(ii)) num_grain++;
+        std::vector<int> grain_indices;
+        const size_t n_act_all = ActiveParticleList.size();
+#ifdef _OPENMP
+        if(n_act_all >= 8192) {
+            const int nthr = omp_get_max_threads();
+            std::vector<size_t> thr_cnt;
+            try {
+                grain_indices.resize(n_act_all);
+                thr_cnt.assign((size_t) nthr, 0);
+            } catch(const std::bad_alloc &) {
+                gizmo_request_controlled_stop(7718, "apply_grain_dragforce: failed to allocate grain_indices",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            int *gi_ptr = grain_indices.data();
+            const int *act_ptr = ActiveParticleList.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+            for(int t = 0; t < nthr; t++) {
+                const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+                const size_t b1 = (n_act_all * (size_t) (t + 1)) / (size_t) nthr;
+                size_t w = 0;
+                for(size_t k = b0; k < b1; k++) {
+                    const int ii = act_ptr[k];
+                    if(drag_eligible_caller(ii)) gi_ptr[b0 + w++] = ii;
+                }
+                thr_cnt[(size_t) t] = w;
+            }
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) {
+                const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+                const size_t w = thr_cnt[(size_t) t];
+                if(w > 0 && tot != b0) {
+                    memmove(gi_ptr + tot, gi_ptr + b0, w * sizeof(int));
+                }
+                tot += w;
+            }
+            grain_indices.resize(tot);
+        } else
+#endif
+        {
+            try {
+                grain_indices.reserve(n_act_all);
+            } catch(const std::bad_alloc &) {
+                gizmo_request_controlled_stop(7718, "apply_grain_dragforce: failed to reserve grain_indices",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            for(int ii : ActiveParticleList) if(drag_eligible_caller(ii)) grain_indices.push_back(ii);
+        }
+        int num_grain = (int) grain_indices.size();
         if(num_grain > 0) {
-            int *grain_indices = (int *) malloc(num_grain * sizeof(int));
-            int aa = 0;
-            for(int ii : ActiveParticleList) if(drag_eligible_caller(ii)) grain_indices[aa++] = ii;
-            grain_drag_evaluate(P, CellP, grain_indices, num_grain);
-            free(grain_indices);
+            grain_drag_evaluate(P, CellP, grain_indices.data(), num_grain);
         }
     }
 #if defined(GRAIN_BACKREACTION)
@@ -65,12 +113,20 @@ void apply_grain_dragforce(void)
      * defeat the receiver min-update (GrainBackrxSpec::load_active would see MAX_REAL_NUMBER).
      * Restrict the reset to receiver-fluid gas, i.e. FLUID_DEFAULT under multifluid,
      * all Type=0 under non-multifluid GRAIN_FLUID. */
-    for(int ii : ActiveParticleList) {
-        if(P[ii].Type != 0) continue;
-#ifdef HYDRO_MULTIFLUID
-        if(P[ii].FluidType != FLUID_DEFAULT) continue;
+    {
+        const size_t n_act_all = ActiveParticleList.size();
+        const int *act_ptr = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_all))
 #endif
-        P[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
+        for(size_t k = 0; k < n_act_all; k++) {
+            const int ii = act_ptr[k];
+            if(P[ii].Type != 0) continue;
+#ifdef HYDRO_MULTIFLUID
+            if(P[ii].FluidType != FLUID_DEFAULT) continue;
+#endif
+            P[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
+        }
     }
     grain_backrx_calc(); /* assign the back-reaction force among neighbors [runner port] */
 #endif

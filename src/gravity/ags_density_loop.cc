@@ -27,6 +27,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
@@ -294,27 +297,75 @@ void ags_density(void)
      * Spec::populate_call_scalars. */
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
 
-    /* (1) AGS_Prev[] alloc + per-active pre-loop init. AGS_Prev[] is used
-     * by the final-final pass; runner's per-active IterScratch.AGS_Prev
-     * handles the per-iter clamp internally. */
-    MyFloat *AGS_Prev = (MyFloat *) mymalloc("AGS_Prev", NumPart * sizeof(MyFloat));
-    for (int i : ActiveParticleList) {
-        if(ags_density_isactive(i)) {
-            AGS_Prev[i]     = P[i].AGS_KernelRadius;
-            P[i].AGS_vsig   = 0;
-            P[i].wakeup     = 0;
-        }
-    }
-
-    /* (2) Build per-bm subgroup partition. */
+    /* (1) & (2) Single pass over ActiveParticleList: apply ags_density_isactive()
+     * side effects, record previous softening only for active AGS particles
+     * (O(N_active) instead of O(NumPart)), initialize per-active fields, and
+     * build deterministic per-bm subgroup partitions. */
+    struct AgsActivePrev {
+        int     idx;
+        MyFloat prev_h;
+    };
+    std::vector<AgsActivePrev> ags_all_active;
     std::map<int, std::vector<int>> bm_groups_host;
     uint64_t local_bm_presence = 0;
-    for (int i : ActiveParticleList) {
-        if(ags_density_isactive(i)) {
-            int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
-            if(bm > 0 && bm < 64) {
-                bm_groups_host[bm].push_back(i);
-                local_bm_presence |= (1ULL << bm);
+    const size_t n_act_all = ActiveParticleList.size();
+#ifdef _OPENMP
+    if(n_act_all >= 8192) {
+        const int nthr = omp_get_max_threads();
+        struct AgsActiveItem {
+            int     idx;
+            int     bm;
+            MyFloat prev_h;
+        };
+        std::vector<std::vector<AgsActiveItem>> thr_items((size_t) nthr);
+        std::vector<uint64_t> thr_bm_mask((size_t) nthr, 0);
+        const int *act_ptr = ActiveParticleList.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t b1 = (n_act_all * (size_t) (t + 1)) / (size_t) nthr;
+            auto &vec = thr_items[(size_t) t];
+            uint64_t mask = 0;
+            for(size_t k = b0; k < b1; k++) {
+                const int i = act_ptr[k];
+                if(ags_density_isactive(i)) {
+                    const MyFloat prev_h = P[i].AGS_KernelRadius;
+                    P[i].AGS_vsig   = 0;
+                    P[i].wakeup     = 0;
+                    const int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
+                    vec.push_back({i, bm, prev_h});
+                    if(bm > 0 && bm < 64) { mask |= (1ULL << bm); }
+                }
+            }
+            thr_bm_mask[(size_t) t] = mask;
+        }
+        size_t total_ags_active = 0;
+        for(int t = 0; t < nthr; t++) {
+            total_ags_active += thr_items[(size_t) t].size();
+            local_bm_presence |= thr_bm_mask[(size_t) t];
+        }
+        ags_all_active.reserve(total_ags_active);
+        for(int t = 0; t < nthr; t++) {
+            for(const auto &it : thr_items[(size_t) t]) {
+                ags_all_active.push_back({it.idx, it.prev_h});
+                if(it.bm > 0 && it.bm < 64) {
+                    bm_groups_host[it.bm].push_back(it.idx);
+                }
+            }
+        }
+    } else
+#endif
+    {
+        for (int i : ActiveParticleList) {
+            if(ags_density_isactive(i)) {
+                ags_all_active.push_back({i, P[i].AGS_KernelRadius});
+                P[i].AGS_vsig   = 0;
+                P[i].wakeup     = 0;
+                int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
+                if(bm > 0 && bm < 64) {
+                    bm_groups_host[bm].push_back(i);
+                    local_bm_presence |= (1ULL << bm);
+                }
             }
         }
     }
@@ -349,7 +400,6 @@ void ags_density(void)
     if(subgroups.empty()) {
         /* No globally-active AGS particles. Skip the runner call entirely
          * (runner asserts num_subgroups >= 1 at entry). */
-        myfree(AGS_Prev);
         double t1 = my_second(); cpu_chain_sync(t1);
         cpu_charge(CPU_AGSDENSMISC, cpu_minus_children(timediff(t00_truestart, t1), child0_span));
         return;
@@ -397,14 +447,22 @@ void ags_density(void)
     if(NTask > 1) ghost_exchange_cleanup();
 
     /* (5) Final-final pass — AGS_zeta normalization + NumNgb cube-root.
-     * Verbatim from legacy rkern.cc:431-453. */
-    for (int i : ActiveParticleList) {
-        if(ags_density_isactive(i)) {
+     * Verbatim from legacy rkern.cc:431-453, operating over the dense active
+     * AGS list in parallel without rescanning inactive particles. */
+    {
+        const size_t n_ags_act = ags_all_active.size();
+        const AgsActivePrev *ags_ptr = ags_all_active.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ags_act))
+#endif
+        for(size_t slot = 0; slot < n_ags_act; slot++) {
+            const int i = ags_ptr[slot].idx;
+            const MyFloat prev_h = ags_ptr[slot].prev_h;
             if((P[i].Mass > 0) && (P[i].AGS_KernelRadius > 0) && (P[i].NumNgb > 0)) {
                 double minsoft = ags_return_minsoft(i);
                 double maxsoft = ags_return_maxsoft(i);
-                minsoft = DMAX(minsoft, AGS_Prev[i] * AGS_DSOFT_TOL);
-                maxsoft = DMIN(maxsoft, AGS_Prev[i] / AGS_DSOFT_TOL);
+                minsoft = DMAX(minsoft, prev_h * AGS_DSOFT_TOL);
+                maxsoft = DMIN(maxsoft, prev_h / AGS_DSOFT_TOL);
 #ifdef AGS_ZETA_IN_FORCE
                 P[i].AGS_zeta = 1;   /* the pair sum is taken by AGSForce_calc, which multiplies it into what this pass stores */
 #endif
@@ -428,8 +486,6 @@ void ags_density(void)
             }
         }
     }
-
-    myfree(AGS_Prev);
 
     /* (6) Timing accounting. */
     double t1 = my_second(); cpu_chain_sync(t1);
