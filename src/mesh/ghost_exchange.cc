@@ -4087,7 +4087,20 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         char *sbuf = g_plan_bufs.send_buf;
         char *rbuf = g_plan_bufs.recv_buf;
 
-        char *const recv_mpi_buf = use_dev_recv ? g_plan_bufs.d_recv_buf : rbuf;
+        /* On discrete GPUs, small per-substep MPI transfers pay higher GPU-direct NIC
+         * registration/handshake latency than a single batched pinned-host DMA + host MPI.
+         * Independently stage small send/recv directions through the pre-reserved pinned host
+         * buffers while keeping pack_device/unpack_device on GPU (zero host HBM faults). */
+        static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 512ULL * 1024ULL;
+        const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
+        const bool stage_send_host = use_dev_send && discrete_gpu && (g_plan_bufs.send_pinned != 0)
+                                     && (sbuf != nullptr)
+                                     && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
+        const bool stage_recv_host = use_dev_recv && discrete_gpu && (g_plan_bufs.recv_pinned != 0)
+                                     && (rbuf != nullptr)
+                                     && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
+
+        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? g_plan_bufs.d_recv_buf : rbuf;
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {
                 const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -4100,7 +4113,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         };
         /* Post before the pack so peers can start transfers while this rank's
          * GPU is still producing its sends. Delay only for a live buffer reader. */
-        const bool recv_busy = use_dev_recv && g_plan_bufs.last_device_recv == recv_mpi_buf;
+        const bool recv_busy = (use_dev_recv && !stage_recv_host) && (g_plan_bufs.last_device_recv == recv_mpi_buf);
         if(!recv_busy) {post_receives();}
         if(use_dev_send) {
             const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], g_plan_bufs.d_send_buf, tot_send, rb);
@@ -4109,6 +4122,11 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 local_aborted = true;
             } else if(pack_rc == 0) {
                 use_dev_send = false;
+            } else if(stage_send_host) {
+                if(!gizmo_gpu_copy_from_device_staged(sbuf, g_plan_bufs.d_send_buf, (size_t)tot_send * rb)) {
+                    use_dev_send = false;
+                    local_aborted = true;
+                }
             }
         }
         if(recv_busy) {
@@ -4136,7 +4154,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 }
             }
             static char abort_dummy = 0;
-            char *const send_mpi_buf = (!local_aborted && use_dev_send) ? g_plan_bufs.d_send_buf : sbuf;
+            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? g_plan_bufs.d_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
                 const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
                 if(ns > 0) {
@@ -4165,19 +4183,25 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             return 1;
         }
         if(use_dev_recv) {
-            /* A receive-only exchange can follow an unpack from the other
-             * buffer without a producer fence. Retire it before replacing
-             * the pool's single reader marker. */
+            /* A receive-only exchange (or host-staged receive into d_recv_buf) can follow
+             * an unpack from d_recv_buf without a producer fence. Retire any prior reader
+             * before writing d_recv_buf or replacing the pool's single reader marker. */
             if(g_plan_bufs.last_device_recv) {
                 int fenced = 0;
                 if(!gx_stride_fence_device_safe(fenced)) {return 1;}
             }
+            if(stage_recv_host) {
+                if(!gizmo_gpu_copy_to_device_staged(g_plan_bufs.d_recv_buf, rbuf, (size_t)tot_recv * rb)) {
+                    return 1;
+                }
+            }
             if(rec->unpack_device(plan.d_recv_flat[flat_idx], g_plan_bufs.d_recv_buf,
                                   tot_recv, rb, rflat, flat_idx)) {
-                g_plan_bufs.last_device_recv = recv_mpi_buf;
+                g_plan_bufs.last_device_recv = g_plan_bufs.d_recv_buf;
                 return 1;
             }
-            if(!gizmo_gpu_copy_from_device_staged(rbuf, g_plan_bufs.d_recv_buf, (size_t)tot_recv * rb)) {
+            if(!stage_recv_host
+               && !gizmo_gpu_copy_from_device_staged(rbuf, g_plan_bufs.d_recv_buf, (size_t)tot_recv * rb)) {
                 return 1;
             }
         }

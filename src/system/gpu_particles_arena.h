@@ -154,6 +154,7 @@ int  nlr_mode_a_hbm_mirror_trim_if_idle(void);
 int  transport_substep_kick_pool_trim_if_idle(void);
 int  transport_substep_geom_pool_trim_if_idle(void);
 int  gpu_let_install_ring_trim_if_idle(void);
+int  gpu_pm_pool_trim_if_idle(void);
 
 /* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
 void particle_staging_pool_release(void);

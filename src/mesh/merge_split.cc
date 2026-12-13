@@ -2243,8 +2243,66 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     TreeRearrangeBatch tree_batch(NumPart);
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
+    int post_launch_gpu_err = 0;
     if(do_loop_check)
     {
+        int gpu_loop_handled = 0;
+#ifndef CHIMES
+        if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
+        {
+            std::vector<int> gas_bad, ng_gas;
+            int n_gas_bad = 0, n_ng_gas = 0;
+            bool vec_ok = true;
+            try {
+                gas_bad.resize(1024);
+                ng_gas.resize(1024);
+            } catch(const std::bad_alloc &) {
+                vec_ok = false;
+            }
+            int rc_find = 0;
+            if(vec_ok) {
+                rc_find = gpu_domain_rearrange_find_type_swaps(N_gas, NumPart, gas_bad.data(), ng_gas.data(),
+                                                               (int) gas_bad.size(), &n_gas_bad, &n_ng_gas);
+                if(rc_find == 2) {
+                    const int need = (n_gas_bad > n_ng_gas) ? n_gas_bad : n_ng_gas;
+                    try {
+                        gas_bad.resize((size_t) need);
+                        ng_gas.resize((size_t) need);
+                    } catch(const std::bad_alloc &) {
+                        vec_ok = false;
+                    }
+                    rc_find = vec_ok ? gpu_domain_rearrange_find_type_swaps(N_gas, NumPart, gas_bad.data(), ng_gas.data(),
+                                                                            need, &n_gas_bad, &n_ng_gas) : 0;
+                }
+            }
+            if(rc_find == 1) {
+                const int n_pairs = (n_gas_bad < n_ng_gas) ? n_gas_bad : n_ng_gas;
+                const int rc_swap = (n_pairs > 0) ? gpu_domain_swap_records(gas_bad.data(), ng_gas.data(), n_pairs, 1) : 1;
+                if(rc_swap > 0) {
+                    const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                    for(int q = 0; q < n_pairs; q++) {
+                        const int a = gas_bad[q], b = ng_gas[q];
+                        if(has_wakeup) {
+                            const unsigned char wa = WakeupDirty[a], wb = WakeupDirty[b];
+                            WakeupDirty[a] = wb;
+                            WakeupDirty[b] = wa;
+                            if(wb) {wakeup_sidecar_mark_block_host(a >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                            if(wa) {wakeup_sidecar_mark_block_host(b >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                        force_tree_swap_attachment_slots(a, b);
+                    }
+                    if(n_pairs > 0) {flag = 1;}
+                    for(int q = n_pairs; q < n_gas_bad; q++) {endrun(181170);}
+                    gpu_loop_handled = 1;
+                } else if(rc_swap < 0) {
+                    post_launch_gpu_err = 1;
+                    gpu_loop_handled = 1;
+                }
+            }
+        }
+#endif
+        if(!gpu_loop_handled)
+        {
         j_next = N_gas;
         for(i = 0; i < N_gas; i++) /* loop over the gas block */
             if(P[i].Type != 0) /* and look for a particle converted to non-gas */
@@ -2281,6 +2339,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 /* ok we've now swapped the ordering so the gas particle is still inside the block */
                 flag = 1;
             }
+        }
     }
 
     count_elim = 0;
@@ -2291,6 +2350,19 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        (common case on lightweight domain decompositions: 80 ms -> ~2 ms). */
     int numpart_local = NumPart, ngas_local = N_gas;
     int first_bad = numpart_local;
+    int gpu_scanned_dead = 0;
+    long long gpu_n_dead_gas = 0, gpu_n_dead_nongas = 0;
+    if(post_launch_gpu_err)
+    {
+        first_bad = numpart_local;
+    }
+    else if(gizmo_controlled_stop_local_reason() == NULL
+            && gpu_domain_rearrange_scan_dead(numpart_local, ngas_local, &first_bad, &gpu_n_dead_gas, &gpu_n_dead_nongas))
+    {
+        gpu_scanned_dead = 1;
+    }
+    else
+    {
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
     {
@@ -2304,6 +2376,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
     {
         first_bad = 0;
+    }
     }
     /* Single-source-of-truth metadata teardown for an eliminated particle slot (shared by
      * both the two-phase parallel compaction and the serial fallback loop below). */
@@ -2324,9 +2397,130 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
         count_elim++;
     };
 
-    int used_parallel_elim = 0;
+    int used_parallel_elim = post_launch_gpu_err ? 1 : 0;
+#ifndef CHIMES
+    if(!used_parallel_elim && gpu_scanned_dead && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
+       && first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0)
+    {
+        /* Device two-phase compaction: gather only dead metadata to host, build identical
+         * disjoint Phase-1 (gas) and Phase-2 (non-gas) move lists without touching HBM P[]
+         * from CPU, and execute both record-move phases in HBM before applying metadata updates. */
+        const long long n_dead_gas = gpu_n_dead_gas;
+        const long long n_dead_nongas = gpu_n_dead_nongas;
+        const long long n_dead_tot = n_dead_gas + n_dead_nongas;
+        std::vector<GpuDeadMeta> dead_meta;
+        std::vector<unsigned char> is_dead;
+        std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
+        bool vec_ok = true;
+        try {
+            dead_meta.resize((size_t) n_dead_tot);
+            is_dead.assign((size_t) (numpart_local - first_bad), 0);
+            gas_dst.reserve((size_t) n_dead_gas);
+            gas_src.reserve((size_t) n_dead_gas);
+            ng_dst.reserve((size_t) n_dead_tot);
+            ng_src.reserve((size_t) n_dead_tot);
+        } catch(const std::bad_alloc &) {
+            vec_ok = false;
+        }
+        int n_meta = 0;
+        if(vec_ok && gpu_domain_rearrange_gather_dead(first_bad, numpart_local, dead_meta.data(), (int) n_dead_tot, &n_meta)
+           && n_meta == (int) n_dead_tot)
+        {
+            for(int q = 0; q < n_meta; q++) {
+                const int idx = dead_meta[q].idx;
+                if(idx >= first_bad && idx < numpart_local) {is_dead[(size_t) (idx - first_bad)] = 1;}
+            }
+            auto host_is_dead = [&](int idx) -> bool {
+                return (idx >= first_bad) && (is_dead[(size_t) (idx - first_bad)] != 0);
+            };
+            const int new_ngas = ngas_local - (int) n_dead_gas;
+            const int new_numpart = numpart_local - (int) n_dead_tot;
+            /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
+            {
+                int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
+                int hi = ngas_local - 1;
+                while(lo < new_ngas)
+                {
+                    if(!host_is_dead(lo)) {lo++; continue;}
+                    while(hi >= new_ngas && host_is_dead(hi)) {hi--;}
+                    if(hi < new_ngas) {break;}
+                    gas_dst.push_back(lo);
+                    gas_src.push_back(hi);
+                    lo++; hi--;
+                }
+            }
+            /* Phase 2 pairing: free slots in [new_ngas, new_numpart) <- live non-gas slots in [max(new_numpart, ngas_local), numpart_local). */
+            {
+                const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                int hi = numpart_local - 1;
+                for(int lo = new_ngas; lo < new_numpart; lo++)
+                {
+                    if(lo >= ngas_local && !host_is_dead(lo)) {continue;}
+                    while(hi >= ng_src_min && host_is_dead(hi)) {hi--;}
+                    if(hi < ng_src_min) {break;}
+                    ng_dst.push_back(lo);
+                    ng_src.push_back(hi);
+                    hi--;
+                }
+            }
+            const int n_gas_mv = (int) gas_dst.size();
+            const int n_ng_mv  = (int) ng_dst.size();
+            const int rc_mv = gpu_domain_move_records_two_phase(
+                n_gas_mv > 0 ? gas_dst.data() : NULL, n_gas_mv > 0 ? gas_src.data() : NULL, n_gas_mv,
+                n_ng_mv  > 0 ? ng_dst.data()  : NULL, n_ng_mv  > 0 ? ng_src.data()  : NULL, n_ng_mv);
+            if(rc_mv > 0)
+            {
+                for(int q = 0; q < n_meta; q++) {
+                    const struct GpuDeadMeta &m = dead_meta[q];
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                    if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
+#endif
+                    if(m.type == 0) {
+                        TimeBinCountGas[m.timebin]--;
+                        count_gaselim++;
+                    } else if(m.type == 5) {
+                        count_sink_elim++;
+                    }
+                    TimeBinCount[m.timebin]--;
+                    if(TimeBinActive[m.timebin]) {NumForceUpdate--;}
+                    count_elim++;
+                }
+                const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                for(int q = 0; q < n_gas_mv; q++) {
+                    const int d = gas_dst[q], s = gas_src[q];
+                    force_tree_swap_attachment_slots(d, s);
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                for(int q = 0; q < n_ng_mv; q++) {
+                    const int d = ng_dst[q], s = ng_src[q];
+                    force_tree_swap_attachment_slots(d, s);
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                if(has_wakeup) {
+                    for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
+                }
+                ngas_local = new_ngas;
+                numpart_local = new_numpart;
+                used_parallel_elim = 1;
+            }
+            else if(rc_mv < 0)
+            {
+                /* Post-launch device failure already requested controlled stop; do not replay on host. */
+                used_parallel_elim = 1;
+            }
+        }
+    }
+#endif
 #if defined(_OPENMP) && !defined(CHIMES)
-    if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+    if(!used_parallel_elim && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
     {
         /* Two-phase disjoint OpenMP compaction when many particles are eliminated: keeps
          * Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */

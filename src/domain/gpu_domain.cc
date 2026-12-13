@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 #include <type_traits>
 #include <vector>
 
@@ -164,6 +165,51 @@ static bool dd_move_records(const char *tag, Rec *base, const int *dst, const in
     constexpr int64_t NW = DdWord<Rec>::count;
     return dd_move_records_async(tag, base, dst, src, n) && dd_fence(tag, n * NW);
 }
+
+/* Swap P[a(j)] <-> P[b(j)] (and CellP), word by word; a and b slots must be disjoint. */
+template <class Rec>
+static bool dd_swap_records_async(const char *tag, Rec *base, const int *a, const int *b, int64_t n)
+{
+    using W = typename DdWord<Rec>::type;
+    constexpr int64_t NW = DdWord<Rec>::count;
+    unsigned char *ptr = (unsigned char *) base;
+    return dd_for_async(tag, DdIdx64(0, n * NW), KOKKOS_LAMBDA(const int64_t t) {
+        const int64_t j = t / NW, w = t - j * NW;
+        const int64_t oa = ((int64_t) a[j] * NW + w) * (int64_t) sizeof(W);
+        const int64_t ob = ((int64_t) b[j] * NW + w) * (int64_t) sizeof(W);
+        W ta, tb;
+        memcpy(&ta, ptr + oa, sizeof(W));
+        memcpy(&tb, ptr + ob, sizeof(W));
+        memcpy(ptr + oa, &tb, sizeof(W));
+        memcpy(ptr + ob, &ta, sizeof(W));
+    });
+}
+
+/* Single-pass scan for dead particles (Mass <= 0 || !isfinite(Mass)):
+ * v[0] = smallest dead index (init n), v[1] = dead count in [0, ngas), v[2] = dead count in [ngas, n). */
+struct DdDeadScan
+{
+    using value_type = int64_t[];
+    const unsigned value_count = 3;
+    const struct particle_data *pp;
+    int n;
+    int ngas;
+    KOKKOS_INLINE_FUNCTION void operator()(const int k, value_type v) const
+    {
+        const double m = (double) pp[k].Mass;
+        if(m <= 0.0 || !isfinite(m)) {
+            if((int64_t) k < v[0]) {v[0] = (int64_t) k;}
+            if(k < ngas) {v[1] += 1;} else {v[2] += 1;}
+        }
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type dst, const value_type src) const
+    {
+        if(src[0] < dst[0]) {dst[0] = src[0];}
+        dst[1] += src[1];
+        dst[2] += src[2];
+    }
+    KOKKOS_INLINE_FUNCTION void init(value_type v) const {v[0] = (int64_t) n; v[1] = 0; v[2] = 0;}
+};
 
 /* Local extent as six minima: (x, y, z) and (-x, -y, -z).  Each starts where the host's does (MAX_REAL_NUMBER, and
  * -MAX_REAL_NUMBER for the maxima) and takes the same strict comparison, so a NaN coordinate is ignored as there. */
@@ -557,9 +603,262 @@ int gpu_domain_move_records(const int *dst, const int *src, int n_moves, int wit
         {lists + n_moves, src, (size_t) n_moves * sizeof(int)}
     };
     if(!gizmo_gpu_copy_to_device_staged_batch(regs, 2)) {return 0;}
-    if(!dd_move_records_async("gpu_domain_move_part", P, lists, lists + n_moves, (int64_t) n_moves)) {return 0;}
-    if(with_cells && !dd_move_records_async("gpu_domain_move_gas", CellP, lists, lists + n_moves, (int64_t) n_moves)) {return 0;}
-    return dd_fence("gpu_domain_move_all", n_moves) ? 1 : 0;
+    /* Once any mutating kernel is submitted, host fallback cannot safely replay potentially
+     * overwritten slots: report -1 and request controlled stop on post-launch error. */
+    if(!dd_move_records_async("gpu_domain_move_part", P, lists, lists + n_moves, (int64_t) n_moves)
+       || (with_cells && !dd_move_records_async("gpu_domain_move_gas", CellP, lists, lists + n_moves, (int64_t) n_moves))
+       || !dd_fence("gpu_domain_move_all", n_moves)) {
+        gizmo_request_controlled_stop(90032003, "gpu_domain_move_records failed after mutating launch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+
+int gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_cells)
+{
+    if(n_swaps <= 0) {return 1;}
+    if(!a || !b || !gpu_domain_takes(NumPart)) {return 0;}
+    int *lists = (int *) dd_buf_reserve(g_small, 2 * (size_t) n_swaps * sizeof(int), "gpu_domain_small");
+    if(!lists) {return 0;}
+    struct gizmo_gpu_copy_region regs[2] = {
+        {lists, a, (size_t) n_swaps * sizeof(int)},
+        {lists + n_swaps, b, (size_t) n_swaps * sizeof(int)}
+    };
+    if(!gizmo_gpu_copy_to_device_staged_batch(regs, 2)) {return 0;}
+    if(!dd_swap_records_async("gpu_domain_swap_part", P, lists, lists + n_swaps, (int64_t) n_swaps)
+       || (with_cells && !dd_swap_records_async("gpu_domain_swap_gas", CellP, lists, lists + n_swaps, (int64_t) n_swaps))
+       || !dd_fence("gpu_domain_swap_all", n_swaps)) {
+        gizmo_request_controlled_stop(90032004, "gpu_domain_swap_records failed after mutating launch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+
+int gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, int n_gas_moves,
+                                      const int *ng_dst, const int *ng_src, int n_ng_moves)
+{
+    if(n_gas_moves <= 0 && n_ng_moves <= 0) {return 1;}
+    if((n_gas_moves > 0 && (!gas_dst || !gas_src)) || (n_ng_moves > 0 && (!ng_dst || !ng_src))) {return 0;}
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    const size_t n_gas = (n_gas_moves > 0) ? (size_t) n_gas_moves : 0;
+    const size_t n_ng  = (n_ng_moves  > 0) ? (size_t) n_ng_moves  : 0;
+    const size_t total_ints = 2 * (n_gas + n_ng);
+    /* Stage BOTH index sets before launching any mutating kernel so a pre-launch decline
+     * leaves P[]/CellP[] completely untouched. */
+    int *lists = (int *) dd_buf_reserve(g_small, total_ints * sizeof(int), "gpu_domain_small");
+    if(!lists) {return 0;}
+    struct gizmo_gpu_copy_region regs[4];
+    int n_regs = 0;
+    int *d_gas_dst = lists;
+    int *d_gas_src = d_gas_dst + n_gas;
+    int *d_ng_dst  = d_gas_src + n_gas;
+    int *d_ng_src  = d_ng_dst  + n_ng;
+    if(n_gas > 0) {
+        regs[n_regs++] = {d_gas_dst, gas_dst, n_gas * sizeof(int)};
+        regs[n_regs++] = {d_gas_src, gas_src, n_gas * sizeof(int)};
+    }
+    if(n_ng > 0) {
+        regs[n_regs++] = {d_ng_dst, ng_dst, n_ng * sizeof(int)};
+        regs[n_regs++] = {d_ng_src, ng_src, n_ng * sizeof(int)};
+    }
+    if(!gizmo_gpu_copy_to_device_staged_batch(regs, n_regs)) {return 0;}
+
+    if(n_gas > 0) {
+        if(!dd_move_records_async("gpu_domain_rearrange_gas_p", P, d_gas_dst, d_gas_src, (int64_t) n_gas)
+           || !dd_move_records_async("gpu_domain_rearrange_gas_c", CellP, d_gas_dst, d_gas_src, (int64_t) n_gas)
+           || !dd_fence("gpu_domain_rearrange_gas_fence", (long long) n_gas)) {
+            gizmo_request_controlled_stop(90032005, "gpu_domain_move_records_two_phase gas phase failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return -1;
+        }
+    }
+    if(n_ng > 0) {
+        if(!dd_move_records_async("gpu_domain_rearrange_ng_p", P, d_ng_dst, d_ng_src, (int64_t) n_ng)
+           || !dd_fence("gpu_domain_rearrange_ng_fence", (long long) n_ng)) {
+            gizmo_request_controlled_stop(90032006, "gpu_domain_move_records_two_phase non-gas phase failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return -1;
+        }
+    }
+    return 1;
+}
+
+
+int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int *nongas_gas_out,
+                                         int max_swaps, int *n_gas_bad_out, int *n_nongas_gas_out)
+{
+    if(!n_gas_bad_out || !n_nongas_gas_out || ngas <= 0 || ngas >= n || max_swaps < 0 || !gpu_domain_takes(n)) {return 0;}
+    const struct particle_data *pp = P;
+    uint64_t packed = 0;
+    if(!dd_reduce("gpu_domain_type_swap_count", n, KOKKOS_LAMBDA(const int k, uint64_t &acc) {
+        if(k < ngas) {
+            if(pp[k].Type != 0) {acc += 1ull;}
+        } else {
+            if(pp[k].Type == 0) {acc += (1ull << 32);}
+        }
+    }, Kokkos::Sum<uint64_t>(packed))) {return 0;}
+    const int n_gas_bad = (int) (packed & 0xFFFFFFFFull);
+    const int n_ng_gas  = (int) (packed >> 32);
+    *n_gas_bad_out    = n_gas_bad;
+    *n_nongas_gas_out = n_ng_gas;
+    if(n_gas_bad == 0) {return 1;}
+    if(!gas_bad_out || !nongas_gas_out || n_gas_bad > max_swaps || n_ng_gas > max_swaps) {return 2;}
+
+    const size_t total_ints = (size_t) n_gas_bad + (size_t) n_ng_gas;
+    int *d_buf = (int *) dd_buf_reserve(g_small, total_ints * sizeof(int), "gpu_domain_small");
+    if(!d_buf) {return 0;}
+    int *d_gas_bad = d_buf;
+    int *d_ng_gas  = d_buf + n_gas_bad;
+
+    int64_t tot_gb = 0, tot_ng = 0;
+    try {
+        Kokkos::parallel_scan("gpu_domain_type_swap_gas", Kokkos::RangePolicy<DdExec>(0, ngas),
+            KOKKOS_LAMBDA(const int i, int64_t &before, const bool last) {
+                if(pp[i].Type != 0) {
+                    if(last && before < (int64_t) n_gas_bad) {d_gas_bad[before] = i;}
+                    before += 1;
+                }
+            }, tot_gb);
+        if(n_ng_gas > 0) {
+            const int n_rest = n - ngas;
+            Kokkos::parallel_scan("gpu_domain_type_swap_ng", Kokkos::RangePolicy<DdExec>(0, n_rest),
+                KOKKOS_LAMBDA(const int s, int64_t &before, const bool last) {
+                    const int j = ngas + s;
+                    if(pp[j].Type == 0) {
+                        if(last && before < (int64_t) n_ng_gas) {d_ng_gas[before] = j;}
+                        before += 1;
+                    }
+                }, tot_ng);
+        }
+        Kokkos::fence("gpu_domain_type_swap_scan");
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_type_swap_scan", n)) {return 0;}
+    if(tot_gb != (int64_t) n_gas_bad || tot_ng != (int64_t) n_ng_gas) {return 0;}
+
+    if(!gizmo_gpu_copy_from_device_staged(gas_bad_out, d_gas_bad, (size_t) n_gas_bad * sizeof(int))) {return 0;}
+    if(n_ng_gas > 0 && !gizmo_gpu_copy_from_device_staged(nongas_gas_out, d_ng_gas, (size_t) n_ng_gas * sizeof(int))) {return 0;}
+    return 1;
+}
+
+
+int gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
+                                   long long *n_dead_gas_out, long long *n_dead_nongas_out)
+{
+    if(!first_bad_out || !n_dead_gas_out || !n_dead_nongas_out || !gpu_domain_takes(n)) {return 0;}
+    DdDeadScan f;
+    f.pp = P;
+    f.n = n;
+    f.ngas = ngas;
+    int64_t v[3] = {(int64_t) n, 0, 0};
+    try {
+        Kokkos::View<int64_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rv(v, 3);
+        Kokkos::parallel_reduce("gpu_domain_rearrange_scan_dead", Kokkos::RangePolicy<DdExec>(0, n), f, rv);
+        Kokkos::fence("gpu_domain_rearrange_scan_dead");
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_rearrange_scan_dead", n)) {return 0;}
+    *first_bad_out     = (v[0] < (int64_t) n) ? (int) v[0] : n;
+    *n_dead_gas_out    = (long long) v[1];
+    *n_dead_nongas_out = (long long) v[2];
+    return 1;
+}
+
+
+int gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
+                                     int max_meta, int *n_meta_out)
+{
+    if(!meta_out || !n_meta_out || first_bad < 0 || first_bad >= n || max_meta <= 0 || !gpu_domain_takes(n)) {return 0;}
+    struct GpuDeadMeta *d_meta = (struct GpuDeadMeta *)
+        dd_buf_reserve(g_bulk, (size_t) max_meta * sizeof(struct GpuDeadMeta), "gpu_domain_bulk");
+    if(!d_meta) {return 0;}
+    const struct particle_data *pp = P;
+    const int span = n - first_bad;
+    int64_t total = 0;
+    try {
+        Kokkos::parallel_scan("gpu_domain_rearrange_gather_dead", Kokkos::RangePolicy<DdExec>(0, span),
+            KOKKOS_LAMBDA(const int s, int64_t &before, const bool last) {
+                const int k = first_bad + s;
+                const double m = (double) pp[k].Mass;
+                if(m <= 0.0 || !isfinite(m)) {
+                    if(last && before < (int64_t) max_meta) {
+                        struct GpuDeadMeta rec;
+                        rec.idx      = k;
+                        rec.type     = (short) pp[k].Type;
+                        rec.timebin  = (short) pp[k].TimeBin;
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                        rec.star_idx = pp[k].StarIdx;
+#else
+                        rec.star_idx = 0;
+#endif
+                        d_meta[before] = rec;
+                    }
+                    before += 1;
+                }
+            }, total);
+        Kokkos::fence("gpu_domain_rearrange_gather_dead");
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_rearrange_gather_dead", span) || total != (int64_t) max_meta) {return 0;}
+    if(!gizmo_gpu_copy_from_device_staged(meta_out, d_meta, (size_t) total * sizeof(struct GpuDeadMeta))) {return 0;}
+    *n_meta_out = (int) total;
+    return 1;
+}
+
+
+int gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out)
+{
+    if(!rec_out || !gpu_domain_takes(n)) {return 0;}
+    struct GpuTimeBinRec *d_rec = (struct GpuTimeBinRec *)
+        dd_buf_reserve(g_bulk, (size_t) n * sizeof(struct GpuTimeBinRec), "gpu_domain_bulk");
+    if(!d_rec) {return 0;}
+    const struct particle_data *pp = P;
+    const struct gas_cell_data *cp = CellP;
+    (void) cp;
+    if(!dd_for("gpu_domain_timebin_records", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i) {
+        struct GpuTimeBinRec r;
+        const short tp = (short) pp[i].Type;
+        r.timebin  = (short) pp[i].TimeBin;
+        r.type     = tp;
+        r.mass_pos = (pp[i].Mass > 0) ? (signed char) 1 : (signed char) 0;
+#ifdef GALSF
+        r.sfr = (tp == 0) ? (double) cp[i].Sfr : 0.0;
+#endif
+#ifdef SINK_PARTICLES
+        if(tp == 5) {
+            r.sink_mass    = (double) pp[i].Sink_Mass;
+            r.sink_dynmass = (double) pp[i].Mass;
+            r.sink_mdot    = (double) pp[i].Sink_Mdot;
+        } else {
+            r.sink_mass    = 0.0;
+            r.sink_dynmass = 0.0;
+            r.sink_mdot    = 0.0;
+        }
+#endif
+        d_rec[i] = r;
+    }, n)) {return 0;}
+    return gizmo_gpu_copy_from_device_staged(rec_out, d_rec, (size_t) n * sizeof(struct GpuTimeBinRec)) ? 1 : 0;
+}
+
+
+int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out)
+{
+    if(n_cand <= 0) {return 1;}
+    if(!cand || !keep_out || !gpu_domain_takes(n_cand)) {return 0;}
+    const size_t idx_bytes  = (size_t) n_cand * sizeof(int);
+    const size_t keep_off   = (idx_bytes + 15ULL) & ~15ULL;
+    const size_t total_bytes = keep_off + (size_t) n_cand * sizeof(unsigned char);
+    char *d_buf = (char *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
+    if(!d_buf) {return 0;}
+    int *d_cand = (int *) d_buf;
+    unsigned char *d_keep = (unsigned char *) (d_buf + keep_off);
+    if(!gizmo_gpu_copy_to_device_staged(d_cand, cand, idx_bytes)) {return 0;}
+    const struct particle_data *pp = P;
+    if(!dd_for("gpu_domain_filter_positive_mass", Kokkos::RangePolicy<DdExec>(0, n_cand), KOKKOS_LAMBDA(const int k) {
+        d_keep[k] = (pp[d_cand[k]].Mass > 0) ? (unsigned char) 1 : (unsigned char) 0;
+    }, n_cand)) {return 0;}
+    return gizmo_gpu_copy_from_device_staged(keep_out, d_keep, (size_t) n_cand * sizeof(unsigned char)) ? 1 : 0;
 }
 
 

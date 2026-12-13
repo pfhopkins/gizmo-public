@@ -1099,6 +1099,38 @@ void find_next_sync_point_and_drift(void)
 void make_list_of_active_particles(void)
 {
     ActiveParticleList.clear();
+    long long n_cand_est = 0;
+    for(int n = 0; n < TIMEBINS; n++) {
+        if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
+    }
+    if(gpu_domain_takes(n_cand_est))
+    {
+        std::vector<int> cand;
+        std::vector<unsigned char> keep;
+        bool ok = true;
+        try {
+            cand.reserve((size_t) n_cand_est);
+            for(int n = 0; n < TIMEBINS; n++)
+            {
+                if(TimeBinActive[n])
+                {
+                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {cand.push_back(i);}
+                }
+            }
+            keep.resize(cand.size());
+        } catch(const std::bad_alloc &) {
+            ok = false;
+        }
+        if(ok && gpu_domain_filter_positive_mass(cand.data(), (int) cand.size(), keep.data()))
+        {
+            ActiveParticleList.reserve(cand.size());
+            for(size_t k = 0; k < cand.size(); k++)
+            {
+                if(keep[k]) {ActiveParticleList.push_back(cand[k]);}
+            }
+            return;
+        }
+    }
     for(int n = 0; n < TIMEBINS; n++)
     {
         if(TimeBinActive[n])

@@ -1037,6 +1037,8 @@ static int g_level_ghost_strides_valid = 0;    /* 1 iff g_level_slot_stride matc
 static unsigned long long g_level_ghost_epoch = 0;
 static struct transport_level_rows g_level_rows = {0, 1, {0}};
 static int g_level_round_step = 1;
+static unsigned int g_level_overlap_class_mask = 0u; /* bit c set iff global max active rows in classes <= c meets overlap threshold */
+static constexpr int TSUB_OVERLAP_MIN_ROWS_PER_RANK = 32768;
 
 static void transport_level_clear_strides(void)
 {
@@ -1053,6 +1055,7 @@ static void transport_level_clear_strides(void)
     g_level_touched_rows.clear();
     g_level_ghost_begin = g_level_ghost_end = 0;
     g_level_ghost_strides_valid = 0;
+    g_level_overlap_class_mask = 0u;
     ghost_refresh_stride_plan_clear();
 }
 
@@ -1090,7 +1093,11 @@ static int transport_level_overlap_class(int transport_sub)
     if(!transport_subcycle_last_round(transport_sub) && NTask > 1 && g_level_ghost_strides_valid
        && ghost_provenance_epoch() == g_level_ghost_epoch
        && transport_substep_ghost_record_bytes() == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
-        return transport_level_stride_class_for_round(transport_sub);
+        const int c = transport_level_stride_class_for_round(transport_sub);
+        const int c_chk = (c >= g_level_rows.n_classes) ? (g_level_rows.n_classes - 1) : c;
+        if(c_chk >= 0 && c_chk < TRANSPORT_LEVEL_MAX_CLASSES && (g_level_overlap_class_mask & (1u << c_chk))) {
+            return c;
+        }
     }
 #else
     (void)transport_sub;
@@ -1495,15 +1502,43 @@ static void transport_level_assign(void)
     std::vector<int> row_order;
     std::vector<int64_t> old_offsets;
     int *gradient_neighbors = nullptr;
+    int class_counts[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
     if(strides_ok && converged && stride_download_ok) {
         unsigned int class_mask = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(min:k_min_local) reduction(|:class_mask) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_now))
+        if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_now)) {
+#pragma omp parallel
+            {
+                int k_min_t = sentinel;
+                unsigned int mask_t = 0;
+                int lc[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
+#pragma omp for schedule(static) nowait
+                for(int aa = 0; aa < n_rows_now; aa++) {
+                    const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
+                    if(ks < k_min_t) {k_min_t = ks;}
+                    int c = transport_level_floor_log2(ks);
+                    if(c >= n_classes) {c = n_classes - 1;}
+                    mask_t |= 1u << c;
+                    lc[c]++;
+                }
+#pragma omp critical
+                {
+                    if(k_min_t < k_min_local) {k_min_local = k_min_t;}
+                    class_mask |= mask_t;
+                    for(int c = 0; c < n_classes; c++) {class_counts[c] += lc[c];}
+                }
+            }
+        } else
 #endif
-        for(int aa = 0; aa < n_rows_now; aa++) {
-            const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
-            if(ks < k_min_local) {k_min_local = ks;}
-            class_mask |= 1u << transport_level_floor_log2(ks);
+        {
+            for(int aa = 0; aa < n_rows_now; aa++) {
+                const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
+                if(ks < k_min_local) {k_min_local = ks;}
+                int c = transport_level_floor_log2(ks);
+                if(c >= n_classes) {c = n_classes - 1;}
+                class_mask |= 1u << c;
+                class_counts[c]++;
+            }
         }
         if((class_mask & (class_mask - 1u)) != 0u) {
             try {
@@ -1533,8 +1568,24 @@ static void transport_level_assign(void)
             } catch(const std::bad_alloc &) {sort_alloc_ok = 0;}
         }
     }
-    int min_in[2] = {k_min_local, sort_alloc_ok}, min_out[2] = {sentinel, 1};
-    MPI_Allreduce(min_in, min_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    /* Piggyback negated cumulative row counts per stride class onto the existing MPI_MIN
+     * collective (zero extra collectives) so every rank agrees on which classes carry
+     * enough interior work to justify two-phase boundary-first overlap. */
+    int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
+    int min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES];
+    min_in[0] = k_min_local;
+    min_in[1] = sort_alloc_ok;
+    {
+        int cum = 0;
+        for(int c = 0; c < n_classes; c++) {
+            cum += class_counts[c];
+            min_in[2 + c] = -cum;
+        }
+    }
+    min_out[0] = sentinel;
+    min_out[1] = 1;
+    for(int c = 0; c < n_classes; c++) {min_out[2 + c] = 0;}
+    MPI_Allreduce(min_in, min_out, 2 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     const int all_sort_ok = min_out[1];
     if(!strides_ok || !converged || !all_sort_ok) {   /* pool re-imported, no convergence, or sort OOM (agreed globally): every cell updates on every sub-step */
 #ifdef _OPENMP
@@ -1553,6 +1604,12 @@ static void transport_level_assign(void)
     } else {
         g_level_round_step = min_out[0];
         transport_level_sort_rows(n_classes, row_order.data(), g_level_touched_rows.data(), old_offsets.data(), gradient_neighbors);
+        unsigned int ov_mask = 0u;
+        for(int c = 0; c < n_classes; c++) {
+            const int global_max_rows = -min_out[2 + c];
+            if(global_max_rows >= TSUB_OVERLAP_MIN_ROWS_PER_RANK) {ov_mask |= (1u << c);}
+        }
+        g_level_overlap_class_mask = ov_mask;
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))

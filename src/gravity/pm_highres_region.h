@@ -16,7 +16,7 @@
 #endif
 
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
-KOKKOS_INLINE_FUNCTION int pmforce_is_particle_high_res(int type, Vec3<double>& Pos)
+KOKKOS_INLINE_FUNCTION int pmforce_is_particle_high_res(int type, const Vec3<double>& Pos)
 {
 #ifndef SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION
   /* standard treatment */
@@ -37,5 +37,54 @@ KOKKOS_INLINE_FUNCTION int pmforce_is_particle_high_res(int type, Vec3<double>& 
 #endif
 }
 #endif /* PMGRID && PM_PLACEHIGHRESREGION */
+
+/* Single source of truth for per-particle gravitational softening kernel radius,
+ * shared by forcetree.cc (host fallback / single-particle entry) and
+ * gpu_force_update.cc (device compute_all_force_softening sweep). */
+KOKKOS_INLINE_FUNCTION double compute_force_softening_kernel_radius_P(const struct particle_data &p)
+{
+    double soft = All.ForceSoftening[p.Type];   /* default if no branch below is active */
+
+#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
+    if(p.Type == 4) {soft = p.StarParticleEffectiveSize;}
+#endif
+
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+    if((1 << p.Type) & (ADAPTIVE_GRAVSOFT_FORALL)) {soft = p.AGS_KernelRadius;}
+#endif
+
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF)
+#ifdef ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT
+    if(p.Type == 0) {soft = DMIN(p.KernelRadius, ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime);}
+#else
+    if(p.Type == 0) {soft = p.KernelRadius;}
+#endif
+#endif
+
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    if(p.Type == 4) {soft = All.ForceSoftening[p.Type] * DMIN(100., DMAX(1., pow(p.Mass * UNIT_MASS_IN_SOLAR / 100., 0.33)));}
+#endif
+
+#if defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+    if((1 << p.Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) {
+        if((p.tidal_tensor_mag_prev > 0) && (All.Time > All.TimeBegin)) {
+            soft = DMIN(1.e2 * All.ForceSoftening[p.Type],
+                        DMAX(All.ForceSoftening[p.Type],
+                             All.ForceSoftening[p.Type] + 1.25 * pow((All.DesNumNgb * All.G * p.Mass / p.tidal_tensor_mag_prev), 1. / 3.)));
+        } else {
+            soft = 100. * All.ForceSoftening[p.Type];
+        }
+    }
+#endif
+
+#ifdef PMGRID
+    if(All.Asmth[0] > 0) {soft = DMIN(soft, 0.5 * All.Asmth[0]);}
+#ifdef PM_PLACEHIGHRESREGION
+    if(pmforce_is_particle_high_res(p.Type, p.Pos)) {soft = DMIN(soft, 0.5 * All.Asmth[1]);}
+#endif
+#endif
+
+    return soft;
+}
 
 #endif /* PM_HIGHRES_REGION_H */

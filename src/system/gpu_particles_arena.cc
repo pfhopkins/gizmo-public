@@ -1214,6 +1214,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
+        trimmed |= gpu_pm_pool_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1314,6 +1315,7 @@ static int trim_device_pools_if_idle(void)
     trimmed |= transport_substep_kick_pool_trim_if_idle();
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= device_cache_drain_any();
     return trimmed;
 }
@@ -1412,6 +1414,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_kick_pool_trim_if_idle();
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
+            (void) gpu_pm_pool_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1433,6 +1436,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) transport_substep_kick_pool_trim_if_idle();
         (void) transport_substep_geom_pool_trim_if_idle();
         (void) gpu_let_install_ring_trim_if_idle();
+        (void) gpu_pm_pool_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }
@@ -2059,7 +2063,7 @@ extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label)
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
+        if(particle_staging_pool_trim_if_idle() || gpu_pm_pool_trim_if_idle())
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }

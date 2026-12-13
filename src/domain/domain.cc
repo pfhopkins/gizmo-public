@@ -4201,6 +4201,7 @@ static void domain_move_particle_slots(const std::vector<int> &dst, const std::v
   const int n_moves = (int) dst.size();
   if(n_moves <= 0) {return;}
   const int on_device = gpu_domain_move_records(dst.data(), src.data(), n_moves, with_cells);
+  if(on_device < 0) {return;}  /* post-launch failure already requested controlled stop; do not replay overwritten slots on host */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_moves))
 #endif

@@ -51,6 +51,15 @@ void reconstruct_timebins(void)
 #endif
     }
 
+    std::vector<GpuTimeBinRec> gpu_recs;
+    int have_gpu_recs = 0;
+    if(gpu_domain_takes(NumPart))
+    {
+        bool recs_ok = true;
+        try {gpu_recs.resize((size_t) NumPart);} catch(const std::bad_alloc &) {recs_ok = false;}
+        if(recs_ok && gpu_domain_timebin_records(NumPart, gpu_recs.data())) {have_gpu_recs = 1;}
+    }
+
 #ifdef _OPENMP
     const int n_thr = (NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
     int par_rebuilt = 0;
@@ -103,7 +112,8 @@ void reconstruct_timebins(void)
             const int i1 = (int)(((long long)(tid + 1) * NumPart) / nth);
             for(int i = i0; i < i1; i++)
             {
-                const int b = P[i].TimeBin;
+                const int b = have_gpu_recs ? (int) gpu_recs[i].timebin : (int) P[i].TimeBin;
+                const int tp = have_gpu_recs ? (int) gpu_recs[i].type : (int) P[i].Type;
                 if(st.count[b] > 0)
                 {
                     PrevInTimeBin[i] = st.last[b];
@@ -117,20 +127,23 @@ void reconstruct_timebins(void)
                     PrevInTimeBin[i] = NextInTimeBin[i] = -1;
                 }
                 st.count[b]++;
-                if(P[i].Type == 0)
+                if(tp == 0)
                 {
                     st.count_gas[b]++;
 #ifdef GALSF
-                    st.sfr[b] += CellP[i].Sfr;
+                    st.sfr[b] += have_gpu_recs ? gpu_recs[i].sfr : (double) CellP[i].Sfr;
 #endif
                 }
 #ifdef SINK_PARTICLES
-                if(P[i].Type == 5)
+                if(tp == 5)
                 {
-                    st.sink_mass[b] += P[i].Sink_Mass;
-                    st.sink_dynmass[b] += P[i].Mass;
-                    st.sink_mdot[b] += P[i].Sink_Mdot;
-                    st.sink_medd[b] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                    const double sm  = have_gpu_recs ? gpu_recs[i].sink_mass    : (double) P[i].Sink_Mass;
+                    const double sdm = have_gpu_recs ? gpu_recs[i].sink_dynmass : (double) P[i].Mass;
+                    const double smd = have_gpu_recs ? gpu_recs[i].sink_mdot    : (double) P[i].Sink_Mdot;
+                    st.sink_mass[b]    += sm;
+                    st.sink_dynmass[b] += sdm;
+                    st.sink_mdot[b]    += smd;
+                    st.sink_medd[b]    += smd / sm;
                 }
 #endif
             }
@@ -174,7 +187,8 @@ void reconstruct_timebins(void)
     {
         for(int i = 0; i < NumPart; i++)
         {
-            bin = P[i].TimeBin;
+            bin = have_gpu_recs ? (int) gpu_recs[i].timebin : (int) P[i].TimeBin;
+            const int tp = have_gpu_recs ? (int) gpu_recs[i].type : (int) P[i].Type;
             
             if(TimeBinCount[bin] > 0)
             {
@@ -189,26 +203,46 @@ void reconstruct_timebins(void)
                 PrevInTimeBin[i] = NextInTimeBin[i] = -1;
             }
             TimeBinCount[bin]++;
-            if(P[i].Type == 0)
+            if(tp == 0)
                 TimeBinCountGas[bin]++;
             
 #ifdef GALSF
-            if(P[i].Type == 0)
-                TimeBinSfr[bin] += CellP[i].Sfr;
+            if(tp == 0)
+                TimeBinSfr[bin] += have_gpu_recs ? gpu_recs[i].sfr : (double) CellP[i].Sfr;
 #endif
 #ifdef SINK_PARTICLES
-            if(P[i].Type == 5)
+            if(tp == 5)
             {
-                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                const double sm  = have_gpu_recs ? gpu_recs[i].sink_mass    : (double) P[i].Sink_Mass;
+                const double sdm = have_gpu_recs ? gpu_recs[i].sink_dynmass : (double) P[i].Mass;
+                const double smd = have_gpu_recs ? gpu_recs[i].sink_mdot    : (double) P[i].Sink_Mdot;
+                TimeBin_Sink_mass[bin]          += sm;
+                TimeBin_Sink_dynamicalmass[bin] += sdm;
+                TimeBin_Sink_Mdot[bin]          += smd;
+                TimeBin_Sink_Medd[bin]          += smd / sm;
             }
 #endif
         }
     }
     
-    make_list_of_active_particles();
+    if(have_gpu_recs)
+    {
+        ActiveParticleList.clear();
+        for(int n = 0; n < TIMEBINS; n++)
+        {
+            if(TimeBinActive[n])
+            {
+                for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i])
+                {
+                    if(gpu_recs[i].mass_pos) {ActiveParticleList.push_back(i);}
+                }
+            }
+        }
+    }
+    else
+    {
+        make_list_of_active_particles();
+    }
     
     NumForceUpdate = 0;
     for (int i : ActiveParticleList)
