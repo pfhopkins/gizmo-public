@@ -743,6 +743,11 @@ KOKKOS_INLINE_FUNCTION GpuHmaxParticle hmax_particle(int i, const particle_data 
             particle_radius_drifts_with_divergence_P(i, pp)};
 }
 
+struct ActiveBins {
+    uint64_t mask;
+    KOKKOS_INLINE_FUNCTION bool operator[](int bin) const {return (mask >> bin) & 1u;}
+};
+
 } // namespace
 
 #define GIZMO_TIMESTEP_ASSIGN_DEVICE
@@ -775,10 +780,7 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
     const int *indices = static_cast<const int *>(active.get());
     auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
-    struct ActiveBins {
-        uint64_t mask;
-        KOKKOS_INLINE_FUNCTION bool operator[](int bin) const {return (mask >> bin) & 1u;}
-    } active_bins{0};
+    ActiveBins active_bins{0};
     for(int bin = 0; bin < TIMEBINS; ++bin) {
         if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
     }

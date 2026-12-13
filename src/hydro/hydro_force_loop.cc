@@ -1034,12 +1034,20 @@ int hydro_force_final_gpu(void)
 #if defined(COSMIC_RAY_FLUID)
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-            double streamfac = fabs(CR_get_streaming_loss_rate_coefficient(i, k, kp, kc));
-            kc[i].DtInternalEnergy += kc[i].CosmicRayEnergyPred[k] * streamfac / kp[i].Mass;
+            double raw_streamfac = CR_get_streaming_loss_rate_coefficient(i, k, kp, kc);
+            if(!isfinite(raw_streamfac)) { raw_streamfac = 0.; }
+            /* Only positive streaming losses heat gas; negative values represent CR reacceleration and must not also heat gas.
+               Saturate the linear rate to match exponential CR depletion (-expm1(-rate*dt)/dt) so gas heating never exceeds Ecr. */
+            double streamfac = DMAX(0.0, raw_streamfac);
+            double heat_rate = streamfac;
+            if(dt > 0. && streamfac * dt > 1.e-6) { heat_rate = -expm1(-DMIN(streamfac * dt, 60.)) / dt; }
+            kc[i].DtInternalEnergy += kc[i].CosmicRayEnergyPred[k] * heat_rate / kp[i].Mass;
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-            kc[i].DtCosmicRayEnergy[k] -= cosmicrayfluid_rsol_corrfac(k) * kc[i].CosmicRayEnergyPred[k] * streamfac;
+            double cr_loss_rate = cosmicrayfluid_rsol_corrfac(k) * streamfac;
+            if(dt > 0. && cr_loss_rate * dt > 1.e-6) { cr_loss_rate = -expm1(-DMIN(cr_loss_rate * dt, 60.)) / dt; }
+            kc[i].DtCosmicRayEnergy[k] -= kc[i].CosmicRayEnergyPred[k] * cr_loss_rate;
 #ifdef TRANSPORT_SUBCYCLE
-            kc[i].DtCosmicRayEnergy_StreamingLoss[k] = -cosmicrayfluid_rsol_corrfac(k) * kc[i].CosmicRayEnergyPred[k] * streamfac;
+            kc[i].DtCosmicRayEnergy_StreamingLoss[k] = -kc[i].CosmicRayEnergyPred[k] * cr_loss_rate;
 #endif
 #endif
         }
@@ -1055,7 +1063,7 @@ int hydro_force_final_gpu(void)
                     const int target_for_cr_betagamma = -1;
                     double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, kc);
                     double e0_cr = kc[i].CosmicRayEnergyPred[k] * vol_i, p0_cr = (GAMMA_COSMICRAY(k) - 1.) * e0_cr;
-                    double vA_k = vA_eff * return_CRbin_nuplusminus_asymmetry(i, k, kc);
+                    double vA_k = DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k)) * return_CRbin_nuplusminus_asymmetry(i, k, kc);
                     double beta_fac = return_CRbin_beta_factor(target_for_cr_betagamma, k, kc);
                     Vec3<double> gradpcr = kc[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv / All.cf_atime);
                     double grad_P_dot_B = dot(bhat, gradpcr), F_dot_B = dot(bhat, kc[i].CosmicRayFluxPred[k]) * vol_i;
