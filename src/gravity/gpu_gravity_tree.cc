@@ -722,7 +722,6 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_force_drift_release();
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
-    gpu_let_pack_release();
 }
 
 extern "C" void gpu_gravity_tree_retire(void)

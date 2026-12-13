@@ -1,7 +1,6 @@
 /* gpu_let_pack.h
  *
- * GPU-native Locally Essential Tree (LET) cover classification (Wave 1) and
- * 2-pass deterministic pack / closed-form relabel / direct wire encode (Wave 2).
+ * GPU-native Locally Essential Tree (LET) cover classification.
  *
  * Host-safe header: contains no Kokkos headers so host-only TUs (let_pack.cc)
  * can include it directly.  Device-callable helpers carry a guarded
@@ -82,27 +81,11 @@ struct GpuLetOrphanRaw {
     double disp;
 };
 
-/* Tallies and diagnostics returned by Wave 2 gpu_let_pack_all_destinations(),
- * matching the per-worker fields reduced in host let_run_exchange(). */
-struct GpuLetPackStats {
-    long long leaves_plain;
-    long long leaves_rt;
-    long long leaves_compact;
-    long long leaves_full;
-    long long malformed_singleton;
-    int       malformed_singleton_first;
-    int       kicked_records_first;
-    long long kicked_records;
-    long long wire_peak_bytes;
-    long long wire_live_bytes;
-    long long wire_failed_bytes;
-};
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Wave 1: Compute local LETPerRankPayload, rule-1 LETClusterWire array, and compact
+/* Compute local LETPerRankPayload, rule-1 LETClusterWire array, and compact
  * raw drift-orphan records on the GPU.
  *
  * Returns:
@@ -120,71 +103,6 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   int *orphans_n_out,
                                   long long *unbucketable_out,
                                   long long *unbucketable_first_id_out);
-
-/* Wave 3 split Pass 1 / Pass 2 API:
- *   1. gpu_let_pack_pass1_prepare() runs Pass 1 (wire-kind pre-pass, bucket aggregate,
- *      cover essentiality, heavy-topleaf split, deterministic Pass-1 count + chain validation,
- *      exact prefix scan & subtree headers) with ZERO host payload allocation and ZERO D2H
- *      payload copy, retaining the compact Pass-2 device plan (~30-50 MB HBM) across the
- *      count Alltoall and foreign storage growth.
- *   2. gpu_let_pack_encode_window_device() runs Pass 2 on demand for a batch of XOR-window
- *      peers directly into a caller-provided contiguous DeviceSpace send buffer (zero D2H!),
- *      laying out each peer as [kinds | payload | zero-pad] (send_units[peer]*64 bytes).
- *   3. gpu_let_pack_materialize_host_from_plan() encodes all peers from the live plan into
- *      host malloc'd send_kinds_per_rank / send_per_rank (used for LET_GPU_VERIFY_BITWISE
- *      Wave 2 check and rare asymmetric host-exchange fallback).
- *   4. gpu_let_pack_release_plan() releases all retained Pass-2 plan device buffers (must be
- *      called before gpu_topology_build_release_leaf_chain() / tree free). */
-int gpu_let_pack_pass1_prepare(const struct LETCoverNode *cover_nodes,
-                               const int *cover_off,
-                               const int *cover_max_depth,
-                               const unsigned char *dest_has_cover,
-                               const int *own_topleaves, int n_own,
-                               double rcut, double rcut2, int is_first_step,
-                               size_t *send_payload_bytes,
-                               int *send_count,
-                               int *send_units,
-                               struct LETSubtreeHeader **send_hdr_per_rank,
-                               int *send_hdr_count,
-                               struct GpuLetPackStats *stats_out,
-                               const char **decline_reason_out);
-
-int gpu_let_pack_plan_active(void);
-
-int gpu_let_pack_encode_window_device(const int *peers,
-                                      const size_t *peer_byte_off,
-                                      int n_peers,
-                                      unsigned char *d_send_buf,
-                                      size_t send_buf_cap);
-
-int gpu_let_pack_materialize_host_from_plan(unsigned char **send_per_rank,
-                                            unsigned char **send_kinds_per_rank,
-                                            const size_t *send_payload_bytes,
-                                            const int *send_count,
-                                            struct GpuLetPackStats *stats_out);
-
-void gpu_let_pack_release_plan(void);
-
-/* Convenience wrapper calling pass1_prepare + materialize_host_from_plan + release_plan. */
-int gpu_let_pack_all_destinations(const struct LETCoverNode *cover_nodes,
-                                  const int *cover_off,
-                                  const int *cover_max_depth,
-                                  const unsigned char *dest_has_cover,
-                                  const int *own_topleaves, int n_own,
-                                  double rcut, double rcut2, int is_first_step,
-                                  unsigned char **send_per_rank,
-                                  unsigned char **send_kinds_per_rank,
-                                  size_t *send_payload_bytes,
-                                  int *send_count,
-                                  int *send_units,
-                                  struct LETSubtreeHeader **send_hdr_per_rank,
-                                  int *send_hdr_count,
-                                  struct GpuLetPackStats *stats_out);
-
-/* Release any persistent GPU LET pack scratch buffers.  Called from
- * gpu_gravity_tree_release() (before tree free and before Kokkos::finalize()).
- * Idempotent. */
-void gpu_let_pack_release(void);
 
 #ifdef __cplusplus
 }
