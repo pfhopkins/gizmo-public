@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -25,10 +28,28 @@
 #include "myfftw3.h"
 
 
+#if defined(_OPENMP) && defined(GIZMO_FFTW_THREADS)
+/*! Run FFTW's parallel loops on this rank's OpenMP team: threads FFTW spawns itself inherit the
+ *  creator's CPU affinity (one core under OMP_PROC_BIND=close / OMP_PLACES=cores). */
+static void long_range_fftw_parallel_loop(void *(*work)(char *), char *jobdata, size_t elsize, int njobs, void *data)
+{
+  (void) data;
+#pragma omp parallel for schedule(static)
+  for(int i = 0; i < njobs; i++) {work(jobdata + elsize * (size_t) i);}
+}
+#endif
+
 /*! Driver routine to call initializiation of periodic or/and non-periodic FFT routines. */
 void long_range_init(void)
 {
+#if defined(_OPENMP) && defined(GIZMO_FFTW_THREADS)
+  fftw_init_threads();   /* must precede fftw_mpi_init */
+  fftw_threads_set_callback(long_range_fftw_parallel_loop, NULL);
+#endif
   fftw_mpi_init();
+#if defined(_OPENMP) && defined(GIZMO_FFTW_THREADS)
+  fftw_plan_with_nthreads(omp_get_max_threads());
+#endif
 #ifdef BOX_PERIODIC
   pm_init_periodic();
 #ifdef PM_PLACEHIGHRESREGION
@@ -89,6 +110,9 @@ void long_range_force(void)
 
     if(!gpu_pm_reset_fields())
       {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
+#endif
         for(i = 0; i < NumPart; i++)
           {
             P[i].GravPM = {};

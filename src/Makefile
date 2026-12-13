@@ -761,6 +761,8 @@ FC       =  mpif90
 OPTIMIZE = -O2 -tp neoverse-v2 -Wall   # no -g: with it nvc++ takes ~455 s instead of ~86 s on gpu_neighbor_list.cc alone (measured)
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
+OPT     += -DGIZMO_FFTW_THREADS
+FFTW_THREADS_LIB = yes
 endif
 HORIZON_KOKKOS_CUDA_DIR ?= $(HOME)/apps/kokkos/4.7.01-cuda-omp-gb200
 KOKKOS_PATH     = $(HORIZON_KOKKOS_CUDA_DIR)
@@ -841,6 +843,8 @@ FC       =  mpif90
 OPTIMIZE = -O2 -tp neoverse-v2 -Wall   # no -g: with it nvc++ takes ~455 s instead of ~86 s on gpu_neighbor_list.cc alone (measured)
 ## the Kokkos OpenMP backend needs OpenMP whatever the Config says
 OPTIMIZE += -fopenmp
+OPT     += -DGIZMO_FFTW_THREADS
+FFTW_THREADS_LIB = yes
 HORIZON_KOKKOS_OMP_DIR ?= $(HOME)/apps/kokkos/4.7.01-omp
 KOKKOS_PATH     = $(HORIZON_KOKKOS_OMP_DIR)
 KOKKOS_CPPFLAGS = -I$(HORIZON_KOKKOS_OMP_DIR)/include
@@ -1429,9 +1433,17 @@ endif
 FFTW_LIBNAMES = # default to 'off'
 ifdef fftw_on_key
 ifeq (DOUBLEPRECISION_FFTW,$(findstring DOUBLEPRECISION_FFTW,$(CONFIGVARS)))  # test for double precision libraries
+ifdef FFTW_THREADS_LIB
+  FFTW_LIBNAMES = -lfftw3_mpi -lfftw3_threads -lfftw3 # double-precision threaded MPI libraries
+else
   FFTW_LIBNAMES = -lfftw3_mpi -lfftw3 # double-precision libraries
+endif
+else
+ifdef FFTW_THREADS_LIB
+  FFTW_LIBNAMES = -lfftw3f_mpi -lfftw3f_threads -lfftw3f # single-precision threaded MPI libraries
 else
   FFTW_LIBNAMES = -lfftw3f_mpi -lfftw3f # single-precision libraries
+endif
 endif
 endif
 

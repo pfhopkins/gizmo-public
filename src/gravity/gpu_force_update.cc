@@ -881,7 +881,7 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
         Kokkos::parallel_scan("gpu_rt_source_candidates", Kokkos::RangePolicy<>(0, count),
             KOKKOS_LAMBDA(int j, int &offset, bool final) {
                 const int i = indices[j];
-                if(!((RT_SOURCES) & (1 << pp[i].Type))) {return;}
+                if(pp[i].Type == 0 || !((RT_SOURCES) & (1 << pp[i].Type))) {return;}
                 if(pp[i].NumNgb <= 0 || pp[i].KernelRadius <= 0 || pp[i].Mass <= 0 ||
                    pp[i].KernelSum_Around_RT_Source <= 0 || !isfinite(pp[i].Mass)) {return;}
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP

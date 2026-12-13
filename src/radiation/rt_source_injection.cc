@@ -4,6 +4,9 @@
 #include <string.h>
 #include <math.h>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
@@ -45,6 +48,8 @@
 int rt_sourceinjection_active_check(int i);
 int rt_sourceinjection_active_check(int i)
 {
+    if(P[i].Type == 0) return 0; /* gas self-emission is handled per-cell in preloop; fill_local zeroes Luminosity for Type 0 */
+    if(!((1 << P[i].Type) & (RT_SOURCES))) return 0;
     if(P[i].NumNgb <= 0) return 0;
     if(P[i].KernelRadius <= 0) return 0;
     if(P[i].Mass <= 0) return 0;
@@ -70,7 +75,12 @@ void rt_source_injection_initial_operations_preloop(void)
     if(!(RT_SOURCES & 1)) return; // gas cells have no explicit source terms and discrete injection does not write Rad_Je: nothing to do
 #endif
 
-    for(int j : ActiveParticleList) {
+    const int n_act = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act))
+#endif
+    for(int aa = 0; aa < n_act; aa++) {
+        const int j = ActiveParticleList[aa];
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
         if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[j].Type)) {
             for(int k=0;k<N_RT_FREQ_BINS;k++) P[j].CBE_Rad_Je[k]=0;
@@ -174,9 +184,38 @@ void rt_source_injection(void)
     std::vector<RtSrcLocalIn> host_locals;
     int any_local_sink = 0;
     std::vector<int> candidates;
-    const auto &source_candidates = gpu_rt_source_candidates(candidates) ? candidates : ActiveParticleList;
+    bool have_candidates = gpu_rt_source_candidates(candidates);
+    bool candidates_prechecked = false;
+#ifdef _OPENMP
+    if (!have_candidates) {
+        const int n_act = (int) ActiveParticleList.size();
+        if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
+            const int nthr = omp_get_max_threads();
+            std::vector<std::vector<int>> thr_hits((size_t) nthr);
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                auto &hits = thr_hits[(size_t) tid];
+#pragma omp for schedule(static) nowait
+                for (int aa = 0; aa < n_act; aa++) {
+                    const int i = ActiveParticleList[aa];
+                    if (rt_sourceinjection_active_check(i)) { hits.push_back(i); }
+                }
+            }
+            size_t total_hits = 0;
+            for (const auto &v : thr_hits) { total_hits += v.size(); }
+            candidates.reserve(total_hits);
+            for (const auto &v : thr_hits) {
+                candidates.insert(candidates.end(), v.begin(), v.end());
+            }
+            have_candidates = true;
+            candidates_prechecked = true;
+        }
+    }
+#endif
+    const auto &source_candidates = have_candidates ? candidates : ActiveParticleList;
     for (int i : source_candidates) {
-        if (!rt_sourceinjection_active_check(i)) continue;
+        if (!candidates_prechecked && !rt_sourceinjection_active_check(i)) continue;
         RtSrcLocalIn loc;
         rt_source_injection_fill_local(i, P, CellP, &loc);
         if (P[i].Type == 5) { any_local_sink = 1; }
