@@ -369,12 +369,20 @@ void hydro_final_operations_and_cleanup(void)
                 (note this is important; otherwise build up CR 'traps' where the gas piles up and cools but is entirely supported by CRs in outer disks) */
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) // handled in separate solver if explicitly evolving the relevant wave families
             for(k=0;k<N_CR_PARTICLE_BINS;k++) {
-                double streamfac = fabs(CR_get_streaming_loss_rate_coefficient(i,k, P, CellP));
-                CellP[i].DtInternalEnergy += CellP[i].CosmicRayEnergyPred[k] * streamfac / P[i].Mass; // make sure to divide by mass here to get the correct units since DtInternalEnergy has been converted to specific energy units (while CR energies are absolute)
+                double raw_streamfac = CR_get_streaming_loss_rate_coefficient(i, k, P, CellP);
+                if(!isfinite(raw_streamfac)) {raw_streamfac = 0.;}
+                /* Only positive streaming losses heat gas; negative values represent CR reacceleration and must not also heat gas.
+                   Saturate the linear rate to match exponential CR depletion (-expm1(-rate*dt)/dt) so gas heating never exceeds Ecr. */
+                double streamfac = DMAX(0.0, raw_streamfac);
+                double heat_rate = streamfac;
+                if(dt > 0. && streamfac * dt > 1.e-6) {heat_rate = -expm1(-DMIN(streamfac * dt, 60.)) / dt;}
+                CellP[i].DtInternalEnergy += CellP[i].CosmicRayEnergyPred[k] * heat_rate / P[i].Mass; // make sure to divide by mass here to get the correct units since DtInternalEnergy has been converted to specific energy units (while CR energies are absolute)
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[i].DtCosmicRayEnergy[k] -= cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // in the multi-bin formalism, save this operation for the CR cooling ops since can involve bin-to-bin transfer of energy
+                double cr_loss_rate = cosmicrayfluid_rsol_corrfac(k) * streamfac;
+                if(dt > 0. && cr_loss_rate * dt > 1.e-6) {cr_loss_rate = -expm1(-DMIN(cr_loss_rate * dt, 60.)) / dt;}
+                CellP[i].DtCosmicRayEnergy[k] -= CellP[i].CosmicRayEnergyPred[k] * cr_loss_rate; // in the multi-bin formalism, save this operation for the CR cooling ops since can involve bin-to-bin transfer of energy
 #ifdef TRANSPORT_SUBCYCLE
-                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = -cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // the sub-steps recompute the transport part of DtCosmicRayEnergy and add this back
+                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = -CellP[i].CosmicRayEnergyPred[k] * cr_loss_rate; // the sub-steps recompute the transport part of DtCosmicRayEnergy and add this back
 #endif
 #endif
             }
@@ -388,7 +396,7 @@ void hydro_final_operations_and_cleanup(void)
                 int target_for_cr_betagamma = i; // if this = -1, use the gamma factor at the bin-center for evaluating this, if this = i, use the mean gamma of the bin, weighted by the CR energy -- won't give exactly the same result here
                 target_for_cr_betagamma = -1; // the correction terms depend on these being evaluated at their bin-centered locations
                 double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k, CellP);
-                double grad_P_dot_B=0, F_dot_B=0, e0_cr=CellP[i].CosmicRayEnergyPred[k]*vol_i, p0_cr=(GAMMA_COSMICRAY(k)-1.)*e0_cr, vA_k=vA_eff*return_CRbin_nuplusminus_asymmetry(i, k, CellP), beta_fac=return_CRbin_beta_factor(target_for_cr_betagamma,k,CellP);
+                double grad_P_dot_B=0, F_dot_B=0, e0_cr=CellP[i].CosmicRayEnergyPred[k]*vol_i, p0_cr=(GAMMA_COSMICRAY(k)-1.)*e0_cr, vA_k=DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k))*return_CRbin_nuplusminus_asymmetry(i, k, CellP), beta_fac=return_CRbin_beta_factor(target_for_cr_betagamma,k,CellP);
                 Vec3<double> gradpcr = CellP[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv/All.cf_atime);
                 grad_P_dot_B = dot(bhat, gradpcr); F_dot_B = dot(bhat, CellP[i].CosmicRayFluxPred[k]) * vol_i;
                 if(F_dot_B < 0) {vA_k *= -1;} // needs to have appropriately-matched signage below //

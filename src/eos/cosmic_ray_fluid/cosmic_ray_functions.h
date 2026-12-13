@@ -201,29 +201,41 @@ KOKKOS_INLINE_FUNCTION double return_cosmic_ray_anisotropic_closure_function_thr
 KOKKOS_INLINE_FUNCTION double Get_Gas_ion_Alfven_speed_i(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if !defined(MAGNETIC)
+    (void)pp;
     return cell[i].thermal_soundspeed(); // if no B-fields, just assume Alfven speed equal to thermal sound speed
-#endif
+#else
     double vA = cell[i].Alfven_speed(); // normal ideal-MHD Alfven speed
     double f_ion = Get_Gas_Ionized_Fraction(i, pp, cell);
     double mu_eff_ion = 1. + (24.305 - 1.)/(1. + pow(f_ion/1.e-3,2)); // -very- crude approximation to transition to heavy-ion dominance at very low ion fractions
     vA /= sqrt(1.e-15 + mu_eff_ion * f_ion); // Alfven speed of interest is that of the ions alone, not the ideal MHD Alfven speed [corrected for weight with crude approximation above - note that in grain-charge dominated regime, this becomes deeply ambiguous] //
-    return vA;
+    /* Cold-MHD relativistic Alfven-speed cap vA / sqrt(1 + (vA/c)^2) < c: prevents superluminal wave speeds at extreme low f_ion or low density. */
+    const double vA_over_c = vA / C_LIGHT_CODE;
+    vA /= sqrt(1. + vA_over_c * vA_over_c);
+    return isfinite(vA) ? vA : 0.;
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION double CR_get_streaming_loss_rate_coeff_cached(int target, int k_CRegy, double vA, double three_chi, struct particle_data *pp, struct gas_cell_data *cell)
 {
     (void)pp;
-    double streamfac = 0;
-    if(cell[target].CosmicRayEnergy[k_CRegy] <= MIN_REAL_NUMBER) {return 0;}
+    if(cell[target].CosmicRayEnergy[k_CRegy] <= MIN_REAL_NUMBER) {return 0.;}
+    /* Guard zero/non-finite diffusivity (e.g. uninitialized pass, kappa->inf limit, or model<0): matches hydro_toplevel.cc convention. */
+    const double kappa = fabs(cell[target].CosmicRayDiffusionCoeff[k_CRegy]);
+    if(!(kappa > MIN_REAL_NUMBER) || !isfinite(kappa)) {return 0.;}
+    /* Cap the effective wave speed entering streaming/reacceleration at this bin's M1 reduced speed of light:
+       transport fluxes are speed-limited to c_red, so vA > c_red cannot be balanced by streaming and otherwise
+       drives an unphysical -(vA_ion^2 / 3*kappa) reacceleration explosion in cold neutral gas or hot magnetized CGM. */
+    const double vA_eff = DMIN(DMAX(vA, 0.), CRFLUID_REDUCED_C_CODE(k_CRegy));
+    if(!(vA_eff > 0.) || !isfinite(vA_eff)) {return 0.;}
     double v_flux_eff = cell[target].CosmicRayFluxPred[k_CRegy].norm_sq(); // need magnitude of flux vector
-    if(v_flux_eff > 0) {v_flux_eff = sqrt(v_flux_eff) / (MIN_REAL_NUMBER + cell[target].CosmicRayEnergyPred[k_CRegy]);} else {v_flux_eff = 0;} // effective speed of CRs = |F|/E
+    if(v_flux_eff > 0.) {v_flux_eff = sqrt(v_flux_eff) / (MIN_REAL_NUMBER + cell[target].CosmicRayEnergyPred[k_CRegy]);} else {v_flux_eff = 0.;} // effective speed of CRs = |F|/E
     const double R_GV = return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell);
     double beta_fac = 0.0, gamma_0 = 1.0;
     return_CRbin_beta_gamma_ke_at_rigidity(target, k_CRegy, R_GV, &beta_fac, &gamma_0, nullptr);
     double gamma_fac = gamma_0 / (gamma_0 - 1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
     if(beta_fac < 0.1) {gamma_fac = 2. / (beta_fac * beta_fac) - 0.5 - 0.125 * beta_fac * beta_fac;} // avoid accidental nan
-    streamfac = (vA * (beta_fac * beta_fac) / fabs(3. * cell[target].CosmicRayDiffusionCoeff[k_CRegy])) * ((gamma_fac) * return_CRbin_nuplusminus_asymmetry(target, k_CRegy, cell) * v_flux_eff / cosmicrayfluid_rsol_corrfac(k_CRegy) - (3. * (GAMMA_COSMICRAY(k_CRegy) - 1.) + (gamma_fac)) * vA * (2. / 3.) * three_chi);
-    return streamfac;
+    const double streamfac = (vA_eff * (beta_fac * beta_fac) / (3. * kappa)) * ((gamma_fac) * return_CRbin_nuplusminus_asymmetry(target, k_CRegy, cell) * v_flux_eff / cosmicrayfluid_rsol_corrfac(k_CRegy) - (3. * (GAMMA_COSMICRAY(k_CRegy) - 1.) + (gamma_fac)) * vA_eff * (2. / 3.) * three_chi);
+    return isfinite(streamfac) ? streamfac : 0.;
 }
 
 KOKKOS_INLINE_FUNCTION double CR_get_streaming_loss_rate_coefficient(int target, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell)
@@ -601,10 +613,11 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     bbGv = dot(bhat, cell[target].Gradients.Velocity.matvec(bhat)) * All.cf_a2inv / UNIT_TIME_IN_CGS; // bhat bhat : grad u -> needed to obtain double-dot-product appropriately
     bbGv = DMAX(-0.9/dtime_cgs, DMIN(0.9/dtime_cgs , bbGv)); // our timestep limiter should ensure this, but problem is it responds to the -previous- timestep, so we need to impose an additional check here to prevent a numerical divergence when/if the gradients are inaccurate
 #endif
-    double adiabatic_min = -0.5*pp[target].Mass*DMAX(DMIN(cell[target].InternalEnergyPred,cell[target].InternalEnergy)-All.MinEgySpec,0.) / (Ucr_tot*dtime_cgs + MIN_REAL_NUMBER); if(adiabatic_coeff_divv < adiabatic_min) {adiabatic_coeff_divv = adiabatic_min;} // limit adiabatic -gains- of CRs (careful about sign convention here, negative means gain!) as this leads to too-large thermal losses, prevented by limiters in our step computing the exchange between CRs and gas in adiabatic calc above //
+    const double E_therm_avail = pp[target].Mass * DMAX(DMIN(cell[target].InternalEnergyPred, cell[target].InternalEnergy) - All.MinEgySpec, 0.);
+    double adiabatic_min = -0.5 * E_therm_avail / (Ucr_tot*dtime_cgs + MIN_REAL_NUMBER); if(adiabatic_coeff_divv < adiabatic_min) {adiabatic_coeff_divv = adiabatic_min;} // limit adiabatic -gains- of CRs (careful about sign convention here, negative means gain!) as this leads to too-large thermal losses, prevented by limiters in our step computing the exchange between CRs and gas in adiabatic calc above //
     adiabatic_coeff_divv = DMAX(-0.9/dtime_cgs, DMIN(0.9/dtime_cgs , adiabatic_coeff_divv)); // our timestep limiter should ensure this, but problem is it responds to the -previous- timestep, so we need to impose an additional check here to prevent a numerical divergence when/if the gradients are inaccurate
 
-    double Ucr_i[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS], x_m[N_CR_PARTICLE_BINS], x_p[N_CR_PARTICLE_BINS], R0[N_CR_PARTICLE_BINS], E_GeV[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS], streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], M1SpeedCorrFac[N_CR_PARTICLE_BINS]={1}; int NR_key[N_CR_PARTICLE_BINS];
+    double Ucr_i[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS], x_m[N_CR_PARTICLE_BINS], x_p[N_CR_PARTICLE_BINS], R0[N_CR_PARTICLE_BINS], E_GeV[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS], streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], mult_coeff[N_CR_PARTICLE_BINS], M1SpeedCorrFac[N_CR_PARTICLE_BINS]={1}; int NR_key[N_CR_PARTICLE_BINS];
     double hadronic_coeff = 6.37e-16 * nHcgs; // coefficient for hadronic/catastrophic interactions: dEtot/dt = -(coeff) * Etot, or dPtot/dt = -(coeff) * Ptot (since all p effected are in rel limit, and works by deleting N not by lowering individual E. Mannheim & Schlickeiser 1994
     double coulomb_coeff = 3.09e-16 * nHcgs * ((n_elec + 0.57*(1.-f_ion))*HYDROGEN_MASSFRAC); // default Coulomb+ionization (the two scale nearly-identically) normalization divided by GeV, b/c we need to divide the energy per CR. needs to be multiplied by ((Z*Z)/(beta*E_GeV)). Mannheim & Schlickeiser 1994
     double brems_coeff_0 = 1.39e-16  * n_elec * nHcgs; // coefficient for Bremsstrahlung [following Blumenthal & Gould, 1970]: dEkin/dt=4*alpha_finestruct*r_classical_elec^2*c * SUM[n_Z,ion * Z * (Z+1) * (ln[2*gamma_elec]-1/3) * E_kin . this needs to be multiplied by [DMAX(log(2.*gamma)-0.33,0)]; becomes dE/dt = -(coeff) * E, or dP/dt = -(coeff) * P [since all e- in rel limit].
@@ -612,10 +625,11 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     double e_ion_coeff = 3.60e-16 * nHcgs * (1.-f_ion), e_coulomb_coeff = 6.40e-16 * nHcgs * n_elec; // electron coulomb + ionization terms - note very similar to proton ionization (slightly different normalization b/c of log terms, and always in relativistic limit. see e.g. Ginzburg and Syrovatskii, 1964; Gould and Burbidge, 1965, Ramaty and Lingenfelter, 1966. note coulomb coeff has a very weak ~0.01*log[E_cr] scaling, but this scaling is basically offset entirely by the beta-dependence of the scaling at energies of interest, and is very weak, so we ignore it. e.g. Gould 72: Edot = (3/2)*sigma_T*ne*me*c^3/(beta^2) * (log[me*c^2*beta*sqrt[gamma-1]/(hbar*sqrt(4pi*e^2*ne/me))] + log[2]*(beta^2 / 2 + 1/gamma) + 1/2 + (gamma-1)^2/(16*gamma^2)
 
     double dt_min=dtime_cgs, dt_min_e=dt_min, dt_min_p=dt_min, dt_tmp, CourFac=0.4; // courant-like factor for use in subcycling here //
-    int sign_flip_adiabatic_terms = 0, sign_key_for_adiabatic_loop = 1; // key that tells us if the adiabatic+brems+streaming terms have a strong sign flip, in which case we need to do 2 loops instead of 1
+    int sign_flip_adiabatic_terms = 0, sign_key_for_adiabatic_loop = 1; // key that tells us if the combined multiplicative terms have both gain and loss bins, requiring 2 directional passes
     double min_R_e=MAX_REAL_NUMBER, min_R_p=MAX_REAL_NUMBER, max_R_e=MIN_REAL_NUMBER, max_R_p=MIN_REAL_NUMBER; // record the minimum/max bin for e and p, for use in timestepping and limiting below (need to know if we're in the smallest bin)
     const double vA_ion_stream = Get_Gas_ion_Alfven_speed_i(target, pp, cell);
     double ln_E_GeV[N_CR_PARTICLE_BINS];
+    double stream_gain_req = 0.;
     for(k=0;k<N_CR_PARTICLE_BINS;k++) /* initialize a bunch of variables for the different bins that we'll refer to below */
     {
         Ucr_i[k] = Ucr[k]; // save initial energy for reference at the end of this loop
@@ -640,14 +654,44 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             brems_coeff[k] = 0;
         }
         streaming_coeff[k] = CR_get_streaming_loss_rate_coeff_cached(target, k, vA_ion_stream, three_chi, pp, cell) / UNIT_TIME_IN_CGS;
+        if(!isfinite(streaming_coeff[k])) {streaming_coeff[k] = 0.;}
+        /* Apply per-bin exponential stability cap before summing aggregate energy demand so a tiny-energy bin with huge raw rate cannot starve other bins. */
+        const double stream_min_k = (NR_key[k] ? -0.45 : -0.9) / dtime_cgs;
+        if(streaming_coeff[k] < stream_min_k) {streaming_coeff[k] = stream_min_k;}
 
         M1SpeedCorrFac[k] = evaluate_cr_transport_reductionfactor(target, k, 1, cell); /* implement PFH correction term, similar to RHD with RSOL, to account for RSOL in residence time for attenuation */
 
+        if(streaming_coeff[k] < 0. && Ucr[k] > 0.) {
+            const double p_kin = NR_key[k] ? 2. : 1.;
+            stream_gain_req += (-streaming_coeff[k] * p_kin * M1SpeedCorrFac[k] * dtime_cgs) * Ucr[k];
+        }
+    }
+
+    /* Aggregate energy-budget limiter for negative (reacceleration) streaming_coeff across all bins:
+       adiabatic gains already claim at most 0.5*E_therm_avail, so allocate at most 0.25*E_therm_avail
+       in aggregate to CR reacceleration (scaling <= 1 preserves the per-bin cap above). */
+    if(stream_gain_req > 0.) {
+        const double E_stream_budget = 0.25 * E_therm_avail;
+        if(stream_gain_req > E_stream_budget) {
+            const double scale = (E_stream_budget > 0.) ? (E_stream_budget / stream_gain_req) : 0.;
+            for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+                if(streaming_coeff[k] < 0.) {streaming_coeff[k] *= scale;}
+            }
+        }
+    }
+
+    int has_neg_mult = 0, has_pos_mult = 0;
+    for(k=0;k<N_CR_PARTICLE_BINS;k++)
+    {
+        double mc = adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k];
+        /* Bound combined single-step exponential growth factor exp(-p_kin * mc * M1SpeedCorrFac * dtime_cgs) <= exp(1.5). */
+        const double mult_min_k = (NR_key[k] ? -0.75 : -1.5) / dtime_cgs;
+        if(mc < mult_min_k) {mc = mult_min_k;}
+        mult_coeff[k] = mc;
+        if(mc < 0.) {has_neg_mult = 1;} else if(mc > 0.) {has_pos_mult = 1;}
+
         // calculate the timestep limit from all possible bins, maximum step. note no constraint from hadronic here b/c cannot 'cross the bin'
-        bin_centered_rate_coeff[k] = 0;
-        double adiab_brem_coeff = adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k]; bin_centered_rate_coeff[k]+=adiab_brem_coeff; // do constraint from adiabatic + Bremsstrahlung
-        if(adiab_brem_coeff < 0) {sign_key_for_adiabatic_loop=-1;} // note the net sign of this term for use below
-        if(k>0) {if(adiab_brem_coeff * (adiabatic_coeff[k-1] + streaming_coeff[k-1] + brems_coeff[k-1]) < 0) {sign_flip_adiabatic_terms = 1;}} // have a sign flip, and its not negligible in magnitude //
+        bin_centered_rate_coeff[k] = mc;
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
             double IC_sync_coeff = (E_GeV[k]/E_rest_e_GeV) * synchIC_coeff_0; bin_centered_rate_coeff[k]+=IC_sync_coeff;
@@ -662,7 +706,8 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         }
     }
 
-    if(sign_flip_adiabatic_terms==1) {sign_key_for_adiabatic_loop=-1;} // have sign-flips, so adiabatic term -must- have the oppose sign. otherwise -no- sign flips, so just follow the last sign recorded above
+    sign_flip_adiabatic_terms = (has_neg_mult && has_pos_mult) ? 1 : 0;
+    sign_key_for_adiabatic_loop = has_neg_mult ? -1 : 1;
 
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
     for(k=0;k<N_CR_PARTICLE_BINS;k++) // additional variables need to be initialized here, after the previous loop definitions
@@ -694,7 +739,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         if((Ucr[k] < 1.e-10 * Ucr_tot) || (bin_centered_rate_coeff[k]==0)) {continue;} // don't bother with timestep limits if the bin contains totally negligible fraction of CR energy
         if(All.ComovingIntegrationOn) {if(All.Time < 0.12) {if(All.CR_species_ID_in_bin[k] < 0) {if(R0[k] >= 0.999*max_R_e) {continue;}}}} // don't need to apply the same timestep in the smallest bin, so long as regulated by the bin above it, since we'll just cool to 0 here in finite time and that's ok
         double abs_bin_coeff_limit = 0.05 * fabs(bin_centered_rate_coeff[k]) * M1SpeedCorrFac[k]; // set threshold for fraction of rate where we need to worry about detailed subcycling: sub-dominant processes not important here. find few percent works well here.
-        double adiab_brem_coeff = fabs(adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k]) * M1SpeedCorrFac[k]; // do constraint from adiabatic + Bremsstrahlung
+        double adiab_brem_coeff = fabs(mult_coeff[k]) * M1SpeedCorrFac[k]; // do constraint from combined adiabatic + streaming + Bremsstrahlung
         if(adiab_brem_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (All.CR_ln_xp[k] - All.CR_ln_xm[k]) / adiab_brem_coeff; if(All.CR_species_ID_in_bin[k]<0) {dt_min_e=DMIN(dt_min_e, dt_tmp);} else {dt_min_p=DMIN(dt_min_p, dt_tmp);}}
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
@@ -883,10 +928,9 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                     if((etot <= 0 && de_flux_fromprevbin <= 0) || (ntot <= 0 && dn_flux_fromprevbin <= 0)) {continue;} // no CRs to actually work with here [nothing injected yet]!
 
                     double rate_prefac = 0; // coefficient for the bin-centered loss rate from this mode [-negative- loss rate = energy-gain]
-                    if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming
+                    if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming: routed cleanly by sign of mult_coeff[j]
                     {
-                        if(loss_mode==1) {rate_prefac = adiabatic_coeff[j];} // adiabatic always in mode=1
-                        if((sign_flip_adiabatic_terms==0) || (loss_mode==4)) {rate_prefac += brems_coeff[j] + streaming_coeff[j];} // no sign-flip, or in mode=4 so we do add the strictly-loss terms
+                        rate_prefac = mult_coeff[j];
                     }
                     if(loss_mode==2) // coulomb + ion
                     {
