@@ -83,6 +83,8 @@ constexpr long long SRM_STALE_REFRESH_ACTIVE_INV_FRAC = 20; /* ...and >= 5% of A
  * time when the map was turned on by a volume-stopped probe, fails the build (the map is then off until it is shown to pay). */
 constexpr long long SRM_BUILD_MAX_DESTS_PER_LEAF = 8192;
 constexpr long long SRM_MAX_ENTRIES_PER_RANK = 1LL << 25;
+constexpr long long SRM_MAX_BATCH_WORK = 1LL << 23;       /* cap staged candidate pairs per batch (~320 MB) before collective fail */
+constexpr size_t SRM_WORK_CHUNK = 1u << 20;               /* flatten/evaluate <= 1M work items per chunk (~40 MB) to avoid 2x peak */
 struct TopTreeWalkNode {
     double center[3];
     double half_len;
@@ -476,6 +478,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     }
                     for_remote_leaves_near(tc, thw, chunk_reach_max, [&](int u, const double uc[3], double uh) -> int {
                         if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {over_time = 1; return 0;}
+                        if((long long) chunk_work.size() >= SRM_MAX_BATCH_WORK) {over_time = 1; return 0;}
                         SourceReachWorkItem wi;
                         wi.batch_leaf = 0;
                         wi.u_leaf     = u;
@@ -499,11 +502,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     failed = 1;
                     break;
                 }
+                std::atomic<long long> chunk_hits(0);
+                int chunk_leaf_aborted = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
 #endif
                 for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
-                    if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
+                    if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED) ||
+                       __atomic_load_n(&chunk_leaf_aborted, __ATOMIC_RELAXED)) {continue;}
                     if(deadline > 0 && (wi_idx & 255) == 0 && wall_seconds() > deadline) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); continue;
                     }
@@ -517,11 +523,18 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                         SourceReachDoubleAccum acc;
                         acc.u_leaf = wi.u_leaf;
                         if(eval_leaf_octants_against_remote(ld, wi, acc.lo, acc.hi, acc.rr)) {
+                            /* Each wi_idx in chunk_work has a unique u_leaf, so exceeding the leaf limit
+                             * within one chunk guarantees merged.size() > SRM_BUILD_MAX_DESTS_PER_LEAF. */
+                            if(chunk_hits.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_BUILD_MAX_DESTS_PER_LEAF) {
+                                __atomic_store_n(&chunk_leaf_aborted, 1, __ATOMIC_RELAXED);
+                                continue;
+                            }
                             cout.push_back(acc);
                         }
                     } catch(...) {failed = 1;}
                 }
                 if(failed) {break;}
+                if(chunk_leaf_aborted) {leaf_aborted = 1; break;}
                 try {
                     for(const auto &ct : chunk_thr) {
                         for(const auto &acc : ct) {
@@ -595,6 +608,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         }
 
         /* Gather members into 8 octants per leaf and collect candidate remote leaves. */
+        std::atomic<long long> batch_candidates(0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) reduction(|:failed, behind)
 #endif
@@ -686,6 +700,9 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
+                    if(batch_candidates.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_BATCH_WORK) {
+                        failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
+                    }
                     SourceReachWorkItem wi;
                     wi.batch_leaf = b;
                     wi.u_leaf     = u;
@@ -699,8 +716,8 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
 
         if(failed || behind || __atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {break;}
 
-        /* Flatten candidate (leaf, remote_leaf) pairs for balanced evaluation across threads. */
-        std::vector<SourceReachWorkItem> batch_work;
+        /* Flatten and evaluate candidate (leaf, remote_leaf) pairs in bounded chunks so flattening
+         * does not duplicate the entire batch's candidate staging in memory. */
         std::vector<size_t> batch_first(per_thread.size(), 0);
         std::vector<long long> leaf_dests;
         std::vector<int> leaf_aborted;
@@ -708,56 +725,72 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             for(size_t tid = 0; tid < per_thread.size(); tid++) {batch_first[tid] = per_thread[tid].size();}
             leaf_dests.assign((size_t) nb, 0);
             leaf_aborted.assign((size_t) nb, 0);
-            size_t total_work = 0;
-            for(int b = 0; b < nb; b++) {total_work += leaf_work[(size_t) b].size();}
-            batch_work.reserve(total_work);
-            for(int b = 0; b < nb; b++) {
-                batch_work.insert(batch_work.end(), leaf_work[(size_t) b].begin(), leaf_work[(size_t) b].end());
-                std::vector<SourceReachWorkItem>().swap(leaf_work[(size_t) b]);
-            }
         } catch(...) {
             failed = 1;
             break;
         }
-        std::vector<std::vector<SourceReachWorkItem>>().swap(leaf_work);
-
-        /* Evaluate all (t, u) pairs across threads with O(1) 8-octant culling. */
-        const long long n_work = (long long) batch_work.size();
-        if(n_work == 0) {continue;}
         int any_leaf_aborted = 0;
+        int b_cur = 0;
+        while(b_cur < nb && !failed && !__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {
+            std::vector<SourceReachWorkItem> batch_work;
+            try {
+                size_t chunk_sz = 0;
+                int b_end = b_cur;
+                while(b_end < nb) {
+                    const size_t lw_sz = leaf_work[(size_t) b_end].size();
+                    if(chunk_sz > 0 && chunk_sz + lw_sz > SRM_WORK_CHUNK) {break;}
+                    chunk_sz += lw_sz;
+                    b_end++;
+                }
+                batch_work.reserve(chunk_sz);
+                for(int b = b_cur; b < b_end; b++) {
+                    batch_work.insert(batch_work.end(), leaf_work[(size_t) b].begin(), leaf_work[(size_t) b].end());
+                    std::vector<SourceReachWorkItem>().swap(leaf_work[(size_t) b]);
+                }
+                b_cur = b_end;
+            } catch(...) {
+                failed = 1;
+                break;
+            }
+
+            /* Evaluate this chunk's (t, u) pairs across threads with O(1) 8-octant culling. */
+            const long long n_work = (long long) batch_work.size();
+            if(n_work == 0) {continue;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
 #endif
-        for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
-            if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
-            if(deadline > 0 && (wi_idx & 255) == 0 && wall_seconds() > deadline) {
-                failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); continue;
-            }
-            try {
+            for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
+                if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
+                if(deadline > 0 && (wi_idx & 255) == 0 && wall_seconds() > deadline) {
+                    failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); continue;
+                }
+                try {
 #ifdef _OPENMP
-                std::vector<SourceReachEntry> &out = per_thread[omp_get_thread_num()];
+                    std::vector<SourceReachEntry> &out = per_thread[omp_get_thread_num()];
 #else
-                std::vector<SourceReachEntry> &out = per_thread[0];
+                    std::vector<SourceReachEntry> &out = per_thread[0];
 #endif
-                const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
-                if(__atomic_load_n(&leaf_aborted[(size_t) wi.batch_leaf], __ATOMIC_RELAXED)) {continue;}
-                const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
-                double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-                double rr[6] = {-1, -1, -1, -1, -1, -1};
-                if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
-                const long long nd = __atomic_add_fetch(&leaf_dests[(size_t) wi.batch_leaf], 1LL, __ATOMIC_RELAXED);
-                if(nd > SRM_BUILD_MAX_DESTS_PER_LEAF) {
-                    __atomic_store_n(&leaf_aborted[(size_t) wi.batch_leaf], 1, __ATOMIC_RELAXED);
-                    __atomic_store_n(&any_leaf_aborted, 1, __ATOMIC_RELAXED);
-                    continue;
-                }
-                if(n_entries.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_ENTRIES_PER_RANK) {
-                    failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
-                    continue;
-                }
-                out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
-            } catch(...) {failed = 1;}
+                    const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
+                    if(__atomic_load_n(&leaf_aborted[(size_t) wi.batch_leaf], __ATOMIC_RELAXED)) {continue;}
+                    const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
+                    double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+                    double rr[6] = {-1, -1, -1, -1, -1, -1};
+                    if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
+                    const long long nd = __atomic_add_fetch(&leaf_dests[(size_t) wi.batch_leaf], 1LL, __ATOMIC_RELAXED);
+                    if(nd > SRM_BUILD_MAX_DESTS_PER_LEAF) {
+                        __atomic_store_n(&leaf_aborted[(size_t) wi.batch_leaf], 1, __ATOMIC_RELAXED);
+                        __atomic_store_n(&any_leaf_aborted, 1, __ATOMIC_RELAXED);
+                        continue;
+                    }
+                    if(n_entries.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_ENTRIES_PER_RANK) {
+                        failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
+                        continue;
+                    }
+                    out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
+                } catch(...) {failed = 1;}
+            }
         }
+        std::vector<std::vector<SourceReachWorkItem>>().swap(leaf_work);
         if(!failed && !behind && any_leaf_aborted) {
             for(int b = 0; b < nb; b++) {
                 if(leaf_aborted[(size_t) b]) {aborted[(size_t) (s_start + b)] = 1;}
@@ -1259,13 +1292,18 @@ void source_reach_map_build(int usable)
                    INT_MAX overflow) stay armed independently in ghost_exchange.cc and back off the next release. */
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
-                       baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release immediately
-                       and clear g_E_nogain to 0.0 so the next unmapped tree measures an uncensored baseline */
-                    g_wanted = 0;
-                    g_off_vol_censored = 0;
-                    g_vol_censored_nogain_trees = 0;
-                    g_E_nogain = 0.0;
-                    if(ThisTask == 0) {printf("source-reach map: off (cost %g s per tree > twice the tree build %g s, unmeasured baseline)\n", g_B_all, g_tb_all); fflush(stdout);}
+                       baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
+                       first expensive tree (backoff <= 2), and honor the exponential backoff (4..16) if repeat >256 MiB
+                       floods prove unmapped trees still abort so persistent flooding runs cannot oscillate */
+                    const int cost_thresh = (g_vol_censored_release_backoff <= 2) ? 1 : g_vol_censored_release_backoff;
+                    g_vol_censored_nogain_trees++;
+                    if(g_vol_censored_nogain_trees >= cost_thresh) {
+                        g_wanted = 0;
+                        g_off_vol_censored = 0;
+                        g_vol_censored_nogain_trees = 0;
+                        g_E_nogain = 0.0;
+                        if(ThisTask == 0) {printf("source-reach map: off (cost %g s per tree > twice the tree build %g s, unmeasured baseline)\n", g_B_all, g_tb_all); fflush(stdout);}
+                    }
                 } else if(!(saved > g_B_all) && !skip_once) {
                     if(g_off_vol_censored) {
                         g_vol_censored_nogain_trees++;
