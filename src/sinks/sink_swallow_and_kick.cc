@@ -829,13 +829,35 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             if(Mdot_wind > 0 && P[i].Sink_Mdot > 0)
             {
                 double eff_jet = f_jet_kinetic * evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass);
-                double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
-                double eta_jet = Mdot_jet / P[i].Sink_Mdot;
-                frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
-                if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and change the mass in the jet to make up the difference */
-                    frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
-                    masscorrfac_fast = fraction_to_spawn_in_jet/(1.-fraction_to_spawn_in_jet) * (frac_clight_jet*frac_clight_jet/(2.*eff_jet) * (Mdot_wind / P[i].Sink_Mdot) - 1.);
-                    masscorrfac_fast = DMAX(masscorrfac_fast , 0.01); /* if even all of the outflow mass at this speed cannot carry the desired power, this is the most it can do */
+                if(!(eff_jet > MIN_REAL_NUMBER) || !isfinite(eff_jet)) {
+                    fraction_to_spawn_in_jet = 0.;
+                } else {
+                    double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
+                    double eta_jet = Mdot_jet / P[i].Sink_Mdot;
+                    frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
+                    if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and adjust mass ratio / jet spawn fraction to preserve exact jet mass flux & power */
+                        frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
+                        const double masscorrfac_fast_min = 1.0, masscorrfac_fast_max = 100.0;
+                        const double inv_R_minus_1 = (frac_clight_jet*frac_clight_jet / (2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot) - 1.;
+                        if(!isfinite(inv_R_minus_1)) {
+                            fraction_to_spawn_in_jet = 0.;
+                        } else if(inv_R_minus_1 <= 0.) {
+                            /* Even converting the entire outflow at frac_clight_jet cannot exceed target power: make all cells jet cells at m_default (no reservoir overdraw). */
+                            masscorrfac_fast = masscorrfac_fast_min;
+                            fraction_to_spawn_in_jet = 1.;
+                        } else {
+                            masscorrfac_fast = (fraction_to_spawn_in_jet / (1. - fraction_to_spawn_in_jet)) * inv_R_minus_1;
+                            if(masscorrfac_fast > masscorrfac_fast_max) {
+                                /* Keep jet cell mass >= m_wind/100 and lower jet spawn frequency f = M_max / (X + M_max) to conserve exact Mdot_jet, v_jet, and E_jet. */
+                                masscorrfac_fast = masscorrfac_fast_max;
+                                fraction_to_spawn_in_jet = masscorrfac_fast_max / (inv_R_minus_1 + masscorrfac_fast_max);
+                            } else if(masscorrfac_fast < masscorrfac_fast_min) {
+                                /* Symmetric lower cap: keep m_jet <= m_wind (m0 = m_default, preventing reservoir overdraw) and raise f = 1 / (X + 1). */
+                                masscorrfac_fast = masscorrfac_fast_min;
+                                fraction_to_spawn_in_jet = masscorrfac_fast_min / (inv_R_minus_1 + masscorrfac_fast_min);
+                            }
+                        }
+                    }
                 }
             } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
 #endif
@@ -1106,7 +1128,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
         double dEcr = eps_cr * P[j].Mass * fac_wind_corr * C_LIGHT_CODE*C_LIGHT_CODE;
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) || defined(SINK_TEST_WIND_MIXED_FASTSLOW)
-        if(mode != 1) {dEcr=0;} else if(P[i].Type==5) {dEcr *= mass_of_new_particle_default / (fraction_to_spawn_in_jet * P[j].Mass);} /* only the jet cells carry CR energy: weight by their mass and number fraction so the total over the outflow is preserved */
+        if(mode != 1) {dEcr=0;} else if(P[i].Type==5) {dEcr = (fraction_to_spawn_in_jet > 0. && P[j].Mass > 0.) ? (dEcr * mass_of_new_particle_default / (fraction_to_spawn_in_jet * P[j].Mass)) : 0.;} /* only the jet cells carry CR energy: weight by their mass and number fraction so the total over the outflow is preserved */
 #endif
         if(P[i].Type==4) {dEcr=0;} /* stellar ejecta are not powered by accretion: their CRs are injected below */
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
