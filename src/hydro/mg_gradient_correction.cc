@@ -18,6 +18,7 @@
 #include "../mesh/sfc_tiles.h"
 #include "../mesh/ghost_writeback.h"
 #include "compute_finitevol_faces_functions.h"
+#include "reconstruct_face_states.h"
 #include "hydro_corridor.h"
 
 /*! \file mg_gradient_correction.cc
@@ -445,13 +446,19 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
             double Qnorm2 = mg_face_shift_factor(r2, Cd[a].Bfield().norm_sq(), Cd[b].Bfield().norm_sq(), inv_mean_Bsq) * Face_Area_Vec.norm_sq() + 1.0e-60;
             rdiag += Qnorm2;
 
-            /* face states as hydro reconstructs them at the face midpoint (x_ab - x_a = -dp/2, x_ab - x_b = +dp/2) */
+            /* face states as hydro reconstructs them at the face midpoint (x_ab - x_a = -dp/2, x_ab - x_b = +dp/2),
+               using the same pairwise-limited reconstruct_face_states() and limiter mode so the MG solve projects
+               the exact bounded face states hydro feeds to the Riemann solver (preventing unbounded linear
+               extrapolation across high resolution-contrast faces where 0.5*|dp| >> h_b). */
             Vec3<double> Ba = Cd[a].Bfield(), Bb = Cd[b].Bfield();
             NGB_SHEARBOX_BOUNDARY_BCORR_(Pd[a].Pos, Pd[b].Pos, Bb, -1);
             Vec3<double> Bface_a = Ba, Bface_b = Bb;
-            for(int k = 0; k < 3; k++) for(int k2 = 0; k2 < 3; k2++) {
-                Bface_a[k] -= 0.5 * Cd[a].Gradients.B[k][k2] * kernel.dp[k2];
-                Bface_b[k] += 0.5 * Cd[b].Gradients.B[k][k2] * kernel.dp[k2];
+            const int slim_mode = mhd_B_face_limiter_mode(Cd[a].FlagForConstrainedGradients, Cd[b].FlagForConstrainedGradients, 0);
+            double dist_a[3] = {-0.5 * kernel.dp[0], -0.5 * kernel.dp[1], -0.5 * kernel.dp[2]};
+            double dist_b[3] = { 0.5 * kernel.dp[0],  0.5 * kernel.dp[1],  0.5 * kernel.dp[2]};
+            for(int k = 0; k < 3; k++) {
+                reconstruct_face_states(Ba[k], Cd[a].Gradients.B[k], Bb[k], Cd[b].Gradients.B[k],
+                                        dist_a, dist_b, &Bface_b[k], &Bface_a[k], slim_mode);
             }
             rhs += sign * (0.5 * dot(Bface_a + Bface_b, Face_Area_Vec));
             flux_scale += 0.5 * (sqrt(Bface_a.norm_sq()) + sqrt(Bface_b.norm_sq())) * Face_Area_Norm;
@@ -1443,11 +1450,13 @@ void mg_gradient_correction_calc(void)
             /* applied only if it lowers the divergence globally, in the field-scaled norm, and in its worst row */
             bool improves = !metrics.any_rows || ((metrics.G < 1) && (metrics.P < metrics.P0) && (metrics.M <= metrics.M0));
             if(!improves) {
-                /* keep the last accepted coefficients and pieces; this step is then a step without the solve, except that
-                   the gradients pass has already run without its CG correction */
+                /* keep the last accepted coefficients and pieces; mark Flag_SkipMGSolve = 2 so hydro reuses
+                   the previous MG correction (Flag_SkipMGSolve != 0) while mhd_B_face_limiter_mode keeps mode 1
+                   because the gradients pass ran without its CG correction */
                 outcome = converged ? "converged globally but raises the worst row; previous MG correction kept, no CG correction this step"
                                     : "not converged; previous MG correction kept, no CG correction this step";
-                All.Flag_SkipMGSolve = 1;
+                All.Flag_SkipMGSolve = 2;
+                GIZMO_GPU_ENSURE_ALL_FRESH();
             } else if(!converged) {outcome = "not converged; applied (lowers the divergence)";}
             if((!converged || !improves) && ThisTask == 0) {
                 PRINT_WARNING("MG solve %s after %d iterations: |r|/|b| %g (tolerance %g), sqrt(sum r^2/sum s^2) %g -> %g, max |r|/d %g -> %g",

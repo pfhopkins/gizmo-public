@@ -420,40 +420,29 @@ void hydro_core_meshless_compute_pair(
     if(gas_solid_interface) {Riemann_vec.R.v = local.Vel - v_frame; Riemann_vec.L.v = VelPred_j - v_frame;} /* cell-centred, like the scalars above */
 #endif
 #ifdef MAGNETIC
-    int slim_mode = 1;
+    int flag_cg_i = 1, flag_cg_j = 1, skip_mg_solve = 1;
 #ifdef MHD_CONSTRAINED_GRADIENT
-    if((local.ConditionNumber < 0) || (CellP[j].FlagForConstrainedGradients == 0)) { slim_mode = 1; } else { slim_mode = -1; }
+    flag_cg_i = (local.ConditionNumber < 0) ? 0 : 1;
+    flag_cg_j = CellP[j].FlagForConstrainedGradients;
 #endif
+#ifdef MHD_MODIFIED_GRADIENT
+    skip_mg_solve = All.Flag_SkipMGSolve;
+#endif
+    const int slim_mode = mhd_B_face_limiter_mode(flag_cg_i, flag_cg_j, skip_mg_solve);
     for(k=0; k<3; k++) {
         reconstruct_face_states(local.BPred[k], local.Gradients.B[k], BPred_j[k], CellP[j].Gradients.B[k],
                                 distance_from_i, distance_from_j, &Riemann_vec.L.B[k], &Riemann_vec.R.B[k], slim_mode);
     }
 #ifdef MHD_MODIFIED_GRADIENT
     double mg_face_Bn = 0; int mg_face_Bn_set = 0;   /* the corrected face-normal B on an MG-solve face (see below) */
-    if(!All.Flag_SkipMGSolve) {
-        /* On an MG-solve step the solve zeroed the face sum of (1/2)(B_L+B_R).A built from the
-         * unlimited linear extrapolation of the (once-limited) cell gradients, so the face-level
-         * limiter above may limit the tangential B components but must leave the normal one at
-         * that extrapolation. */
-        double dBn_R = 0, dBn_L = 0;
-        for(k=0; k<3; k++) {
-            double B_R_linear = local.BPred[k], B_L_linear = BPred_j[k];
-            for(int k2=0; k2<3; k2++) {
-                B_R_linear += local.Gradients.B[k][k2] * distance_from_i[k2];
-                B_L_linear += CellP[j].Gradients.B[k][k2] * distance_from_j[k2];
-            }
-            dBn_R += (B_R_linear - Riemann_vec.R.B[k]) * n_unit[k];
-            dBn_L += (B_L_linear - Riemann_vec.L.B[k]) * n_unit[k];
-        }
-        for(k=0; k<3; k++) {Riemann_vec.R.B[k] += dBn_R * n_unit[k]; Riemann_vec.L.B[k] += dBn_L * n_unit[k];}
-    }
     {
-        /* MG correction (Tu et al. 2026). The coefficients c are defined only up to a constant on each
-         * connected piece of the gas, so only c_j - c_i is physical: it shifts the face average of B along
-         * the face area vector A by (c_j - c_i) kappa A (kappa = mg_face_shift_factor). Both face states take that
-         * shift, which leaves their jump as reconstructed. On a step without the solve the c of the last solve is
-         * reused with the current kappa, capped by the cells' envelopes, exactly as the constrained-gradient
-         * correction of that step assumes. */
+        /* MG correction (Tu et al. 2026). On an MG-solve step, mg_gradient_correction.cc assembled its RHS
+         * from pairwise-limited reconstruct_face_states() (mode 1), matching the reconstruction above to
+         * floating-point roundoff, so shifting both face states along the face area vector A by
+         * (c_j - c_i) kappa A (kappa = mg_face_shift_factor) zeroes the cell face-sum divergence without
+         * unbounded linear extrapolation across high-contrast faces. On steps without an applied solve
+         * (Flag_SkipMGSolve != 0), the c of the last solve is reused with the current kappa, capped by the
+         * cells' envelopes, matching the constrained-gradient pass. */
         double mg_kappa = mg_face_shift_factor(r2, local.BPred.norm_sq(), BPred_j.norm_sq(), All.MG_RelativeFieldInvMeanB2);
         double mg_dc = mg_face_coefficient_difference(local.MG_cgcoeff, local.MG_piece_token, local.MG_envelope,
                                                       CellP[j].MG_cgcoeff, CellP[j].MG_piece_token, CellP[j].MG_envelope,

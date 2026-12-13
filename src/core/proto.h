@@ -185,6 +185,27 @@ GIZMO_GPU_FUNCTION static inline signed char min_work_bin(signed char a, signed 
    woken particle's step is limited relative to its fastest neighbour. Flags run from 1 (bin TIMEBINS-1) to TIMEBINS (bin 0). */
 GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return TIMEBINS - bin;}
 GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return TIMEBINS - flag;}
+#ifdef MAGNETIC
+/* Shared magnetic-field face-limiter mode for hydro reconstruction and MG divergence-projection assembly.
+   On MG-solve steps (skip_mg_solve == 0) and rejected-solve steps (skip_mg_solve == 2), constrained-gradient
+   fitting did not run, so use the standard bounded limiter (mode 1) identically in both mg_gradient_correction.cc
+   and hydro_core_meshless_functions.h. On non-solve CG steps (skip_mg_solve == 1), preserve mode -1 when both
+   cells have FlagForConstrainedGradients != 0. */
+GIZMO_GPU_FUNCTION static inline int mhd_B_face_limiter_mode(int flag_cg_i, int flag_cg_j, int skip_mg_solve)
+{
+#ifdef MHD_MODIFIED_GRADIENT
+    if((skip_mg_solve != 1) || (flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#elif defined(MHD_CONSTRAINED_GRADIENT)
+    (void)skip_mg_solve;
+    if((flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#else
+    (void)flag_cg_i; (void)flag_cg_j; (void)skip_mg_solve;
+    return 1;
+#endif
+}
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
 /* The MG face shift factor kappa: the correction moves both states of a face by (c_j - c_i) kappa A, and that face's coefficient in
    the solve is kappa |A|^2, so the solve minimises sum_faces (flux change)^2 / (kappa |A|^2). By default kappa = r^2/8 (Tu et al.).
