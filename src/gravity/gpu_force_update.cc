@@ -1922,6 +1922,8 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(geom.width[d] <= 0 || volume > max_dense_cells / geom.width[d]) {dense_fits = false;}
             else {volume *= geom.width[d];}
         }
+        /* Keep normal ranks in fast dense mode up to 8M cells, but route tiny-N wide-bbox ranks to sparse mode. */
+        if(dense_fits && volume > 262144LL && volume > 64LL * (long long) n_valid) {dense_fits = false;}
 
         int count = 0;
         uint64_t *gidx_dev = nullptr;

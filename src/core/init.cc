@@ -680,7 +680,7 @@ void init(void)
 
     for(i = 0; i < TIMEBINS; i++) {TimeBinActive[i] = 1;}
 
-    reconstruct_timebins();
+    reconstruct_timebins(/*prefer_host=*/1); /* P[]/CellP[] are still host-resident before init's prefetch */
 
 #ifdef PMGRID
     All.PM_Ti_endstep = All.PM_Ti_begstep = 0;

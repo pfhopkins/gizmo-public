@@ -1038,7 +1038,7 @@ static unsigned long long g_level_ghost_epoch = 0;
 static struct transport_level_rows g_level_rows = {0, 1, {0}};
 static int g_level_round_step = 1;
 static unsigned int g_level_overlap_class_mask = 0u; /* bit c set iff global max active rows in classes <= c meets overlap threshold */
-static constexpr int TSUB_OVERLAP_MIN_ROWS_PER_RANK = 32768;
+static constexpr int TSUB_OVERLAP_MIN_ROWS_PER_RANK = 8192;
 
 static void transport_level_clear_strides(void)
 {

@@ -4091,7 +4091,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
          * registration/handshake latency than a single batched pinned-host DMA + host MPI.
          * Independently stage small send/recv directions through the pre-reserved pinned host
          * buffers while keeping pack_device/unpack_device on GPU (zero host HBM faults). */
-        static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 512ULL * 1024ULL;
+        static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
         const bool stage_send_host = use_dev_send && discrete_gpu && (g_plan_bufs.send_pinned != 0)
                                      && (sbuf != nullptr)

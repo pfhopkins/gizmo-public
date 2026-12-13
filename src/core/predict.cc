@@ -29,7 +29,7 @@
  * different mesh-motion options added.
  */
 
-void reconstruct_timebins(void)
+void reconstruct_timebins(int prefer_host)
 {
     int bin;
     long long glob_sum;
@@ -53,7 +53,7 @@ void reconstruct_timebins(void)
 
     std::vector<GpuTimeBinRec> gpu_recs;
     int have_gpu_recs = 0;
-    if(gpu_domain_takes(NumPart))
+    if(!prefer_host && gpu_domain_takes(NumPart))
     {
         bool recs_ok = true;
         try {gpu_recs.resize((size_t) NumPart);} catch(const std::bad_alloc &) {recs_ok = false;}
