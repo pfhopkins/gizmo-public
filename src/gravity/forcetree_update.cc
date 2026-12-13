@@ -154,6 +154,11 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     const int n_act = (int) ActiveParticleList.size();
     const integertime ti_now = All.Ti_Current;
     const int gflag = GlobFlag;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const int *father_host = (hv && hv->father) ? hv->father : Father;
+    const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+    const int hbase = hv ? hv->tree_base : 0;
+    const int hnum  = hnodes ? hv->num_nodes : 0;
 #ifdef _OPENMP
     const int chunk = gizmo_omp_particle_chunk((long long) n_act);
     const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
@@ -168,73 +173,126 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     for(int idx = 0; idx < n_act; idx++)
     {
         const int i = ActiveParticleList[idx];
-        int pno = Father[i];
+        int pno = father_host[i];
         while(pno >= 0)
         {
-            if(tree_node_ti_current_acquire(pno) != ti_now)
+            const int off = pno - hbase;
+            if(hnodes && off >= 0 && off < hnum)
             {
-                tree_node_bring_current_locked(pno, ti_now);
+                if(hnodes[off].ti_current != (long long) ti_now && tree_node_ti_current_acquire(pno) != ti_now)
+                {
+                    tree_node_bring_current_locked(pno, ti_now);
+                }
+                if(hnodes[off].bitflags & (1u << BITFLAG_TOPLEVEL)) {break;}
+                pno = hnodes[off].father;
             }
-            if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {break;}
-            pno = Nodes[pno].u.d.father;
+            else
+            {
+                if(tree_node_ti_current_acquire(pno) != ti_now)
+                {
+                    tree_node_bring_current_locked(pno, ti_now);
+                }
+                if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {break;}
+                pno = Nodes[pno].u.d.father;
+            }
         }
     }
     /* Phase 2: accumulate particle momentum kicks upward in parallel with lock-free atomics,
-     * mirroring gpu_force_update.cc and force_kick_node() field for field. */
+     * mirroring gpu_force_update.cc and force_kick_node() field for field. Track touched nodes
+     * per thread when ModeBHostTreeView is active so post-barrier sync stays race-free. */
+    int max_t = 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, chunk) if(threaded)
+    if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
 #endif
-    for(int idx = 0; idx < n_act; idx++)
+    std::vector<std::vector<int>> thr_sync;
+    int sync_oom = 0;
+    if(hv) {
+        try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
+    }
+#ifdef _OPENMP
+#pragma omp parallel if(threaded) num_threads(max_t)
+#endif
     {
-        const int i = ActiveParticleList[idx];
-        Vec3<MyDouble> dp = P[i].dp;
-        P[i].dp = {};
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-        double lum[N_RT_FREQ_BINS];
-        Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
+        int tid = 0;
+#ifdef _OPENMP
+        if(threaded) {tid = omp_get_thread_num();}
 #endif
-#ifdef DM_SCALARFIELD_SCREENING
-        Vec3<MyDouble> dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
+        std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, chunk)
 #endif
-#ifdef SINK_NODE_MOTION_TRACKED
-        Vec3<MyDouble> sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
-#endif
-        const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
-        int no = Father[i];
-        while(no >= 0)
+        for(int idx = 0; idx < n_act; idx++)
         {
-            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp[k], dp[k]);}
+            const int i = ActiveParticleList[idx];
+            Vec3<MyDouble> dp = P[i].dp;
+            P[i].dp = {};
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].rt_source_lum_dp[k], rt_source_lum_dp[k]);}
+            double lum[N_RT_FREQ_BINS];
+            Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp_dm[k], dp_dm[k]);}
+            Vec3<MyDouble> dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].sink_dp[k], sink_dp[k]);}
+            Vec3<MyDouble> sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
 #endif
-            const MyFloat node_vmax = host_atomic_max_fp(&Extnodes[no].vmax, vmax);
-            force_soa_mark_kick_atomic(no, node_vmax);
-            unsigned int bf = __atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED);
-            if((bf & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)
+            const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+            int no = father_host[i];
+            while(no >= 0)
             {
-                bf = __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1u << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
-            }
-            __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
-
-            if(bf & (1u << BITFLAG_TOPLEVEL))
-            {
-                if(__atomic_exchange_n(&Extnodes[no].Flag, gflag, __ATOMIC_ACQ_REL) != gflag)
+                for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp[k], dp[k]);}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].rt_source_lum_dp[k], rt_source_lum_dp[k]);}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp_dm[k], dp_dm[k]);}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].sink_dp[k], sink_dp[k]);}
+#endif
+                const MyFloat node_vmax = host_atomic_max_fp(&Extnodes[no].vmax, vmax);
+                force_soa_mark_kick_atomic(no, node_vmax);
+                unsigned int bf = __atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED);
+                if((bf & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)
                 {
-                    const int slot = __atomic_fetch_add(&DomainNumChanged, 1, __ATOMIC_RELAXED);
-                    if(slot < domain_list_cap) {DomainList[slot] = no;}
+                    bf = __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1u << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
                 }
-                break;
+                __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
+                if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
+                    const int off = no - hbase;
+                    if(hnodes && off >= 0 && off < hnum &&
+                       ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)) {
+                        try { loc_sync->push_back(no); }
+                        catch(const std::bad_alloc &) { __atomic_store_n(&sync_oom, 1, __ATOMIC_RELAXED); }
+                    }
+                }
+
+                if(bf & (1u << BITFLAG_TOPLEVEL))
+                {
+                    if(__atomic_exchange_n(&Extnodes[no].Flag, gflag, __ATOMIC_ACQ_REL) != gflag)
+                    {
+                        const int slot = __atomic_fetch_add(&DomainNumChanged, 1, __ATOMIC_RELAXED);
+                        if(slot < domain_list_cap) {DomainList[slot] = no;}
+                    }
+                    break;
+                }
+                const int off = no - hbase;
+                no = (hnodes && off >= 0 && off < hnum) ? hnodes[off].father : Nodes[no].u.d.father;
             }
-            no = Nodes[no].u.d.father;
         }
     }
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
+    if(hv) {
+        if(sync_oom) {
+            mode_b_host_tree_invalidate();
+        } else {
+            for(size_t t = 0; t < thr_sync.size(); t++) {
+                if(!thr_sync[t].empty()) {
+                    mode_b_host_tree_sync_nodes(thr_sync[t].data(), (int) thr_sync[t].size());
+                }
+            }
+        }
+    }
 }
 
 static constexpr long long FORCE_UPDATE_HOST_OMP_MIN_KICKS = 256;
@@ -384,6 +442,7 @@ void force_kick_node(int i, Vec3<MyDouble>& dp)
         force_soa_mark_kick(no, Extnodes[no].vmax);   /* keep the walk's mirror conservative */
         Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
         Extnodes[no].Ti_lastkicked = All.Ti_Current;
+        mode_b_host_tree_sync_node(no);
 
         if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))    /* top-level node reached: the rest of the chain is shared with other ranks and is handled by the exchange in force_finish_kick_nodes */
         {
@@ -656,7 +715,10 @@ void gravity_clear_pending_motion_bounds(void)
 /* Raise one node's bound, in the node and in the walk's mirror. */
 static inline void raise_node_motion_bound(int no, MyFloat vmax)
 {
-    if(Extnodes[no].vmax < vmax) {Extnodes[no].vmax = vmax;}
+    if(Extnodes[no].vmax < vmax) {
+        Extnodes[no].vmax = vmax;
+        mode_b_host_tree_sync_node(no);
+    }
     (void) force_soa_raise_vmax(no, Extnodes[no].vmax);
 }
 
@@ -698,7 +760,76 @@ void gravity_note_motion_bound(const int *idx, int n)
 {
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
     pending_topnodes_ensure();
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     int any_changed = 0;
+    if(hv && hv->father && hv->nodes) {
+        const int *hfath = hv->father;
+        const ModeBHostNode *hnodes = hv->nodes;
+        const int hbase = hv->tree_base;
+        const int hnum  = hv->num_nodes;
+        const int max_slot = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
+        /* Fast host-DRAM pre-filter: particles already bounded by their immediate parent
+         * never touch HBM-placed Father[] or Extnodes[]. */
+        std::vector<int> needs_raise;
+        bool filter_ok = true;
+        try {
+#ifdef _OPENMP
+            if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n)) {
+                const int max_t = omp_get_max_threads();
+                std::vector<std::vector<int>> thr_need((size_t) max_t);
+                int oom = 0;
+                #pragma omp parallel num_threads(max_t)
+                {
+                    const int tid = omp_get_thread_num();
+                    std::vector<int> &loc = thr_need[(size_t) tid];
+                    #pragma omp for schedule(static)
+                    for(int k = 0; k < n; k++) {
+                        if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) {continue;}
+                        const int i = idx[k];
+                        if(i < 0 || i >= max_slot) {continue;}
+                        const int no = hfath[i];
+                        if(no < 0) {continue;}
+                        const int off = no - hbase;
+                        const double vmax = particle_motion_speed_bound(i, P, CellP);
+                        if(off < 0 || off >= hnum || hnodes[off].vmax < vmax) {
+                            try { loc.push_back(i); }
+                            catch(const std::bad_alloc &) { __atomic_store_n(&oom, 1, __ATOMIC_RELAXED); }
+                        }
+                    }
+                }
+                if(oom) { filter_ok = false; }
+                else {
+                    size_t tot = 0;
+                    for(int t = 0; t < max_t; t++) {tot += thr_need[(size_t) t].size();}
+                    needs_raise.reserve(tot);
+                    for(int t = 0; t < max_t; t++) {
+                        needs_raise.insert(needs_raise.end(), thr_need[(size_t) t].begin(), thr_need[(size_t) t].end());
+                    }
+                }
+            } else
+#endif
+            {
+                for(int k = 0; k < n; k++) {
+                    const int i = idx[k];
+                    if(i < 0 || i >= max_slot) {continue;}
+                    const int no = hfath[i];
+                    if(no < 0) {continue;}
+                    const int off = no - hbase;
+                    const double vmax = particle_motion_speed_bound(i, P, CellP);
+                    if(off < 0 || off >= hnum || hnodes[off].vmax < vmax) {needs_raise.push_back(i);}
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            filter_ok = false;
+        }
+        if(filter_ok) {
+            for(size_t k = 0; k < needs_raise.size(); k++) {
+                if(raise_chain_motion_bound(needs_raise[k], 1)) {any_changed = 1;}
+            }
+            if(any_changed) {mode_b_tree_note_bound_change();}
+            return;
+        }
+    }
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
@@ -772,6 +903,7 @@ void gravity_note_set_positions(const int *idx, int n)
             if(Nodes[no].len >= need) {continue;}
             Nodes[no].len = (MyFloat) (need * (1. + 1.e-6)); /* slack for roundoff */
             force_soa_raise_len(no, Nodes[no].len);
+            mode_b_host_tree_sync_node(no);
             any_changed = 1;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
             {
@@ -795,26 +927,66 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        const int *hfath = (hv && hv->father) ? hv->father : Father;
+        const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+        const int hbase = hv ? hv->tree_base : 0;
+        const int hnum  = hnodes ? hv->num_nodes : 0;
+        const int max_t = omp_get_max_threads();
+        std::vector<std::vector<int>> thr_sync;
+        int sync_oom = 0;
+        if(hv) {
+            try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
+        }
         int bad_rate = 0, any_changed = 0;
-        #pragma omp parallel for schedule(static) reduction(|:bad_rate,any_changed)
-        for(int k = 0; k < n; k++)
+        #pragma omp parallel num_threads(max_t) reduction(|:bad_rate,any_changed)
         {
-            const int i = idx[k];
-            if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
-            if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
-            const double rate = particle_radius_growth_rate(i, P);
-            if(!std::isfinite(rate)) {bad_rate |= 1; continue;}
-            for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+            const int tid = omp_get_thread_num();
+            std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+            #pragma omp for schedule(static)
+            for(int k = 0; k < n; k++)
             {
-                /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
-                 * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
-                if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
-                any_changed |= 1;
-                if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
+                const int i = idx[k];
+                if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
+                if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
+                const double rate = particle_radius_growth_rate(i, P);
+                if(!std::isfinite(rate)) {bad_rate |= 1; continue;}
+                int no = hfath[i];
+                if(no < 0) {continue;}
+                if(hnodes) {
+                    const int off0 = no - hbase;
+                    if(off0 >= 0 && off0 < hnum && hnodes[off0].divVmax >= rate) {continue;}
+                }
+                for(; no >= 0; )
                 {
-                    #pragma omp critical(PendingTopnodeRadiusGrowth)
+                    /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
+                     * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
+                    if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
+                    any_changed |= 1;
+                    if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
+                        try { loc_sync->push_back(no); }
+                        catch(const std::bad_alloc &) { __atomic_store_n(&sync_oom, 1, __ATOMIC_RELAXED); }
+                    }
+                    const int off = no - hbase;
+                    const unsigned int bf = (hnodes && off >= 0 && off < hnum) ? hnodes[off].bitflags : Nodes[no].u.d.bitflags;
+                    if(bf & (1u << BITFLAG_TOPLEVEL))
                     {
-                        list_pending_topnode(no);
+                        #pragma omp critical(PendingTopnodeRadiusGrowth)
+                        {
+                            list_pending_topnode(no);
+                        }
+                    }
+                    no = (hnodes && off >= 0 && off < hnum) ? hnodes[off].father : Nodes[no].u.d.father;
+                }
+            }
+        }
+        if(hv && any_changed) {
+            if(sync_oom) {
+                mode_b_host_tree_invalidate();
+            } else {
+                for(size_t t = 0; t < thr_sync.size(); t++) {
+                    if(!thr_sync[t].empty()) {
+                        mode_b_host_tree_sync_nodes(thr_sync[t].data(), (int) thr_sync[t].size());
                     }
                 }
             }
@@ -840,6 +1012,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             /* A node already bounding the rate has ancestors that do too. */
             if(Extnodes[no].divVmax >= rate) {break;}
             Extnodes[no].divVmax = rate;
+            mode_b_host_tree_sync_node(no);
             any_changed = 1;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
@@ -961,7 +1134,7 @@ void gravity_flush_pending_motion_bounds(void)
             /* a particle was placed in this top leaf (gravity_note_set_positions) */
             if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
             /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
-            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len); any_changed = 1;}
+            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len); mode_b_host_tree_sync_node(no); any_changed = 1;}
             const MyFloat vmax = all[r].vmax;
             while(no >= 0)
             {
@@ -969,7 +1142,7 @@ void gravity_flush_pending_motion_bounds(void)
                 const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
                 if(vmax_bounded && divv_bounded) {break;}
                 if(!vmax_bounded) {raise_node_motion_bound(no, vmax); any_changed = 1;}
-                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; any_changed = 1;}
+                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; mode_b_host_tree_sync_node(no); any_changed = 1;}
 #else
                 if(Extnodes[no].vmax >= vmax) {break;}
                 raise_node_motion_bound(no, vmax);
@@ -1199,6 +1372,7 @@ void force_finish_kick_nodes(void)
             Nodes[nk].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
             Extnodes[nk].Ti_lastkicked = All.Ti_Current;
           }
+        mode_b_host_tree_sync_nodes(uniq, nuniq);
       }
 
     myfree(acc);
@@ -1275,6 +1449,7 @@ void force_drift_node(int no, integertime time1)
      * seven callers funnel through here, and a future eighth is covered without
      * anyone remembering. */
     gpu_node_dirty_claim(no);
+    mode_b_host_tree_sync_node(no);
 
 }
 
@@ -1314,6 +1489,11 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
   const int n_act_hmax = (int) ActiveParticleList.size();
+  const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+  const int *hfath = (hv && hv->father) ? hv->father : Father;
+  const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+  const int hbase = hv ? hv->tree_base : 0;
+  const int hnum  = hnodes ? hv->num_nodes : 0;
 #ifdef _OPENMP
   const int hmax_chunk = gizmo_omp_particle_chunk((long long) n_act_hmax);
   const int hmax_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_hmax);
@@ -1324,105 +1504,165 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
     const int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
       {
-        int pno = Father[i];
+        int pno = hfath[i];
         while(pno >= 0)
         {
-            if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
-            tree_node_bring_current_locked(pno, All.Ti_Current);
-            pno = Nodes[pno].u.d.father;
+            const int off = pno - hbase;
+            if(hnodes && off >= 0 && off < hnum) {
+                if(hnodes[off].ti_current == (long long) All.Ti_Current) {break;}
+                if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+                tree_node_bring_current_locked(pno, All.Ti_Current);
+                pno = hnodes[off].father;
+            } else {
+                if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+                tree_node_bring_current_locked(pno, All.Ti_Current);
+                pno = Nodes[pno].u.d.father;
+            }
         }
       }
   }
   /* Phase 2: update hmax/divVmax/per-type bands with atomics (parallel). */
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
+  int hmax_max_t = 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
+  if(hmax_thr) {hmax_max_t = omp_get_max_threads(); if(hmax_max_t < 1) {hmax_max_t = 1;}}
 #endif
-  for (int idx = 0; idx < n_act_hmax; idx++)
+  std::vector<std::vector<int>> hmax_thr_sync;
+  int hmax_sync_oom = 0;
+  if(hv) {
+      try { hmax_thr_sync.resize((size_t) hmax_max_t); } catch(const std::bad_alloc &) { hmax_sync_oom = 1; }
+  }
+#ifdef _OPENMP
+#pragma omp parallel if(hmax_thr) num_threads(hmax_max_t)
+#endif
   {
-    int i = ActiveParticleList[idx];
-    if(P[i].Mass > 0)
-      {
-        int no = Father[i];
-        double divVel = particle_radius_growth_rate(i, P);
-
-        /* Mode B per-type band: conservative across every leaf-policy-selectable
-         * source. Helper covers KernelRadius / ForceSoftening / AGS_KernelRadius
-         * (when defined) uniformly per type. */
-        int per_type_band = (int)P[i].Type;
-        double per_type_htmp = force_hmax_per_type_particle_radius(i);
-
-        /* Scalar `hmax` eligibility (legacy semantics): non-AGS-FORALL builds → gas only;
-         * AGS-FORALL builds → any Mass>0 type.  Non-eligible particles still update
-         * per-type bands above, but MUST NOT leak their KernelRadius into the scalar
-         * band (which feeds downstream cross-rank exchange and legacy walkers).
-         * `divVmax` grows every band the node holds, so it takes the growth rate of
-         * every member whose radius a drift advances by it, whatever the band. */
-#if defined(ADAPTIVE_GRAVSOFT_FORALL)
-        const int scalar_eligible = 1;
-#else
-        const int scalar_eligible = (P[i].Type == 0);
+    int tid = 0;
+#ifdef _OPENMP
+    if(hmax_thr) {tid = omp_get_thread_num();}
 #endif
-        const int divv_eligible = particle_radius_drifts_with_divergence_P(i, P);
-
-        while(no >= 0)
-        {
-            /* Scalar `hmax` source: legacy gas-KR or AGS-KR per ADAPTIVE_GRAVSOFT_FORALL. */
-#if defined(ADAPTIVE_GRAVSOFT_FORALL)
-            double kernrad_temp = P[i].AGS_KernelRadius;
-            if(P[i].Type == 0) {kernrad_temp = P[i].KernelRadius;}
-            double htmp = DMIN(kernrad_temp, All.MaxKernelRadius);
-#else
-            double htmp = (P[i].Type == 0) ? DMIN(P[i].KernelRadius, All.MaxKernelRadius) : 0.0;
+    std::vector<int> *loc_sync = (hv && !hmax_sync_oom && tid < (int) hmax_thr_sync.size()) ? &hmax_thr_sync[(size_t) tid] : nullptr;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, hmax_chunk)
 #endif
-            /* A walk climbs only while it raises something; one that stops here found a value at least its own,
-               and the thread that put it there carries it up the same chain. */
-            const int per_type_grew = atomic_max_double(&Extnodes[no].hmax_per_type[per_type_band], per_type_htmp);
-            int scalar_grew = scalar_eligible ? atomic_max_double(&Extnodes[no].hmax, htmp) : 0;
-            if(divv_eligible && atomic_max_double(&Extnodes[no].divVmax, divVel))
-            {
-                scalar_grew = 1;   /* a divVmax rise alone joins the cross-rank exchange like any other */
-            }
-            if(scalar_grew || per_type_grew)
-            {
-                gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
-                if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
-                {
-                    #pragma omp critical(DomainListAppendHmax)
-                    {
-                        if(Extnodes[no].Flag != GlobFlag)
-                        {
-                            Extnodes[no].Flag = GlobFlag;
-                            DomainList[DomainNumChanged++] = no;
-                        }
-                    }
-                    break;
-                }
-            }
-            else
-                break;
+    for (int idx = 0; idx < n_act_hmax; idx++)
+    {
+      int i = ActiveParticleList[idx];
+      if(P[i].Mass > 0)
+        {
+          int no = hfath[i];
+          double divVel = particle_radius_growth_rate(i, P);
 
-            no = Nodes[no].u.d.father;
+          /* Mode B per-type band: conservative across every leaf-policy-selectable
+           * source. Helper covers KernelRadius / ForceSoftening / AGS_KernelRadius
+           * (when defined) uniformly per type. */
+          int per_type_band = (int)P[i].Type;
+          double per_type_htmp = force_hmax_per_type_particle_radius(i);
+
+          /* Scalar `hmax` eligibility (legacy semantics): non-AGS-FORALL builds -> gas only;
+           * AGS-FORALL builds -> any Mass>0 type. */
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+          const int scalar_eligible = 1;
+#else
+          const int scalar_eligible = (P[i].Type == 0);
+#endif
+          const int divv_eligible = particle_radius_drifts_with_divergence_P(i, P);
+
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+          double kernrad_temp = P[i].AGS_KernelRadius;
+          if(P[i].Type == 0) {kernrad_temp = P[i].KernelRadius;}
+          const double htmp = DMIN(kernrad_temp, All.MaxKernelRadius);
+#else
+          const double htmp = (P[i].Type == 0) ? DMIN(P[i].KernelRadius, All.MaxKernelRadius) : 0.0;
+#endif
+          if(hnodes && no >= 0) {
+              const int off0 = no - hbase;
+              if(off0 >= 0 && off0 < hnum) {
+                  const ModeBHostNode &hn0 = hnodes[off0];
+                  if(hn0.hmax_per_type[per_type_band] >= per_type_htmp &&
+                     (!scalar_eligible || hn0.hmax >= htmp) &&
+                     (!divv_eligible || hn0.divVmax >= divVel)) {
+                      no = -1;
+                  }
+              }
+          }
+          while(no >= 0)
+          {
+              /* A walk climbs only while it raises something; one that stops here found a value at least its own,
+                 and the thread that put it there carries it up the same chain. */
+              const int per_type_grew = atomic_max_double(&Extnodes[no].hmax_per_type[per_type_band], per_type_htmp);
+              int scalar_grew = scalar_eligible ? atomic_max_double(&Extnodes[no].hmax, htmp) : 0;
+              if(divv_eligible && atomic_max_double(&Extnodes[no].divVmax, divVel))
+              {
+                  scalar_grew = 1;   /* a divVmax rise alone joins the cross-rank exchange like any other */
+              }
+              if(scalar_grew || per_type_grew)
+              {
+                  gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
+                  if(loc_sync && !__atomic_load_n(&hmax_sync_oom, __ATOMIC_RELAXED)) {
+                      try { loc_sync->push_back(no); }
+                      catch(const std::bad_alloc &) { __atomic_store_n(&hmax_sync_oom, 1, __ATOMIC_RELAXED); }
+                  }
+                  const int off = no - hbase;
+                  const unsigned int bf = (hnodes && off >= 0 && off < hnum) ? hnodes[off].bitflags : Nodes[no].u.d.bitflags;
+                  if(bf & (1u << BITFLAG_TOPLEVEL))
+                  {
+                      #pragma omp critical(DomainListAppendHmax)
+                      {
+                          if(Extnodes[no].Flag != GlobFlag)
+                          {
+                              Extnodes[no].Flag = GlobFlag;
+                              DomainList[DomainNumChanged++] = no;
+                          }
+                      }
+                      break;
+                  }
+              }
+              else
+                  break;
+
+              const int off = no - hbase;
+              no = (hnodes && off >= 0 && off < hnum) ? hnodes[off].father : Nodes[no].u.d.father;
+          }
+          /* The source-reach map compares the new radius with the one it was built with (O(1)); a leaf whose member outgrew it is
+             shipped stale like a band that grew. */
+          if(!source_reach_map_member_covered(i, per_type_htmp, divv_eligible ? divVel : 0.0))
+          {
+          int leaf_node = hfath[i];
+          while(leaf_node >= 0) {
+              const int loff = leaf_node - hbase;
+              if(hnodes && loff >= 0 && loff < hnum) {
+                  if(hnodes[loff].bitflags & (1u << BITFLAG_TOPLEVEL)) {break;}
+                  leaf_node = hnodes[loff].father;
+              } else {
+                  if(Nodes[leaf_node].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {break;}
+                  leaf_node = Nodes[leaf_node].u.d.father;
+              }
+          }
+          if(leaf_node >= 0 && source_reach_map_mark_stale(topleaf_map.topleaf_of(leaf_node, All.TreeNodeIndexBase)))
+          {
+              #pragma omp critical(DomainListAppendHmax)
+              {
+                  if(Extnodes[leaf_node].Flag != GlobFlag)
+                  {
+                      Extnodes[leaf_node].Flag = GlobFlag;
+                      DomainList[DomainNumChanged++] = leaf_node;
+                  }
+              }
+          }
+          }
         }
-        /* The source-reach map compares the new radius with the one it was built with (O(1)); a leaf whose member outgrew it is
-           shipped stale like a band that grew. */
-        if(!source_reach_map_member_covered(i, per_type_htmp, divv_eligible ? divVel : 0.0))
-        {
-        int leaf_node = Father[i];
-        while(leaf_node >= 0 && !(Nodes[leaf_node].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) {leaf_node = Nodes[leaf_node].u.d.father;}
-        if(leaf_node >= 0 && source_reach_map_mark_stale(topleaf_map.topleaf_of(leaf_node, All.TreeNodeIndexBase)))
-        {
-            #pragma omp critical(DomainListAppendHmax)
-            {
-                if(Extnodes[leaf_node].Flag != GlobFlag)
-                {
-                    Extnodes[leaf_node].Flag = GlobFlag;
-                    DomainList[DomainNumChanged++] = leaf_node;
-                }
-            }
-        }
-        }
+    }
+  }
+  if(hv) {
+      if(hmax_sync_oom) {
+          mode_b_host_tree_invalidate();
+      } else {
+          for(size_t t = 0; t < hmax_thr_sync.size(); t++) {
+              if(!hmax_thr_sync[t].empty()) {
+                  mode_b_host_tree_sync_nodes(hmax_thr_sync[t].data(), (int) hmax_thr_sync[t].size());
+              }
+          }
       }
   }
 }
@@ -1543,9 +1783,13 @@ void force_update_hmax(void)
       /* Two-phase OpenMP remote top-tree climb (mirrors force_update_hmax_local_host):
        * Phase 1 brings every ancestor along changed topleaf chains to All.Ti_Current
        * via tree_node_bring_current_locked; Phase 2 propagates hmax/divVmax/per-type
-       * bands upward via atomic_max_double + gpu_node_dirty_claim. */
+       * bands upward via atomic_max_double + gpu_node_dirty_claim, collecting raised
+       * nodes per thread for post-barrier ModeBHostTreeView sync. */
+      const ModeBHostTreeView *hv_rem = mode_b_host_tree_view_if_ready();
+      int rem_max_t = 1;
 #ifdef _OPENMP
       const int rem_thr = (totDomainNumChanged >= 256) ? 1 : 0;
+      if(rem_thr) {rem_max_t = omp_get_max_threads(); if(rem_max_t < 1) {rem_max_t = 1;}}
 #pragma omp parallel for schedule(dynamic, 64) if(rem_thr)
 #endif
       for(int idx = 0; idx < totDomainNumChanged; idx++)
@@ -1560,32 +1804,62 @@ void force_update_hmax(void)
               pno = Nodes[pno].u.d.father;
             }
         }
+      std::vector<std::vector<int>> rem_thr_sync;
+      int rem_sync_oom = 0;
+      if(hv_rem) {
+          try { rem_thr_sync.resize((size_t) rem_max_t); } catch(const std::bad_alloc &) { rem_sync_oom = 1; }
+      }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 64) if(rem_thr)
+#pragma omp parallel if(rem_thr) num_threads(rem_max_t)
 #endif
-      for(int idx = 0; idx < totDomainNumChanged; idx++)
-        {
-          int pno = rec_all[idx].node;
-          if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {pno = Nodes[pno].u.d.father;} /* to avoid that the hmax is updated twice */
+      {
+        int tid = 0;
+#ifdef _OPENMP
+        if(rem_thr) {tid = omp_get_thread_num();}
+#endif
+        std::vector<int> *loc_sync = (hv_rem && !rem_sync_oom && tid < (int) rem_thr_sync.size()) ? &rem_thr_sync[(size_t) tid] : nullptr;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 64)
+#endif
+        for(int idx = 0; idx < totDomainNumChanged; idx++)
+          {
+            int pno = rec_all[idx].node;
+            if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {pno = Nodes[pno].u.d.father;} /* to avoid that the hmax is updated twice */
 
-          while(pno >= 0)
-            {
-              /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
-               * while ANY of the 8 fields grew (a remote update that only grows one
-               * per-type band must still propagate up the tree, just like scalar hmax). */
-              int any_grew = 0;
-              if(atomic_max_double(&Extnodes[pno].hmax, rec_all[idx].hmax))       {any_grew = 1;}
-              if(atomic_max_double(&Extnodes[pno].divVmax, rec_all[idx].divVmax)) {any_grew = 1;}
-              for(int t = 0; t < 6; t++)
-                {
-                  if(atomic_max_double(&Extnodes[pno].hmax_per_type[t], rec_all[idx].hmax_per_type[t])) {any_grew = 1;}
+            while(pno >= 0)
+              {
+                /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
+                 * while ANY of the 8 fields grew (a remote update that only grows one
+                 * per-type band must still propagate up the tree, just like scalar hmax). */
+                int any_grew = 0;
+                if(atomic_max_double(&Extnodes[pno].hmax, rec_all[idx].hmax))       {any_grew = 1;}
+                if(atomic_max_double(&Extnodes[pno].divVmax, rec_all[idx].divVmax)) {any_grew = 1;}
+                for(int t = 0; t < 6; t++)
+                  {
+                    if(atomic_max_double(&Extnodes[pno].hmax_per_type[t], rec_all[idx].hmax_per_type[t])) {any_grew = 1;}
+                  }
+                if(!any_grew) {break;}
+                gpu_node_dirty_claim(pno);   /* its mirror is repaired like a drifted node's, also when it was already current */
+                if(loc_sync && !__atomic_load_n(&rem_sync_oom, __ATOMIC_RELAXED)) {
+                    try { loc_sync->push_back(pno); }
+                    catch(const std::bad_alloc &) { __atomic_store_n(&rem_sync_oom, 1, __ATOMIC_RELAXED); }
                 }
-              if(!any_grew) {break;}
-              gpu_node_dirty_claim(pno);   /* its mirror is repaired like a drifted node's, also when it was already current */
 
-              pno = Nodes[pno].u.d.father;
-            }
-        }
+                pno = Nodes[pno].u.d.father;
+              }
+          }
+      }
+      if(hv_rem) {
+          if(rem_sync_oom) {
+              mode_b_host_tree_invalidate();
+          } else {
+              for(size_t t = 0; t < rem_thr_sync.size(); t++) {
+                  if(!rem_thr_sync[t].empty()) {
+                      mode_b_host_tree_sync_nodes(rem_thr_sync[t].data(), (int) rem_thr_sync[t].size());
+                  }
+              }
+          }
+      }
 
       myfree(rec_all);
       myfree(rec_loc);

@@ -46,4 +46,15 @@ struct MechFBGasDelta
 };
 
 
+/* Bounded device- and host-writable index list recording which MechFBGasDelta
+ * slots transitioned N_injected from 0 to 1. count[0] is the atomic cursor and
+ * count[1] is the overflow flag (when nonzero or indices==NULL, consumers fall
+ * back to scanning the full buffer). Trivially copyable for device lambdas. */
+struct MechFBTouchedList
+{
+    int *indices;
+    int *count;
+    int  cap;
+};
+
 #endif /* GALSF_FB_MECHANICAL */

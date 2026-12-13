@@ -281,6 +281,7 @@ void gizmo_full_drift_to(integertime time1)
        otherwise skip and costs nothing else -- the alternative is a false claim that
        suppresses the very scan that would notice it. */
     if(drift_particles_batch(NULL, NumPart, time1) == 0) {g_last_full_drift_Ti = time1;}
+    nlr_mode_b_sym_step_cache_invalidate();
     /* drift_particle just multiplied KernelRadius by kernel_radius_drift_factor for every
      * particle. Mark the whole pool h-dirty so the next
      * NGL build / next ghost_exchange refreshes compact_xyzh.h from current P[].
@@ -334,7 +335,10 @@ void move_particles(integertime time1)
     /* drift_particle just multiplied KernelRadius for each active particle
      * (predict.cc:160,229). Mark h-dirty for both GPU SIDX tracker and host
      * glt cache via the SSOT helper. */
-    if(n_active > 0) gizmo_mark_kernel_radius_dirty_indices(active_idx.data(), n_active);
+    if(n_active > 0) {
+        gizmo_mark_kernel_radius_dirty_indices(active_idx.data(), n_active);
+        nlr_mode_b_sym_step_cache_invalidate();
+    }
 }
 
 

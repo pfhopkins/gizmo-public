@@ -48,6 +48,7 @@ int BoundedPeerExchangeCore::reserve(int ntask)
     const size_t n = (size_t) (ntask > 0 ? ntask : 1);
     try {
         sent_counts.reserve(n); recv_counts.reserve(n);
+        send_pairs.reserve(2 * n); recv_pairs.reserve(2 * n);
         reqs_query_send.reserve(n); reqs_reply_recv.reserve(n);
         reply_recv_peer.reserve(n); reply_recv_status.reserve(n); reqs_group_query.reserve(n);
         reqs_reply_send.reserve(n); reply_send_group_start.reserve(n);
@@ -58,13 +59,15 @@ int BoundedPeerExchangeCore::reserve(int ntask)
 void BoundedPeerExchangeCore::release_storage()
 {
     std::vector<int>().swap(sent_counts); std::vector<int>().swap(recv_counts);
+    std::vector<int>().swap(send_pairs); std::vector<int>().swap(recv_pairs);
     std::vector<MPI_Request>().swap(reqs_query_send);
     std::vector<MPI_Request>().swap(reqs_reply_recv); std::vector<int>().swap(reply_recv_peer);
     std::vector<MPI_Status>().swap(reply_recv_status); std::vector<MPI_Request>().swap(reqs_group_query);
     std::vector<MPI_Request>().swap(reqs_reply_send); std::vector<int>().swap(reply_send_group_start);
 }
 
-void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch)
+void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch,
+                                              int my_more_rounds, int *any_more_rounds_out)
 {
     const int nt = NTask;
     sent_counts.assign(nt, 0);
@@ -76,15 +79,36 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
     reply_send_group_start.clear();
     reply_recvs_done = false;
     next_peer = 0;
-    if(nt <= 1) {return;}
+    if(nt <= 1) {
+        if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
+        return;
+    }
 
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) continue;
         sent_counts[p] = counts_to_peer[p];
     }
-    /* one collective, rather than a message to and from every rank; this rank's own entries are zero both ways */
+    /* one collective, rather than a message to and from every rank; this rank's own count entry is zero both ways */
     const double t0 = dt_count_exch ? MPI_Wtime() : 0.0;
-    MPI_Alltoall(sent_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    if(any_more_rounds_out) {
+        const size_t n2 = (size_t) 2 * (size_t) nt;
+        send_pairs.assign(n2, 0);
+        recv_pairs.assign(n2, 0);
+        const int more_flag = my_more_rounds ? 1 : 0;
+        for(int p = 0; p < nt; p++) {
+            send_pairs[(size_t) 2 * (size_t) p]     = sent_counts[p];
+            send_pairs[(size_t) 2 * (size_t) p + 1] = more_flag;
+        }
+        MPI_Alltoall(send_pairs.data(), 2, MPI_INT, recv_pairs.data(), 2, MPI_INT, MPI_COMM_WORLD);
+        int any_more = 0;
+        for(int p = 0; p < nt; p++) {
+            recv_counts[p] = recv_pairs[(size_t) 2 * (size_t) p];
+            any_more |= recv_pairs[(size_t) 2 * (size_t) p + 1];
+        }
+        *any_more_rounds_out = any_more;
+    } else {
+        MPI_Alltoall(sent_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    }
     if(dt_count_exch) {*dt_count_exch += MPI_Wtime() - t0;}
 }
 

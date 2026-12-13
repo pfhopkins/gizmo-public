@@ -22,6 +22,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
+#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView host-DRAM mirror lifecycle */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
@@ -547,6 +548,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
+    mode_b_host_tree_invalidate();   /* invalidate host-DRAM Mode-B mirror before rebuilding canonical tree */
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -917,6 +919,7 @@ let_build_attempt:
         }
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
+        if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         if(building_gravity_tree && !not_whole_tree_any)
         {
@@ -2616,6 +2619,7 @@ void force_tree_note_type_presence(int particle)
         const int has_mirror = (soa && soa->bitflags && k_soa >= 0);
         if(!(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
         if(has_mirror && !(soa->bitflags[k_soa] & bit)) {soa->bitflags[k_soa] |= bit;}
+        mode_b_host_tree_sync_node(no);
         no = Nodes[no].u.d.father;
     }
 }
@@ -2652,6 +2656,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     if(TreeReconstructFlag)
     {
         Father[ichild] = g_force_global_topology_valid ? Father[iparent] : -1;
+        mode_b_host_tree_invalidate();
         return;
     }
 #endif
@@ -2676,6 +2681,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         if(htmp > Extnodes[father].hmax_per_type[ptype]) {
             Extnodes[father].hmax_per_type[ptype] = (MyFloat)htmp;
         }
+        mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
     }
     /* Keep SoA walk-mirror coherent with the AoS Extnodes
      * change above.  hmax is read by the walk's opening criteria (vmax was
@@ -3031,6 +3037,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     unsigned char *payload_loaded = (unsigned char *) ws;
 #endif
     int n_records = 0;
+    const ModeBHostTreeView *hv_grav = mode_b_host_tree_view_if_ready();
+    const int *nextnode_host = (hv_grav && hv_grav->nextnode) ? hv_grav->nextnode : Nextnode;
 #define GRAV_WALK_MASK_SET(mask, m)  ((mask)[(m) / GRAV_WALK_MASK_BITS] |= (1ULL << ((m) % GRAV_WALK_MASK_BITS)))
 #define GRAV_WALK_MASK_TEST(mask, m) (((mask)[(m) / GRAV_WALK_MASK_BITS] >> ((m) % GRAV_WALK_MASK_BITS)) & 1ULL)
 
@@ -3769,7 +3777,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] =
                 DomainNodeIndex[no - (treeBase + maxNodes + maxForeignNodes)];
                 if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                no = Nextnode[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
+                no = nextnode_host[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
@@ -3941,7 +3949,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 
         /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
         if(no < treeSlots) {
-            no = Nextnode[no];
+            no = nextnode_host[no];
         } else {
             no = nop->u.d.sibling;
         }
@@ -5339,6 +5347,7 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 void force_tree_retire_for_repartition(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being retired */
+    mode_b_host_tree_invalidate();   /* retain host-DRAM capacity across repartition */
     if(!tree_allocated_flag) {return;}
 
     gpu_gravity_tree_alias_nextnode(NULL, 0);
@@ -5378,6 +5387,7 @@ void force_tree_retire_for_repartition(void)
 void force_treefree(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being freed */
+    mode_b_host_tree_free();         /* release host-DRAM Mode-B mirror on full tree teardown */
     force_toptree_skel_cache_release();
     if(tree_allocated_flag)
     {
@@ -5666,6 +5676,7 @@ void ewald_force(int iii, int jjj, int kkk, double x[3], double force[3])
 void force_refresh_node_moments(void)
 {
     int i, k, no;
+    mode_b_host_tree_invalidate();
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
     /* GPU moment-refresh kernel computes local-tree node
@@ -5719,6 +5730,7 @@ void force_refresh_node_moments(void)
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
+        if(pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");

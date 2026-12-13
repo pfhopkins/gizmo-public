@@ -23,6 +23,8 @@
 #ifndef MODE_B_LOCAL_WALKER_H
 #define MODE_B_LOCAL_WALKER_H
 
+#include <stddef.h>
+#include <stdint.h>
 #include <vector>
 #include <algorithm>
 
@@ -108,6 +110,102 @@ struct ModeBTopleafMap {
  * Call outside parallel regions; the reference is valid until the next tree build. */
 const ModeBTopleafMap &mode_b_topleaf_map_current(void);
 
+/* Compact read-only host-DRAM mirror of local tree nodes, Nextnode[], and Father[] for
+ * Mode-B host tree walks and host hmaxupdate when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places
+ * canonical Nodes[]/Extnodes[] in device HBM. Zero mirror allocation on CPU-only or
+ * host-placed GPU builds (coherency hooks execute as O(1) no-ops).
+ *
+ * Retained-memory bound (pure host DRAM, 0 B device HBM):
+ *   sizeof(ModeBHostNode) * Numnodestree + sizeof(int) * (2 * TreeParticleSlots + NTopleaves)
+ * Vector capacity is retained across tree rebuilds (mode_b_host_tree_invalidate) to avoid
+ * page-fault churn and released on full tree teardown (mode_b_host_tree_free).
+ *
+ * Layout: 128 B (two 64 B cache lines) per local node so ONEWAY walks touch only line 0
+ * (center, len, vmax, ti_current, nextnode, sibling, bitflags, father) and SYMMETRIC walks
+ * add line 1 (divVmax, hmax_per_type[6], hmax). Kept coherent via full rebuild on
+ * force_treebuild / force_refresh_node_moments / restart load, invalidation on teardown /
+ * domain decomposition / non-repaired rearrange, and incremental pointer/Father sync on
+ * rearrange_particle_sequence (TreeRearrangeBatch), hmax, kick, motion-bound,
+ * position-set, and particle-insertion updates. */
+struct alignas(64) ModeBHostNode {
+    double center[3];
+    double len;
+    double vmax;
+    long long ti_current;
+    int nextnode;
+    int sibling;
+    unsigned int bitflags;
+    int father;
+    double divVmax;
+    double hmax_per_type[6];
+    double hmax;
+};
+static_assert(sizeof(ModeBHostNode) == 128, "ModeBHostNode must span exactly two 64-byte cache lines");
+static_assert(offsetof(ModeBHostNode, divVmax) == 64, "ModeBHostNode symmetric fields must start on cache line 1");
+
+struct ModeBHostTreeView {
+    const ModeBHostNode *nodes;
+    const int *nextnode;
+    const int *father;
+    int tree_base;
+    int num_nodes;
+    int tree_slots;
+    int ntopleaves;
+};
+
+struct ModeBHostTreeMutableView {
+    ModeBHostNode *nodes;
+    int *nextnode;
+    int *father;
+    int tree_base;
+    int num_nodes;
+    int tree_slots;
+    int ntopleaves;
+};
+
+/* Build/refresh the host-DRAM view during an already-global tree-build, moment-refresh,
+ * or restart-load phase (never from per-step Mode-B walks, so tiny-N steps never pay
+ * O(Numnodestree + NumPart) work). Safe no-op on CPU/host builds or on host OOM. */
+void mode_b_host_tree_build(void);
+/* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
+const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
+/* Populates *out and returns 1 iff the host-DRAM view is active and valid for in-place
+ * standing-tree pointer maintenance (TreeRearrangeBatch); otherwise returns 0. */
+int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
+/* Lifecycle & incremental coherency hooks (all O(1) no-ops when the view is not active). */
+void mode_b_host_tree_invalidate(void);
+void mode_b_host_tree_free(void);
+void mode_b_host_tree_sync_node(int no);
+void mode_b_host_tree_sync_nodes(const int *nodes, int n);
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr);
+void mode_b_host_tree_refresh_nodes_from_device(void);
+void mode_b_host_tree_swap_father(int a, int b);
+void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
+                                int father, int ptype, double htmp, double new_hmax);
+/* Monotonic epoch advanced whenever any standing-tree bound (len, vmax, divVmax,
+ * hmax_per_type, ti_current, or topology) mutates — regardless of whether the host
+ * tree mirror is active — so split-prep caches never serve stale live node bounds. */
+uint64_t mode_b_host_tree_bound_epoch(void);
+void     mode_b_host_tree_note_bound_change(void);
+static inline uint64_t mode_b_tree_bound_epoch(void) { return mode_b_host_tree_bound_epoch(); }
+static inline void     mode_b_tree_note_bound_change(void) { mode_b_host_tree_note_bound_change(); }
+
+/* Read-only top-leaf geometry and canonical symmetric node-bound prediction at `ti_now`.
+ * Uses the host tree snapshot `hv` when available and falls back to live Nodes[]/Extnodes[],
+ * sharing the exact drift-widening, radius-growth, and MODE_B_NODE_H_SLACK logic of the walker. */
+void mode_b_predict_topleaf_bounds(int leaf_node,
+                                   const ModeBHostTreeView *hv,
+                                   integertime ti_now,
+                                   unsigned int type_mask,
+                                   double j_reach_scale,
+                                   integertime *last_ti,
+                                   double *last_dt_widen,
+                                   double center_out[3],
+                                   double *len_out,
+                                   double *node_h_out,
+                                   double *vmax_out,
+                                   double *divvmax_out);
+
 /* Per-query export sink — the WRITE half. add() records, for the CURRENT
  * query, the DomainNodeIndex start-nodes to export to each owning peer task
  * (legacy pseudo-node export: after_condition_unthreaded.h:19-67). Reused
@@ -141,6 +239,8 @@ struct ModeBExportSink {
  * mode==0 walk: one traversal, two sinks, each gated by its own predicate
  * (candidates by the per-type leaf test, exports by the scalar reach) — see
  * the ModeBWalkReach table in mode_b_local_walker.cc. */
+struct SourceReachSplitPrep;
+
 void mode_b_walk_and_export(const double pos[3],
                             double h_q,
                             unsigned int type_mask,
@@ -151,29 +251,10 @@ void mode_b_walk_and_export(const double pos[3],
                             ModeBExportSink& sink,
                             double j_reach_scale = 1.0);
 
-struct SourceReachSplitPrep;
-
-/* Monotonic epoch advanced whenever any standing-tree bound (len, vmax, divVmax,
- * hmax_per_type, ti_current, or topology) mutates so split-prep caches never
- * serve stale live node bounds. */
-uint64_t mode_b_tree_bound_epoch(void);
-void     mode_b_tree_note_bound_change(void);
-
-/* Bring remote top leaf `leaf_node` current at All.Ti_Current and snapshot its live geometry
- * and per-type symmetric reach bound for split symmetric export discovery. */
-void mode_b_snapshot_topleaf_bounds(int leaf_node,
-                                    unsigned int type_mask,
-                                    double j_reach_scale,
-                                    double center_out[3],
-                                    double *half_len_out,
-                                    double *node_h_out,
-                                    double *vmax_out,
-                                    double *divvmax_out);
-
-/* Split symmetric pure-export walk: replaces wide symmetric top-tree traversal with a narrow
- * ONEWAY h_q top-tree walk plus a direct scan over the query's SourceReachEntry list (gated by
- * live canonical node bounds), falling back to mode_b_walk_and_export() when outside linear work
- * bounds or when source_reach_map_query_leaf() returns -1. */
+/* Split symmetric pure-export walk: when `split_prep` is valid and the query lies inside an
+ * owned top-leaf cube, splits r < max(h_q, s*h_j) into a narrow ONEWAY h_q top-tree walk plus a
+ * direct scan of the query's SourceReachEntry list (gated by live node bounds), falling back to
+ * mode_b_walk_and_export() otherwise.  `leaf_scratch` is a per-thread reused buffer. */
 void mode_b_walk_and_export_split(const double pos[3],
                                   double h_q,
                                   unsigned int type_mask,
@@ -200,6 +281,11 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   int n_nodes,
                                   std::vector<int>& out,
                                   double j_reach_scale = 1.0);
+
+/* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
+ * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes
+ * when an iterative one-way search shrinks h_q below its cached envelope radius. */
+int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no);
 
 /* Targeted-export eligibility gate RETIRED. Every Mode-B loop now
  * routes via targeted export: the sender's SYMMETRIC node prune uses the cross-rank
@@ -228,6 +314,34 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
                                         mode_b_radius_policy_t radius_policy,
                                         double j_reach_scale,
                                         std::vector<int>& cands);
+
+/* Batched Mode-B lazy drift: collects distinct stale local candidates across all queries
+ * using strictly O(N_stale_touched) memory (no O(num_local) allocation), drifts them in
+ * parallel on host threads via drift_particle() (never invoking Kokkos/arena/move_particles),
+ * and issues one bulk gizmo_mark_kernel_radius_dirty_indices() call. Returns 0 on success,
+ * nonzero on allocation failure BEFORE mutating any particle (caller falls back to per-query
+ * mode_b_drift_and_filter_candidates). */
+int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_active_cands);
+
+/* Read-only post-drift candidate filter: compacts cands in place (preserving walk order)
+ * keeping exactly those satisfying (pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale).
+ * Thread-safe across distinct cands vectors once all candidates are drifted to All.Ti_Current. */
+void mode_b_filter_candidates_post_drift(const double pos[3],
+                                         double h_q,
+                                         unsigned int type_mask,
+                                         int search_mode,
+                                         mode_b_radius_policy_t radius_policy,
+                                         double j_reach_scale,
+                                         std::vector<int>& cands);
+
+size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
+                                                 double h_q,
+                                                 unsigned int type_mask,
+                                                 int search_mode,
+                                                 mode_b_radius_policy_t radius_policy,
+                                                 double j_reach_scale,
+                                                 int *cands,
+                                                 size_t n);
 
 /* Batched parallel variant of mode_b_drift_and_filter_candidates() across a query batch:
  * processes queries in bounded chunks, deduplicating undrifted local candidates per chunk

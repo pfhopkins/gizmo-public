@@ -172,31 +172,48 @@ inline const SourceReachEntry *find_entry(const std::vector<SourceReachEntry> &v
 /* Every other rank's top leaf whose cube meets the box (centre c, half widths hw) widened by R: f(leaf, node).  Walks
  * the replicated top-level tree only, never below a top leaf. */
 template <class F>
-void for_remote_leaves_near(const double c[3], const double hw[3], double R, F &&f)
+void for_remote_leaves_near(const double c[3], const double hw[3], double R, const ModeBHostTreeView *hv, F &&f)
 {
     const int base = All.TreeNodeIndexBase;
+    const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+    const int hnum = hnodes ? hv->num_nodes : 0;
     int no = base;
     while(no >= 0) {
-        const struct NODE *nop = &Nodes[no];
+        const int off = no - base;
+        double cx, cy, cz;
+        int sib, nxt;
+        if(hnodes && off >= 0 && off < hnum) {
+            const ModeBHostNode &hn = hnodes[off];
+            cx = hn.center[0]; cy = hn.center[1]; cz = hn.center[2];
+            sib = hn.sibling; nxt = hn.nextnode;
+        } else {
+            const struct NODE *nop = &Nodes[no];
+            cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
+            sib = nop->u.d.sibling; nxt = nop->u.d.nextnode;
+        }
         /* not the node's own length: a leaf the owner grew need not lie inside this rank's copy of its ancestors */
-        const double h = (double) g_top_enclose[no - base];
-        const int near = gx_extended_overlap_wrap_and_test((double) nop->center[0] - c[0], (double) nop->center[1] - c[1],
-                                                           (double) nop->center[2] - c[2], h + hw[0], h + hw[1], h + hw[2], R);
+        const double h = (double) g_top_enclose[off];
+        const int near = gx_extended_overlap_wrap_and_test(cx - c[0], cy - c[1],
+                                                           cz - c[2], h + hw[0], h + hw[1], h + hw[2], R);
         const int leaf = g_map->topleaf_of(no, base);
         if(leaf >= 0) {
             if(near && DomainTask[leaf] != ThisTask) {f(leaf, no);}
-            no = nop->u.d.sibling;
+            no = sib;
         } else {
-            no = near ? nop->u.d.nextnode : nop->u.d.sibling;
+            no = near ? nxt : sib;
         }
     }
 }
 
 /* Build this rank's lists for its own leaves T.  Returns 0 on success; 1 if a member's reach cannot be bounded or an
  * allocation failed; 2 if a member is not at the current time (a moment refresh mid-step: the next tree build can succeed). */
-int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
+int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, const ModeBHostTreeView *hv)
 {
-    const int tree_slots = All.TreeParticleSlots, local_end = All.TreeNodeIndexBase + MaxNodes;
+    const int tree_slots = All.TreeParticleSlots, base = All.TreeNodeIndexBase, local_end = base + MaxNodes;
+    const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+    const int hnum = hnodes ? hv->num_nodes : 0;
+    const int *hnext = (hv && hv->nextnode) ? hv->nextnode : Nextnode;
+    const int *hfath = (hv && hv->father) ? hv->father : Father;
     int failed = 0, behind = 0;
 #ifdef _OPENMP
 #pragma omp parallel reduction(|:failed, behind)
@@ -223,11 +240,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
             mpos.clear(); mreach.clear(); mtest.clear(); mtype.clear();
             double t_reach_max = 0;
             int nonfinite = 0;   /* a member whose radius cannot be bounded: the build fails, and the leaf is not scanned */
-            const int stop = Nodes[t_node].u.d.sibling;
-            int p = Nodes[t_node].u.d.nextnode;
+            const int t_off = t_node - base;
+            const int stop = (hnodes && t_off >= 0 && t_off < hnum) ? hnodes[t_off].sibling : Nodes[t_node].u.d.sibling;
+            int p = (hnodes && t_off >= 0 && t_off < hnum) ? hnodes[t_off].nextnode : Nodes[t_node].u.d.nextnode;
             while(p >= 0 && p != stop) {
                 if(p < tree_slots) {
-                    if(Father[p] >= 0 && P[p].Mass > 0) {
+                    if(hfath[p] >= 0 && P[p].Mass > 0) {
                         if(P[p].Ti_current != All.Ti_Current) {behind = 1;}
                         const double h = SOURCE_REACH_RADIUS_MARGIN * force_hmax_per_type_particle_radius(p);
                         g_covered[p] = float_at_or_below(h);
@@ -238,16 +256,24 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                         mreach.push_back(h); mtest.push_back(test); mtype.push_back((int) P[p].Type);
                         if(test > t_reach_max) {t_reach_max = test;}
                     }
-                    p = Nextnode[p];
-                } else if(p >= All.TreeNodeIndexBase && p < local_end) {
-                    p = Nodes[p].u.d.nextnode;
+                    p = hnext[p];
+                } else if(p >= base && p < local_end) {
+                    const int poff = p - base;
+                    p = (hnodes && poff >= 0 && poff < hnum) ? hnodes[poff].nextnode : Nodes[p].u.d.nextnode;
                 } else {
                     break;   /* an own leaf holds only local nodes and particles */
                 }
             }
             const int nm = (int) mreach.size();
-            const double tc[3] = {(double) Nodes[t_node].center[0], (double) Nodes[t_node].center[1], (double) Nodes[t_node].center[2]};
-            const double th = 0.5 * (double) Nodes[t_node].len, thw[3] = {th, th, th};
+            double tc[3], th;
+            if(hnodes && t_off >= 0 && t_off < hnum) {
+                tc[0] = hnodes[t_off].center[0]; tc[1] = hnodes[t_off].center[1]; tc[2] = hnodes[t_off].center[2];
+                th = 0.5 * hnodes[t_off].len;
+            } else {
+                tc[0] = (double) Nodes[t_node].center[0]; tc[1] = (double) Nodes[t_node].center[1]; tc[2] = (double) Nodes[t_node].center[2];
+                th = 0.5 * (double) Nodes[t_node].len;
+            }
+            const double thw[3] = {th, th, th};
             if(nm == 0 || nonfinite) {continue;}
             /* member offsets from the leaf's centre, under the box wrap, and their box */
             moff.resize(3 * (size_t) nm);
@@ -263,9 +289,16 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
             std::sort(mord.begin(), mord.end(), [&](int a, int b) {return mtest[a] > mtest[b];});
             const double bc[3] = {tc[0] + 0.5 * (blo[0] + bhi[0]), tc[1] + 0.5 * (blo[1] + bhi[1]), tc[2] + 0.5 * (blo[2] + bhi[2])};
             const double bhw[3] = {0.5 * (bhi[0] - blo[0]), 0.5 * (bhi[1] - blo[1]), 0.5 * (bhi[2] - blo[2])};
-            for_remote_leaves_near(tc, thw, t_reach_max, [&](int u, int u_node) {
-                const double uc[3] = {(double) Nodes[u_node].center[0], (double) Nodes[u_node].center[1], (double) Nodes[u_node].center[2]};
-                const double uh = 0.5 * (double) Nodes[u_node].len;
+            for_remote_leaves_near(tc, thw, t_reach_max, hv, [&](int u, int u_node) {
+                const int u_off = u_node - base;
+                double uc[3], uh;
+                if(hnodes && u_off >= 0 && u_off < hnum) {
+                    uc[0] = hnodes[u_off].center[0]; uc[1] = hnodes[u_off].center[1]; uc[2] = hnodes[u_off].center[2];
+                    uh = 0.5 * hnodes[u_off].len;
+                } else {
+                    uc[0] = (double) Nodes[u_node].center[0]; uc[1] = (double) Nodes[u_node].center[1]; uc[2] = (double) Nodes[u_node].center[2];
+                    uh = 0.5 * (double) Nodes[u_node].len;
+                }
                 SourceReachEntry e;
                 e.t_leaf = t; e.u_leaf = u;
                 double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, rr[6] = {-1, -1, -1, -1, -1, -1};
@@ -374,6 +407,10 @@ void build_now(int usable)
 #pragma omp parallel for schedule(static) if(n_cov >= 8192)
 #endif
         for(int i = 0; i < n_cov; i++) {g_covered[(size_t) i] = -1.0f;}
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+        const int base = All.TreeNodeIndexBase;
+        const int hnum = hnodes ? hv->num_nodes : 0;
         g_own.clear();
         g_leaf_to_own_slot.resize((size_t) NTopleaves);
 #ifdef _OPENMP
@@ -382,6 +419,17 @@ void build_now(int usable)
         for(int t = 0; t < NTopleaves; t++) {
             g_leaf_to_own_slot[(size_t) t] = -1;
             const int no = DomainNodeIndex[t];
+            const int off = no - base;
+            double vmax_l, divvmax_l, len_l;
+            if(hnodes && off >= 0 && off < hnum) {
+                vmax_l = hnodes[off].vmax;
+                divvmax_l = hnodes[off].divVmax;
+                len_l = hnodes[off].len;
+            } else {
+                vmax_l = (double) Extnodes[no].vmax;
+                divvmax_l = (double) Extnodes[no].divVmax;
+                len_l = (double) Nodes[no].len;
+            }
             /* top-leaf moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax
                exchanges raised top-leaf divVmax before hydro, and vmax is not raised until
                post-hydro kicks; every rank rounds each leaf's bounds down to the same allowance
@@ -390,9 +438,9 @@ void build_now(int usable)
              * Nodes[no].len, Extnodes[no].vmax/divVmax, and g_lifetime_drift are replicated at
              * top-leaf flush (any local excess before flush only makes the owner's cap slightly
              * more conservative in source_reach_map_verdict(), which already marks the leaf stale). */
-            const double raw_widen  = TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, g_lifetime_drift);
-            const double raw_growth = (double) Extnodes[no].divVmax * g_lifetime_drift;
-            const double max_widen  = SOURCE_REACH_MAX_WIDEN_LEAF_MULT * (double) Nodes[no].len;
+            const double raw_widen  = TREE_NODE_WIDENING_DELTA(vmax_l, g_lifetime_drift);
+            const double raw_growth = divvmax_l * g_lifetime_drift;
+            const double max_widen  = SOURCE_REACH_MAX_WIDEN_LEAF_MULT * len_l;
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
             g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
         }
@@ -404,24 +452,32 @@ void build_now(int usable)
             for(int s = 0; s < wrote; s++) {
                 const int t = own_ids[(size_t) s];
                 const int no = DomainNodeIndex[t];
-                OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
+                const int off = no - base;
+                const double len_l = (hnodes && off >= 0 && off < hnum) ? hnodes[off].len : (double) Nodes[no].len;
+                OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * len_l);
                 own.recv_first = own.recv_end = 0;
                 g_own.push_back(own);
                 g_leaf_to_own_slot[(size_t) t] = s;
             }
         }
         /* pruning sizes of the replicated top-level tree, from the leaves up (children sit above their father in Nodes) */
-        const int base = All.TreeNodeIndexBase;
         g_top_enclose.assign(NTopnodes, 0.0f);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(NTopnodes >= 8192)
 #endif
-        for(int k = 0; k < NTopnodes; k++) {g_top_enclose[k] = float_at_or_above(0.5 * (double) Nodes[base + k].len);}
+        for(int k = 0; k < NTopnodes; k++) {
+            const double len_k = (hnodes && k < hnum) ? hnodes[k].len : (double) Nodes[base + k].len;
+            g_top_enclose[k] = float_at_or_above(0.5 * len_k);
+        }
         for(int k = NTopnodes - 1; k >= 1; k--) {
-            const int f = Nodes[base + k].u.d.father - base;
+            const int f = ((hnodes && k < hnum) ? hnodes[k].father : Nodes[base + k].u.d.father) - base;
             if(f < 0 || f >= NTopnodes) {continue;}
             double d = 0;
-            for(int c = 0; c < 3; c++) {d = DMAX(d, fabs((double) Nodes[base + k].center[c] - (double) Nodes[base + f].center[c]));}
+            if(hnodes && k < hnum && f < hnum) {
+                for(int c = 0; c < 3; c++) {d = DMAX(d, fabs(hnodes[k].center[c] - hnodes[f].center[c]));}
+            } else {
+                for(int c = 0; c < 3; c++) {d = DMAX(d, fabs((double) Nodes[base + k].center[c] - (double) Nodes[base + f].center[c]));}
+            }
             const double need = d + (double) g_top_enclose[k];
             if(need > (double) g_top_enclose[f]) {g_top_enclose[f] = float_at_or_above(need);}
         }
@@ -430,7 +486,7 @@ void build_now(int usable)
 #else
         std::vector<std::vector<SourceReachEntry>> per_thread(1);
 #endif
-        const int lists = build_own_lists(per_thread);
+        const int lists = build_own_lists(per_thread, hv);
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         const int nthr = (int) per_thread.size();
         size_t total = 0;
@@ -835,10 +891,24 @@ int source_reach_map_query_leaf(const double pos[3])
     if(slot < 0) {return -1;}
     /* the lists were tested against the cube at the build; the key clamps a position outside the extent to a boundary
        leaf, so the position is checked against that cube */
-    const struct NODE *nop = &Nodes[DomainNodeIndex[leaf]];
+    const int leaf_node = DomainNodeIndex[leaf];
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    double cx, cy, cz;
+    if(hv && hv->nodes) {
+        const int off = leaf_node - hv->tree_base;
+        if(off >= 0 && off < hv->num_nodes) {
+            cx = hv->nodes[off].center[0]; cy = hv->nodes[off].center[1]; cz = hv->nodes[off].center[2];
+        } else {
+            const struct NODE *nop = &Nodes[leaf_node];
+            cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
+        }
+    } else {
+        const struct NODE *nop = &Nodes[leaf_node];
+        cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
+    }
     const double hw = (double) g_own[slot].half_len;
     double s[3];
-    gx_extended_wrapped_separation((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hw, &s[0], &s[1], &s[2]);
+    gx_extended_wrapped_separation(cx - pos[0], cy - pos[1], cz - pos[2], hw, &s[0], &s[1], &s[2]);
     if(!(s[0] <= hw && s[1] <= hw && s[2] <= hw)) {return -1;}
     return slot;
 }
@@ -848,18 +918,30 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
 {
     if(!g_valid || g_now_ti != All.Ti_Current || query_leaf < 0 || leaf < 0 || leaf >= NTopleaves) {return -1;}
     if(!(j_reach_scale <= g_scale_max) || g_stale[leaf]) {return -1;}
-    const struct NODE *nop = &Nodes[leaf_node];
-    const double hn = 0.5 * (double) nop->len;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    double center[3], hn, vmax_l, divvmax_l;
+    if(hv && hv->nodes && (leaf_node - hv->tree_base) >= 0 && (leaf_node - hv->tree_base) < hv->num_nodes) {
+        const ModeBHostNode &hnode = hv->nodes[leaf_node - hv->tree_base];
+        center[0] = hnode.center[0]; center[1] = hnode.center[1]; center[2] = hnode.center[2];
+        hn = 0.5 * hnode.len;
+        vmax_l = hnode.vmax;
+        divvmax_l = hnode.divVmax;
+    } else {
+        const struct NODE *nop = &Nodes[leaf_node];
+        center[0] = (double) nop->center[0]; center[1] = (double) nop->center[1]; center[2] = (double) nop->center[2];
+        hn = 0.5 * (double) nop->len;
+        vmax_l = (double) Extnodes[leaf_node].vmax;
+        divvmax_l = (double) Extnodes[leaf_node].divVmax;
+    }
     /* r < h_q: the query's own radius against the leaf's box */
-    if(gx_extended_overlap_wrap_and_test((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hn, hn, hn, h_q)) {return 1;}
+    if(gx_extended_overlap_wrap_and_test(center[0] - pos[0], center[1] - pos[1], center[2] - pos[2], hn, hn, hn, h_q)) {return 1;}
     /* r < s h_j: only while the leaf has moved and grown no more than its lists allowed for */
-    const double widen = TREE_NODE_WIDENING_DELTA((double) Extnodes[leaf_node].vmax, g_now_drift);
-    const double growth = (double) Extnodes[leaf_node].divVmax * g_now_drift;
+    const double widen = TREE_NODE_WIDENING_DELTA(vmax_l, g_now_drift);
+    const double growth = divvmax_l * g_now_drift;
     if(!(widen <= (double) g_widen_allowed[leaf]) || !(growth <= (double) g_growth_allowed[leaf])) {return -1;}
     const OwnLeaf &own = g_own[query_leaf];
     const SourceReachEntry *e = find_entry(g_recv, own.recv_first, own.recv_end, own.leaf, leaf, 1);
     if(!e) {return 0;}
-    const double center[3] = {(double) nop->center[0], (double) nop->center[1], (double) nop->center[2]};
     return source_reach_entry_overlaps(*e, center, widen, growth, pos, type_mask, j_reach_scale);
 }
 
@@ -878,8 +960,10 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     }
     prep.type_mask = type_mask;
     prep.j_reach_scale = j_reach_scale;
-    /* Single-source-of-truth per-leaf snapshot and fallback eligibility predicate. */
-    auto eval_leaf = [&](int leaf) -> unsigned char {
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const integertime ti_now = All.Ti_Current;
+    /* Single-source-of-truth per-leaf read-only bound prediction and fallback eligibility predicate. */
+    auto eval_leaf = [&](int leaf, integertime &last_ti, double &last_dt_widen) -> unsigned char {
         SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
         if(DomainTask[leaf] == ThisTask) {
             rp.node_h = 0.0;
@@ -887,9 +971,11 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
             return (unsigned char) 0;
         }
         const int leaf_node = DomainNodeIndex[leaf];
-        double leaf_vmax = 0.0, leaf_divvmax = 0.0;
-        mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
-                                       rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+        double leaf_len = 0.0, leaf_vmax = 0.0, leaf_divvmax = 0.0;
+        mode_b_predict_topleaf_bounds(leaf_node, hv, ti_now, type_mask, j_reach_scale,
+                                      &last_ti, &last_dt_widen,
+                                      rp.center, &leaf_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+        rp.half_len = 0.5 * leaf_len;
         rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
         rp.growth = leaf_divvmax * g_now_drift;
         const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
@@ -910,10 +996,12 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
         for(int blk = 0; blk < nblk; blk++) {
             const int lo = (int)((long long) NTopleaves * blk / nblk);
             const int hi = (int)((long long) NTopleaves * (blk + 1) / nblk);
+            integertime last_ti = -1;
+            double last_dt_widen = 0.0;
             int local_cnt = 0;
             for(int leaf = lo; leaf < hi; leaf++) {
                 if(fb_total.load(std::memory_order_relaxed) > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
-                if(eval_leaf(leaf)) {
+                if(eval_leaf(leaf, last_ti, last_dt_widen)) {
                     const long long tot = fb_total.fetch_add(1, std::memory_order_relaxed) + 1;
                     if(tot > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
                     if(local_cnt < SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {blk_fb[blk][local_cnt++] = leaf;}
@@ -944,14 +1032,18 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
         return;
     }
 #endif
-    for(int leaf = 0; leaf < NTopleaves; leaf++) {
-        if(eval_leaf(leaf)) {
-            if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
-                prep.remote.clear();
-                prep.fallback_leaves.clear();
-                return;
+    {
+        integertime last_ti = -1;
+        double last_dt_widen = 0.0;
+        for(int leaf = 0; leaf < NTopleaves; leaf++) {
+            if(eval_leaf(leaf, last_ti, last_dt_widen)) {
+                if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+                    prep.remote.clear();
+                    prep.fallback_leaves.clear();
+                    return;
+                }
+                try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.remote.clear(); prep.fallback_leaves.clear(); prep.valid = 0; return;}
             }
-            try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.remote.clear(); prep.fallback_leaves.clear(); prep.valid = 0; return;}
         }
     }
     prep.valid = 1;

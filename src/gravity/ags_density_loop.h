@@ -331,6 +331,7 @@ struct AgsDensitySpec {
     static constexpr bool keeps_neighbour_mass_positive = true;   /* its only neighbour writes are the wakeup flags */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: only j-writes are gated atomic_max(wakeup)+atomic_or(need_wakeup), both order-invariant, no read-back */
     static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes nothing: after_iter writes the active's own P[i] fields */
+    static constexpr bool after_iter_host_parallel_safe      = true;   /* after_iter touches only this active's own P[i]/scratch/radius */
 
     /* search_mode is ONEWAY: the legacy ags_density CSR builder used
      * NGB_SEARCH_ONEWAY, and the pair predicate is one-way (r < h_i only —

@@ -43,6 +43,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"      /* gizmo_gpu_place_shared */
@@ -249,6 +250,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
     });
     Kokkos::fence("gpu_force_finish_kick_apply");
     gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq);
+    mode_b_host_tree_sync_nodes_from_device(d_uniq, nuniq, uniq_host);
     if(transient) {gizmo_gpu_free_device(dev_buf);}
     return 1;
 }
@@ -330,9 +332,18 @@ extern "C" void gpu_force_update_tree(void)
 #else
     const size_t rt_bytes = 0;
 #endif
-    /* flags: claim cursor, claim overflow, a kicked node found not current; then the claim list and
-     * the top-level node indices it starts from */
-    const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_active_alloc + 3 + claim_cap + (size_t) n_top) * sizeof(int);
+    /* flags: claim cursor, claim overflow, a kicked node found not current,
+     * vmax-raised cursor, vmax-raised overflow; then the claim list, vmax list,
+     * and the top-level node indices it starts from. Size vmax_cap independently
+     * of bring_chains_only so full-sweep and already-current kicks still record
+     * every raised Extnodes[].vmax into ModeBHostTreeView. */
+    size_t vmax_cap = 0;
+    if(mode_b_host_tree_view_if_ready() != nullptr && Numnodestree > 0) {
+        const size_t by_chains = (size_t) n_active_cap * claim_depth + (size_t) NTopnodes;
+        vmax_cap = (by_chains < (size_t) Numnodestree) ? by_chains : (size_t) Numnodestree;
+        if(vmax_cap == 0) { vmax_cap = 1; }
+    }
+    const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_active_alloc + 5 + claim_cap + vmax_cap + (size_t) n_top) * sizeof(int);
     const size_t want_bytes = rt_bytes + int_bytes;
     char *scratch_dev = NULL;
     bool scratch_transient = false;
@@ -393,12 +404,13 @@ extern "C" void gpu_force_update_tree(void)
     int *domain_count_dev = scratch_ok ? domain_list_dev + ntop : NULL;
     int *active_dev       = scratch_ok ? domain_count_dev + 1 : NULL;
     int *flags_dev        = scratch_ok ? active_dev + n_active_alloc : NULL;
-    int *claim_list_dev   = scratch_ok ? flags_dev + 3 : NULL;
-    int *top_nodes_dev    = scratch_ok ? claim_list_dev + claim_cap : NULL;
+    int *claim_list_dev   = scratch_ok ? flags_dev + 5 : NULL;
+    int *vmax_raised_dev  = (scratch_ok && vmax_cap > 0) ? (claim_list_dev + claim_cap) : NULL;
+    int *top_nodes_dev    = scratch_ok ? (claim_list_dev + claim_cap + vmax_cap) : NULL;
 
     if(scratch_ok) {
         domain_count_dev[0] = 0;
-        flags_dev[0] = flags_dev[1] = flags_dev[2] = 0;
+        flags_dev[0] = flags_dev[1] = flags_dev[2] = flags_dev[3] = flags_dev[4] = 0;
         DomainList = domain_list_dev;   /* redirect global ptr to UVM buffer */
         /* Copy active-particle index list into its slice of the scratch buffer. */
         if(n_active_cap > 0) {memcpy(active_dev, ActiveParticleList.data(), n_active_cap * sizeof(int));}
@@ -464,6 +476,8 @@ extern "C" void gpu_force_update_tree(void)
             if(flags_dev[1] || gpu_device_node_list_bring_current(claim_list_dev, flags_dev[0], All.TreeNodeIndexBase,
                                                            gpu_gravity_tree_capacity(), ti_now) != 0) {
                 drift_rc = gpu_force_drift_nodes(ti_now);
+            } else if(flags_dev[0] > 0) {
+                mode_b_host_tree_sync_nodes_from_device(claim_list_dev, flags_dev[0], claim_list_dev);
             }
         } else {
             drift_rc = gpu_force_drift_nodes(ti_now);
@@ -496,6 +510,10 @@ extern "C" void gpu_force_update_tree(void)
         unsigned int         *soa_bitflags  = (soa_u ? soa_u->bitflags : NULL);
         integertime          *soa_node_ti   = (soa_u ? soa_u->node_ti : NULL);
         int                  *kick_not_current = flags_dev + 2;
+        int                  *vmax_raised_cursor = flags_dev + 3;
+        int                  *vmax_raised_overflow = flags_dev + 4;
+        int                  *vmax_raised_list = vmax_raised_dev;
+        const int             vmax_raised_cap_i = (int) vmax_cap;
         const unsigned int    kicked_bit    = (1u << BITFLAG_NODEHASBEENKICKED);
         if(bring_chains_only) {GlobFlag++;}   /* the claim pass used the previous value */
         int                   gflag = GlobFlag;
@@ -578,7 +596,16 @@ extern "C" void gpu_force_update_tree(void)
                         Kokkos::atomic_add(&Ex[no].sink_dp[k], sink_dp[k]);
                     }
 #endif
-                    gpu_atomic_max_myfloat(&Ex[no].vmax, vmax);
+                    const int vmax_grew = gpu_atomic_raise_myfloat(&Ex[no].vmax, vmax);
+                    if(vmax_grew) {
+                        if(vmax_raised_list) {
+                            const int vslot = Kokkos::atomic_fetch_add(vmax_raised_cursor, 1);
+                            if(vslot < vmax_raised_cap_i) {vmax_raised_list[vslot] = no;}
+                            else {Kokkos::atomic_store(vmax_raised_overflow, 1);}
+                        } else {
+                            Kokkos::atomic_store(vmax_raised_overflow, 1);
+                        }
+                    }
                     /* The walk's mirror, raised with the AoS. This is the DEVICE kick
                        route; the host route raises it in force_kick_node. Both then
                        reach force_finish_kick_nodes, which raises the merged
@@ -616,6 +643,13 @@ extern "C" void gpu_force_update_tree(void)
             printf("Task=%d gpu_force_update_tree: a node on a kick chain was not current at the kick time; its kick would be folded over the wrong interval\n", ThisTask);
             fflush(stdout);
             endrun(929705);
+        }
+        if(mode_b_host_tree_view_if_ready() != nullptr) {
+            if(flags_dev[4] || !vmax_raised_dev) {
+                mode_b_host_tree_refresh_nodes_from_device();
+            } else if(flags_dev[3] > 0) {
+                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev);
+            }
         }
 
         /* The kernel clamps its writes to the DomainList slice, so a count past
@@ -792,13 +826,14 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
         const int n_claimed = flags_dev[0];
 
-        if(n_claimed > 0
-           && gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0
-           && gpu_force_drift_nodes(ti_now) != 0)
-        {
-            printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
-            endrun(929711);
-            return 0;
+        if(n_claimed > 0) {
+            if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) == 0) {
+                mode_b_host_tree_sync_nodes_from_device(claim_list_dev, n_claimed, claim_list_dev);
+            } else if(gpu_force_drift_nodes(ti_now) != 0) {
+                printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
+                endrun(929711);
+                return 0;
+            }
         }
     }
 
@@ -865,8 +900,15 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
        nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
     {
         const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
-        for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
-        if(raised_flags_dev[1]) {gpu_node_dirty_mark_unsafe();}
+        if(raised_flags_dev[1]) {
+            gpu_node_dirty_mark_unsafe();
+            mode_b_host_tree_refresh_nodes_from_device();
+        } else if(n_raised > 0) {
+            if(gpu_device_node_list_publish(raised_list_dev, n_raised, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
+                for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
+            }
+            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev);
+        }
     }
     DomainNumChanged = domain_count_dev[0];
     if(DomainNumChanged > ntop)

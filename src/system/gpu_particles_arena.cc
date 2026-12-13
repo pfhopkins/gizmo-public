@@ -508,6 +508,10 @@ extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
 
 /* See the header for why the storage is per-caller and why the refresh is
    unconditional. */
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
 {
     if(!storage || !view) {return 1;}
@@ -516,17 +520,46 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
                                   All.ComovingIntegrationOn ? 1 : 0);
     if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
 
+    const size_t bytes = 2u * (size_t) DRIFT_TABLE_LENGTH * sizeof(double);
+    int need_fill = 0;
     if(!*storage) {
-        *storage = (double *) gizmo_gpu_alloc_shared(2 * DRIFT_TABLE_LENGTH * sizeof(double), NULL);
+        *storage = (double *) gizmo_gpu_alloc_shared(bytes, NULL);
         if(!*storage) {
             gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        gizmo_gpu_place_shared(*storage, bytes, GPU_TREE_STORAGE_PLACEMENT, "drift_kick_table");
+        need_fill = 1;
     }
-    for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
-        (*storage)[i]                      = DriftTable[i];
-        (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+    /* DriftTable / GravKickTable are populated once in init_drift_table() and never change
+     * unless TimeBegin/TimeMax/Timebase_interval change; track up to 4 caller mirrors so
+     * distinct callers (gpu_gravtree / gpu_force_drift) avoid per-call host writes into
+     * device-preferred SharedSpace. */
+    struct DriftTableSlot { double *ptr; double log_beg, log_max, tb; };
+    static DriftTableSlot s_slots[4] = {};
+    int slot_idx = -1;
+    for(int k = 0; k < 4; k++) {
+        if(s_slots[k].ptr == *storage) { slot_idx = k; break; }
+    }
+    if(slot_idx < 0) {
+        for(int k = 0; k < 4; k++) {
+            if(s_slots[k].ptr == NULL) { slot_idx = k; break; }
+        }
+    }
+    if(need_fill || slot_idx < 0 ||
+       s_slots[slot_idx].ptr != *storage ||
+       s_slots[slot_idx].log_beg != DriftTable_logTimeBegin ||
+       s_slots[slot_idx].log_max != DriftTable_logTimeMax ||
+       s_slots[slot_idx].tb      != All.Timebase_interval)
+    {
+        for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
+            (*storage)[i]                      = DriftTable[i];
+            (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+        }
+        if(slot_idx >= 0) {
+            s_slots[slot_idx] = DriftTableSlot{*storage, DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval};
+        }
     }
     *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
                                   DriftTable_logTimeBegin, DriftTable_logTimeMax,

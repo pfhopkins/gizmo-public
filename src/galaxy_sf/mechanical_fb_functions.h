@@ -114,6 +114,16 @@ static struct MechFBGasDelta *mechfb_target_gas_delta(
     return home_gas_delta;  /* unreachable */
 }
 
+KOKKOS_INLINE_FUNCTION
+static void mechfb_touched_record(const struct MechFBTouchedList &tl, int idx)
+{
+    if (tl.count == nullptr) {return;}
+    if (tl.indices == nullptr || tl.cap <= 0) {Kokkos::atomic_store(&tl.count[1], 1); return;}
+    const int slot = Kokkos::atomic_fetch_add(&tl.count[0], 1);
+    if (slot < tl.cap) {tl.indices[slot] = idx;}
+    else               {Kokkos::atomic_store(&tl.count[1], 1);}
+}
+
 /* Per-source (star) input to kernel. Host packs once per mode via
  * particle2in_addFB_fromstars + P[i].Area_weighted_sum. */
 struct MechFBLocalIn
@@ -369,12 +379,11 @@ static void mechanical_fb_pair_kernel(
     struct MechFBGasDelta *ghost_gas_delta,
     int  num_local_gas,
     int  num_local_particles,
+    const struct MechFBTouchedList &home_touched,
+    const struct MechFBTouchedList &ghost_touched,
     const Vec3<double>& dp,  /* = local.Pos - P[j].Pos, nearest_xyz-corrected */
     double r2,
-    struct MechFBOut& myout,
-    int *d_touched_local_gas = nullptr,
-    int *d_n_touched_local_gas = nullptr,
-    int  touched_local_gas_cap = 0)
+    struct MechFBOut& myout)
 {
     const bool is_ghost = (j >= num_local_particles);
     if(P[j].Type != 0) return;
@@ -581,13 +590,15 @@ static void mechanical_fb_pair_kernel(
     }
 
     /* atomic accumulation into the per-gas delta struct */
+    if (is_ghost && ghost_gas_delta == nullptr) {return;}
     struct MechFBGasDelta *gd =
         mechfb_target_gas_delta(j, num_local_gas, num_local_particles,
                                 home_gas_delta, ghost_gas_delta);
+    if (gd == nullptr) {return;}
     const int prev_n = Kokkos::atomic_fetch_add(&gd->N_injected, 1);
-    if(prev_n == 0 && j < num_local_gas && d_touched_local_gas != nullptr && d_n_touched_local_gas != nullptr) {
-        const int slot = Kokkos::atomic_fetch_add(d_n_touched_local_gas, 1);
-        if(slot < touched_local_gas_cap) { d_touched_local_gas[slot] = j; }
+    if (prev_n == 0) {
+        if (j < num_local_gas)             {mechfb_touched_record(home_touched, j);}
+        else if (j >= num_local_particles) {mechfb_touched_record(ghost_touched, j - num_local_particles);}
     }
     /* Track max wakeup_val across all source events into this receiver,
      * for the host-side direct-dU branch in mechanical_fb.cc to apply as

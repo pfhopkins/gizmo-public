@@ -324,6 +324,10 @@ struct SinkEnv1Spec {
      * Restores legacy KernelRadius-for-all-types symmetric reach. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL;
+    static constexpr bool                    mode_b_sym_step_cache_producer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_topology_invariant = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     /* (3) Writeback policy. */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;

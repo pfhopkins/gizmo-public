@@ -99,6 +99,7 @@ void cellcorrections_calc(void)
         args.num_active  = num_active;
         if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
             args.dispatch_override = NlrForceMode::B;
+            args.global_active_known_nonempty = true;
         }
     }
 

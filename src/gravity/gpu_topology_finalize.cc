@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 
 #include <Kokkos_Core.hpp>
 #if defined(KOKKOS_ENABLE_HIP)
@@ -24,7 +25,9 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "../mesh/mode_b_local_walker.h"
 
 /* Two of the passes that finish a tree build write only the canonical node arrays and do no
  * arithmetic at all -- one clears a handful of ephemeral fields on every node, the other fills the
@@ -346,6 +349,10 @@ extern "C" int gpu_node_reset_ephemeral(int n)
 
 static int *g_gpu_father_live_ptr = NULL;
 
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 extern "C" int *gpu_father_alloc(int tree_particle_slots)
 {
     size_t bytes = (size_t)tree_particle_slots * sizeof(int);
@@ -353,7 +360,10 @@ extern "C" int *gpu_father_alloc(int tree_particle_slots)
     /* NULL on exhaustion, so the caller's controlled-stop path (force_treeallocate)
        fires instead of a hard terminate. */
     int *p = (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
-    if(p) {g_gpu_father_live_ptr = p;}
+    if(p) {
+        g_gpu_father_live_ptr = p;
+        gizmo_gpu_place_shared(p, bytes, GPU_TREE_STORAGE_PLACEMENT, "tree_father");
+    }
     return p;
 }
 
@@ -549,9 +559,15 @@ extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)
 {
     if(bytes == 0) {return NULL;}
     /* NULL on exhaustion, so the caller's controlled-stop path fires instead of a
-       hard terminate. The label names the buffer in the allocation stream. */
+       hard terminate. The label names the buffer in the allocation stream.
+       Nextnode is read by every device gravity walk alongside the SoA mirror, so it
+       takes GPU_TREE_STORAGE_PLACEMENT (0 = no hint by default, 2 = device-preferred on
+       Horizon_GPU), matching the contract documented at gpu_tree_alloc_host_built_bytes(). */
     void *ptr = gizmo_gpu_alloc_shared(bytes, label ? label : "tree_alloc");
     shared_tracked_record(ptr, bytes);
+    if(ptr && label && strcmp(label, "tree_nextnode") == 0) {
+        gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "tree_nextnode");
+    }
     return ptr;
 }
 
@@ -585,6 +601,299 @@ extern "C" void gpu_tree_free_bytes_batch(void *const *ptrs, int count)
     for(int k = 0; k < count; k++) {
         if(ptrs[k]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptrs[k]);}
     }
+}
+
+extern "C" int gpu_tree_node_arrays_on_device(void)
+{
+#if defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) && (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2)
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int gpu_tree_storage_on_device(void)
+{
+#if defined(GPU_TREE_STORAGE_PLACEMENT) && (GPU_TREE_STORAGE_PLACEMENT == 2)
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
+{
+    if(!ptr || count == 0) {return;}
+    Kokkos::parallel_for("gpu_tree_fill_int", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, count),
+                         KOKKOS_LAMBDA(const size_t i) { ptr[i] = value; });
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_tree_fill_int", (int) (count > (size_t) INT_MAX ? INT_MAX : count));
+}
+
+extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes)
+{
+    if(!dst_host || !src_shared || bytes == 0) {return;}
+    if(gizmo_gpu_default_space_is_host()) {
+        memcpy(dst_host, src_shared, bytes);
+        return;
+    }
+    Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+        dst_v((char *) dst_host, bytes);
+    Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+        src_v((const char *) src_shared, bytes);
+    Kokkos::deep_copy(dst_v, src_v);
+}
+
+extern "C" void gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes)
+{
+    if(!dst_shared || !src_shared || bytes == 0) {return;}
+    if(gizmo_gpu_default_space_is_host())
+    {
+        memcpy(dst_shared, src_shared, bytes);
+        return;
+    }
+    const uintptr_t align_mask = ((uintptr_t) dst_shared | (uintptr_t) src_shared) & (uintptr_t) 7u;
+    unsigned char *d_b = (unsigned char *) dst_shared;
+    const unsigned char *s_b = (const unsigned char *) src_shared;
+    if(align_mask == 0u && bytes >= 8u)
+    {
+        const size_t nwords = bytes / 8u;
+        /* Copy via unsigned char* + memcpy into a 64-bit temporary: strict-aliasing compliant
+         * for arbitrary object representations (NODE/extNODE) while lowering to 64-bit HBM loads/stores. */
+        Kokkos::parallel_for("gpu_tree_copy_u64", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, nwords),
+                             KOKKOS_LAMBDA(const size_t i) {
+                                 uint64_t tmp;
+                                 const size_t off = i * (size_t) 8u;
+                                 memcpy(&tmp, s_b + off, sizeof(tmp));
+                                 memcpy(d_b + off, &tmp, sizeof(tmp));
+                             });
+        const size_t tail_off = nwords * 8u;
+        if(tail_off < bytes)
+        {
+            const size_t ntail = bytes - tail_off;
+            Kokkos::parallel_for("gpu_tree_copy_tail", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, ntail),
+                                 KOKKOS_LAMBDA(const size_t i) { d_b[tail_off + i] = s_b[tail_off + i]; });
+        }
+    }
+    else
+    {
+        Kokkos::parallel_for("gpu_tree_copy_u8", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, bytes),
+                             KOKKOS_LAMBDA(const size_t i) { d_b[i] = s_b[i]; });
+    }
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_tree_copy_device_bytes", (int) (bytes > (size_t) INT_MAX ? INT_MAX : bytes));
+}
+
+/* Grow-only pinned host-DRAM backing for ModeBHostTreeView.
+ * Uses GIZMO_KOKKOS_PINNED_HOST_SPACE (Kokkos::SharedHostPinnedSpace) rather than
+ * SharedSpace + host-preferred cudaMemAdvise: guarantees true host-DRAM residency with
+ * direct GPU streaming writes, and never pollutes neighboring SharedSpace suballocations
+ * (where host-preferred cudaMemAdvise breaks .gpu-scope atomics on sm_100).
+ * Freed via gpu_mode_b_host_tree_free() from mode_b_host_tree_free() and gizmo_kokkos_finalize(). */
+static ModeBHostNode *s_mbht_nodes    = NULL;
+static int           *s_mbht_nextnode = NULL;
+static int           *s_mbht_father   = NULL;
+static size_t         s_mbht_nodes_cap = 0;
+static size_t         s_mbht_next_cap  = 0;
+static size_t         s_mbht_fath_cap  = 0;
+
+static void *mbht_alloc_pinned(size_t bytes, const char *label)
+{
+    if(bytes == 0) {return NULL;}
+    try {
+        return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, bytes)
+                     : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(bytes);
+    } catch(const std::exception &) {
+        return NULL;
+    } catch(...) {
+        return NULL;
+    }
+}
+
+static void mbht_free_pinned(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(ptr);}
+}
+
+extern "C" void gpu_mode_b_host_tree_free(void)
+{
+    if(!s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father) {return;}
+    Kokkos::fence();
+    if(s_mbht_nodes)    {mbht_free_pinned(s_mbht_nodes);    s_mbht_nodes    = NULL; s_mbht_nodes_cap = 0;}
+    if(s_mbht_nextnode) {mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap  = 0;}
+    if(s_mbht_father)   {mbht_free_pinned(s_mbht_father);   s_mbht_father   = NULL; s_mbht_fath_cap  = 0;}
+}
+
+static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node(struct ModeBHostNode &dst,
+                                                            const struct NODE &nd,
+                                                            const struct extNODE &ex)
+{
+    dst.center[0]  = (double) nd.center[0];
+    dst.center[1]  = (double) nd.center[1];
+    dst.center[2]  = (double) nd.center[2];
+    dst.len        = (double) nd.len;
+    dst.vmax       = (double) ex.vmax;
+    dst.ti_current = (long long) nd.Ti_current;
+    dst.nextnode   = nd.u.d.nextnode;
+    dst.sibling    = nd.u.d.sibling;
+    dst.bitflags   = nd.u.d.bitflags;
+    dst.father     = nd.u.d.father;
+    dst.divVmax    = (double) ex.divVmax;
+    for(int t = 0; t < 6; t++) {dst.hmax_per_type[t] = (double) ex.hmax_per_type[t];}
+    dst.hmax       = (double) ex.hmax;
+}
+
+extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
+                                         int num_nodes, int tree_slots, int ntopleaves, int n_part_copy)
+{
+    if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        return -1;
+    }
+    if(!nodes_out || !nextnode_out || !father_out) {return -1;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!Nodes_base || !Extnodes_base || !Nextnode || !Father || num_nodes <= 0 || tree_slots <= 0 || ntopleaves < 0) {return -1;}
+
+    const size_t need_nodes = (size_t) num_nodes;
+    const size_t need_next  = (size_t) tree_slots + (size_t) ntopleaves;
+    const size_t need_fath  = (size_t) tree_slots;
+
+    if(need_nodes > s_mbht_nodes_cap || !s_mbht_nodes) {
+        if(s_mbht_nodes) {Kokkos::fence(); mbht_free_pinned(s_mbht_nodes); s_mbht_nodes = NULL; s_mbht_nodes_cap = 0;}
+        const size_t nb = need_nodes * sizeof(ModeBHostNode);
+        s_mbht_nodes = (ModeBHostNode *) mbht_alloc_pinned(nb, "mode_b_host_nodes");
+        if(!s_mbht_nodes) {gpu_mode_b_host_tree_free(); return -1;}
+        s_mbht_nodes_cap = need_nodes;
+    }
+    if(need_next > s_mbht_next_cap || !s_mbht_nextnode) {
+        if(s_mbht_nextnode) {Kokkos::fence(); mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap = 0;}
+        const size_t nb = need_next * sizeof(int);
+        s_mbht_nextnode = (int *) mbht_alloc_pinned(nb, "mode_b_host_nextnode");
+        if(!s_mbht_nextnode) {gpu_mode_b_host_tree_free(); return -1;}
+        s_mbht_next_cap = need_next;
+    }
+    if(need_fath > s_mbht_fath_cap || !s_mbht_father) {
+        if(s_mbht_father) {Kokkos::fence(); mbht_free_pinned(s_mbht_father); s_mbht_father = NULL; s_mbht_fath_cap = 0;}
+        const size_t nb = need_fath * sizeof(int);
+        s_mbht_father = (int *) mbht_alloc_pinned(nb, "mode_b_host_father");
+        if(!s_mbht_father) {gpu_mode_b_host_tree_free(); return -1;}
+        s_mbht_fath_cap = need_fath;
+    }
+
+    ModeBHostNode *dst_nodes = s_mbht_nodes;
+    int *dst_next = s_mbht_nextnode;
+    int *dst_fath = s_mbht_father;
+    const struct NODE *src_nodes = Nodes_base;
+    const struct extNODE *src_ext = Extnodes_base;
+    const int *src_next = Nextnode;
+    const int *src_fath = Father;
+    const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
+
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_mode_b_pack_nodes",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                             KOKKOS_LAMBDA(const int k) {
+            ModeBHostNode dst;
+            gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
+            dst_nodes[k] = dst;
+        });
+
+        Kokkos::parallel_for("gpu_mode_b_pack_links",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, need_next),
+                             KOKKOS_LAMBDA(const size_t i) {
+            if(i < (size_t) n_copy) {
+                dst_next[i] = src_next[i];
+                dst_fath[i] = src_fath[i];
+            } else if(i < (size_t) tree_slots) {
+                dst_next[i] = -1;
+                dst_fath[i] = -1;
+            } else {
+                dst_next[i] = src_next[i];
+            }
+        });
+        exec_space.fence();
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", e.what());
+        return -1;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", "unknown");
+        return -1;
+    }
+    if(gizmo_gpu_check_last_error("gpu_mode_b_host_tree_pack", num_nodes) != 0) {return -1;}
+
+    *nodes_out    = s_mbht_nodes;
+    *nextnode_out = s_mbht_nextnode;
+    *father_out   = s_mbht_father;
+    return 0;
+}
+
+extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,
+                                                      int n, int tree_base, int num_nodes)
+{
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
+    if(!Nodes_base || !Extnodes_base || !node_list_dev || n <= 0 || num_nodes <= 0) {return -1;}
+
+    /* Caller lists (vmax_raised_dev, g_hmax_raised_list, d_uniq) may contain duplicate node indices
+     * when multiple particles raise the same ancestor. Stamp Extnodes_base[off].Flag with a fresh
+     * GlobFlag via atomic_exchange so exactly one device lane packs each distinct node (race-free). */
+    GlobFlag++;
+    const int sync_stamp = GlobFlag;
+    const struct NODE *src_nodes = Nodes_base;
+    struct extNODE *src_ext = Extnodes_base;
+
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_mode_b_sync_nodes",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, n),
+                             KOKKOS_LAMBDA(const int k) {
+            const int off = node_list_dev[k] - tree_base;
+            if(off < 0 || off >= num_nodes) {return;}
+            if(Kokkos::atomic_exchange(&src_ext[off].Flag, sync_stamp) == sync_stamp) {return;}
+            ModeBHostNode dst;
+            gpu_mode_b_pack_one_node(dst, src_nodes[off], src_ext[off]);
+            dst_nodes[off] = dst;
+        });
+        exec_space.fence();
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_sync_nodes", e.what());
+        return -1;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_sync_nodes", "unknown");
+        return -1;
+    }
+    if(gizmo_gpu_check_last_error("gpu_mode_b_sync_nodes", n) != 0) {return -1;}
+    return 0;
+}
+
+extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes)
+{
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
+    if(!Nodes_base || !Extnodes_base || num_nodes <= 0) {return -1;}
+
+    const struct NODE *src_nodes = Nodes_base;
+    const struct extNODE *src_ext = Extnodes_base;
+
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_mode_b_refresh_nodes",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                             KOKKOS_LAMBDA(const int k) {
+            ModeBHostNode dst;
+            gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
+            dst_nodes[k] = dst;
+        });
+        exec_space.fence();
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", e.what());
+        return -1;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", "unknown");
+        return -1;
+    }
+    if(gizmo_gpu_check_last_error("gpu_mode_b_refresh_nodes", num_nodes) != 0) {return -1;}
+    return 0;
 }
 
 

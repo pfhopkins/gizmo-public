@@ -958,6 +958,7 @@ void density(void)
      *       IterScratch.{left,right} are zeroed by the runner at allocation
      *       so the legacy `Left[i] = Right[i] = 0` is already covered. */
     gpu_particles_arena_invalidate();
+    nlr_mode_b_sym_step_cache_invalidate();
     {
         const long n_act_pre = (long) active_list_concat.size();
         const int pre_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_pre);

@@ -100,15 +100,20 @@ void gizmo_mark_kernel_radius_only_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
     gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_RADIUS);
+    nlr_mode_b_sym_step_cache_invalidate();
 }
 void gizmo_mark_position_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
     gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_POSITION);
+    nlr_mode_b_sym_step_cache_invalidate();
 }
 void gizmo_mark_type_dirty(int particle)
 {
-    if(particle >= 0) {gpu_dirty_tracker_mark_indices(&particle, 1, GPU_DIRTY_FIELD_TYPE);}
+    if(particle >= 0) {
+        gpu_dirty_tracker_mark_indices(&particle, 1, GPU_DIRTY_FIELD_TYPE);
+        nlr_mode_b_sym_step_cache_invalidate();
+    }
 }
 
 /* ---- The device leaf mirror (neighbor_list.h).  Position and type of every tree particle slot, indexed by
@@ -130,7 +135,11 @@ static unsigned long long  g_leaf_slots_moved_filled = 0;   /* its value at the 
  * crossover between the two refresh forms has not been priced on its own. */
 #define LEAF_MIRROR_WHOLE_FILL_THRESHOLD (1 << 18)
 
-void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
+void gpu_leaf_mirror_note_slots_moved(void)
+{
+    g_leaf_slots_moved++;
+    nlr_mode_b_sym_step_cache_invalidate();
+}
 
 void gpu_leaf_mirror_release(void)
 {
@@ -4344,10 +4353,12 @@ void gx_motion_target_mark_host(int j)
 void gx_motion_target_set_armed(int armed) {g_motion_targets_armed = armed;}
 int  gx_motion_target_armed(void) {return g_motion_targets_armed;}
 
-void gx_motion_target_consume(void)
+void gx_motion_target_consume(int need_device_fence)
 {
     if(!g_motion_targets.counter || !g_motion_targets.list) {return;}
-    Kokkos::fence();   /* the markers may be device kernels */
+    /* Only device callers write through GPU atomics; host-only Mode B callers
+     * pass need_device_fence = 0 so they skip an unnecessary device fence. */
+    if(need_device_fence) {Kokkos::fence();}
     const int claimed = *g_motion_targets.counter;
     const int n = (claimed < g_motion_targets.capacity) ? claimed : g_motion_targets.capacity;
     if(n > 0) {gizmo_motion_bound_raise(g_motion_targets.list, n);}

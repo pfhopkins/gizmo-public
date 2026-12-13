@@ -4689,6 +4689,9 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
     nlr_mode_a_hbm_mirror_release();
+    extern void mode_b_host_tree_free(void);
+    mode_b_host_tree_free();
+    nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
     density_hbm_gas_mirror_release();
     gradients_dev_pool_release_all();

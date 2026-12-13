@@ -592,11 +592,16 @@ int  gx_motion_target_ensure(int local_particle_slots);
 void gx_motion_target_begin_call(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(void);
+void gx_motion_target_consume(int need_device_fence = 1);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
 void sidx_raise_workspace_release(void);
+
+/* Cross-call Mode-B symmetric neighborhood cache invalidation / shutdown release
+ * (defined in neighbor_loop_runner.cc). Invalidation is an O(1) epoch bump. */
+void nlr_mode_b_sym_step_cache_invalidate(void);
+void nlr_mode_b_sym_step_cache_release(void);
 
 #if defined(KOKKOS_VERSION)   /* device atomics: only a unit that carries Kokkos can compile this */
 /* Mark owned particle j as a motion target for this call.  Exactly one marker

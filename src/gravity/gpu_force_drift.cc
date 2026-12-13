@@ -33,6 +33,8 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "gpu_topology_finalize.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../core/timestep_functions.h"
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
@@ -374,6 +376,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
        discard them without the repair they were recorded for -- and the mirror
        would stay behind with nothing left to say so. */
     if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
+    mode_b_host_tree_refresh_nodes_from_device();
     return 0;
 #endif
 }
@@ -518,6 +521,9 @@ extern "C" int gpu_device_node_list_publish(const int *list, int n, int base, in
  * caller must fall back to the full sweep -- the recorder's fail-safe fired, it overflowed, or
  * an index is outside the mirror.  There is no partial success: a nonzero return means nothing
  * here may be relied on, and the caller sweeps before any walk reads the tree. */
+static int   *dirty_list_shared_     = NULL;
+static size_t dirty_list_shared_cap_ = 0;
+
 extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
 {
     /* ACQUIRE the claim phase before reading what it published, pairing with the fence inside
@@ -538,32 +544,53 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
     }
 
     if(n > 0) {
-        /* The host now writes node records and mirror slots a kernel launched earlier may still
-         * be writing; the device must be idle first. */
-        Kokkos::fence();
-        /* The same interpolator the sweep uses, over the host copy of the same tables. */
-        const struct DriftKickTableView table_view = drift_kick_table_view_host();
-        const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
-
-        /* Each listed node is independent O(1) work, so the threads split the list. */
-        const double max_kernel_radius = (double) All.MaxKernelRadius;
-        int bound_invalid = 0;
-#pragma omp parallel for schedule(static) reduction(|:bound_invalid)
-        for(int i = 0; i < n; i++) {
-            const int no = v.list[i];
-            if(Nodes[no].Ti_current != time1) {
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-                const double dilation = return_node_timestep_dilation_factor(no);
-#else
-                const double dilation = 1.0;
-#endif
-                double dt_drift, dt_widen;
-                node_motion_intervals(Nodes[no].Ti_current, time1, dilation, &table_view, dt_drift, dt_widen);
-                bound_invalid |= gpu_node_drift_apply(Nodes, Extnodes, no, time1, dt_drift, dt_widen, /*fold_kick=*/1, max_kernel_radius);
+        if(gpu_tree_node_arrays_on_device()) {
+            /* Node arrays live in device HBM: run the subset drift+publish on device using
+             * a grow-only SharedSpace copy of v.list (readable by host dilation setup too). */
+            if((size_t) n > dirty_list_shared_cap_ || !dirty_list_shared_) {
+                if(dirty_list_shared_) {
+                    Kokkos::fence();
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dirty_list_shared_);
+                    dirty_list_shared_ = NULL;
+                    dirty_list_shared_cap_ = 0;
+                }
+                size_t cap_new = (size_t) n + ((size_t) n >> 2) + 256u;
+                dirty_list_shared_ = (int *) gizmo_gpu_alloc_shared(cap_new * sizeof(int), "node_dirty_list_shared");
+                if(!dirty_list_shared_) {return 1;}
+                dirty_list_shared_cap_ = cap_new;
             }
-            gpu_node_mirror_publish(mirror, no - v.base, no, Nodes, Extnodes);
+            memcpy(dirty_list_shared_, v.list, (size_t) n * sizeof(int));
+            if(gpu_device_node_list_bring_current(dirty_list_shared_, n, v.base, v.cap, time1) != 0) {return 1;}
+            mode_b_host_tree_sync_nodes_from_device(dirty_list_shared_, n, v.list);
+        } else {
+            /* The host now writes node records and mirror slots a kernel launched earlier may still
+             * be writing; the device must be idle first. */
+            Kokkos::fence();
+            /* The same interpolator the sweep uses, over the host copy of the same tables. */
+            const struct DriftKickTableView table_view = drift_kick_table_view_host();
+            const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
+
+            /* Each listed node is independent O(1) work, so the threads split the list. */
+            const double max_kernel_radius = (double) All.MaxKernelRadius;
+            int bound_invalid = 0;
+#pragma omp parallel for schedule(static) reduction(|:bound_invalid)
+            for(int i = 0; i < n; i++) {
+                const int no = v.list[i];
+                if(Nodes[no].Ti_current != time1) {
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                    const double dilation = return_node_timestep_dilation_factor(no);
+#else
+                    const double dilation = 1.0;
+#endif
+                    double dt_drift, dt_widen;
+                    node_motion_intervals(Nodes[no].Ti_current, time1, dilation, &table_view, dt_drift, dt_widen);
+                    bound_invalid |= gpu_node_drift_apply(Nodes, Extnodes, no, time1, dt_drift, dt_widen, /*fold_kick=*/1, max_kernel_radius);
+                }
+                gpu_node_mirror_publish(mirror, no - v.base, no, Nodes, Extnodes);
+            }
+            node_bound_invalid_report(&bound_invalid, "gpu_node_list_bring_current");
+            mode_b_host_tree_sync_nodes(v.list, n);
         }
-        node_bound_invalid_report(&bound_invalid, "gpu_node_list_bring_current");
     }
 
     /* The claims are answered, so close the epoch: the generation bump invalidates every stamp
@@ -582,6 +609,7 @@ extern "C" void gpu_force_drift_release(void)
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drift_kick_table_dev_);
         drift_kick_table_dev_ = NULL;
     }
+    if(dirty_list_shared_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dirty_list_shared_); dirty_list_shared_ = NULL; dirty_list_shared_cap_ = 0;}
     if(list_index_outside_mirror_dev_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(list_index_outside_mirror_dev_); list_index_outside_mirror_dev_ = NULL;}
     if(node_bound_invalid_dev_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(node_bound_invalid_dev_); node_bound_invalid_dev_ = NULL;}
 }

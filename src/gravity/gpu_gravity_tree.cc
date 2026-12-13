@@ -891,14 +891,15 @@ static inline int nd_is_unsafe_(void) {return __atomic_load_n(&nd_unsafe_, __ATO
 
 static inline void nd_release_storage_(void)
 {
-    if(nd_seen_) {gizmo_gpu_tree_soa_release(nd_seen_); nd_seen_ = NULL;}
-    if(nd_list_) {gizmo_gpu_tree_soa_release(nd_list_); nd_list_ = NULL;}
+    if(nd_seen_) {free(nd_seen_); nd_seen_ = NULL;}
+    if(nd_list_) {free(nd_list_); nd_list_ = NULL;}
     nd_cap_ = 0;
 }
 
 /* Size to the LIVE installed range, and rebuild if it moved. Growing loses the
    epoch on purpose: the slot->index mapping itself changed, so held claims would
-   describe different nodes. */
+   describe different nodes. Host-only allocation: no kernel ever reads nd_seen_/nd_list_,
+   so keeping them in plain host DRAM prevents C2C atomics under GPU_TREE_STORAGE_PLACEMENT=2. */
 static int nd_ensure_(void)
 {
     /* The answer writes the SoA, so the set can only be as large as the mirror it
@@ -910,10 +911,9 @@ static int nd_ensure_(void)
     if(cap <= 0) {return 1;}
     if(cap != nd_cap_) {
         nd_release_storage_();
-        nd_seen_ = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-        nd_list_ = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+        nd_seen_ = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
+        nd_list_ = (int *)          malloc((size_t) cap * sizeof(int));
         if(!nd_seen_ || !nd_list_) {nd_release_storage_(); return 1;}
-        for(int k = 0; k < cap; k++) {nd_seen_[k] = 0u;}
         nd_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
     }
     return 0;
@@ -977,19 +977,18 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void)
 void gpu_node_dirty_grow_to(int cap)
 {
     if(!nd_seen_ || !nd_list_ || cap <= nd_cap_) {return;}
-    unsigned int *seen = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-    int          *list = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+    unsigned int *seen = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
+    int          *list = (int *)          malloc((size_t) cap * sizeof(int));
     if(!seen || !list) {
-        if(seen) {gizmo_gpu_tree_soa_release(seen);}
-        if(list) {gizmo_gpu_tree_soa_release(list);}
+        free(seen);
+        free(list);
         nd_mark_unsafe_();   /* the next prepare sweeps, as before; nothing is lost silently */
         return;
     }
-    for(int k = 0; k < nd_cap_; k++) {seen[k] = nd_seen_[k];}
-    for(int k = nd_cap_; k < cap; k++) {seen[k] = 0u;}
+    memcpy(seen, nd_seen_, (size_t) nd_cap_ * sizeof(unsigned int));
     const int n = (nd_count_ < nd_cap_) ? nd_count_ : nd_cap_;
-    for(int k = 0; k < n; k++) {list[k] = nd_list_[k];}
-    gizmo_gpu_tree_soa_release(nd_seen_); gizmo_gpu_tree_soa_release(nd_list_);
+    if(n > 0) {memcpy(list, nd_list_, (size_t) n * sizeof(int));}
+    free(nd_seen_); free(nd_list_);
     nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap;
 }
 

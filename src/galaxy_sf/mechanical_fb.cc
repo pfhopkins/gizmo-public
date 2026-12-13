@@ -8,6 +8,9 @@
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../mesh/kernel.h"
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
 #include "galsf_gpu_decls.h"      /* mechfb_{alloc,free,run_iterative,fill_call_scalars} prototypes */
@@ -155,7 +158,7 @@ void verify_and_assign_local_mechfb_integrals(void)
     /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
      * zero-allocation ascending fallback scan when the tracker overflows or could not
      * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
-    auto drain_one_cell = [&](int j) -> int {
+    auto drain_one_cell = [&](int j, int &local_wakeup) -> int {
         if(j < 0 || j >= N_gas) {return 0;}
         if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
         int kicked_cell = 0;
@@ -201,7 +204,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                     if(wakeup_val > 0 && wakeup_val > P[j].wakeup) {
                         P[j].wakeup = wakeup_val;
                         wakeup_sidecar_mark(j);
-                        NeedToWakeupParticles_local = 1;
+                        local_wakeup = 1;
                     }
                 }
             }
@@ -289,32 +292,48 @@ void verify_and_assign_local_mechfb_integrals(void)
     /* The cells this pass kicks: their motion bounds are raised so the neighbour
      * indexes stay valid for the velocities they now have. Both paths avoid heap
      * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+    int any_wakeup = 0;
     if(have_compact)
     {
         int n_kicked = 0;
-        for(int tidx = 0; tidx < n_touched; tidx++)
+#if defined(_OPENMP) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_touched))
         {
-            const int j = touched_ptr[tidx];
-            if(drain_one_cell(j)) {touched_ptr[n_kicked++] = j;}
+            std::vector<unsigned char> kicked_flag((size_t) n_touched, 0u);
+            const int chunk = gizmo_omp_particle_chunk((long long) n_touched);
+#pragma omp parallel for schedule(dynamic, chunk) reduction(|:any_wakeup)
+            for(int tidx = 0; tidx < n_touched; tidx++)
+            {
+                int my_wakeup = 0;
+                if(drain_one_cell(touched_ptr[tidx], my_wakeup)) {kicked_flag[(size_t) tidx] = 1u;}
+                any_wakeup |= my_wakeup;
+            }
+            for(int tidx = 0; tidx < n_touched; tidx++)
+            {
+                if(kicked_flag[(size_t) tidx]) {touched_ptr[n_kicked++] = touched_ptr[tidx];}
+            }
         }
+        else
+#endif
+        {
+            for(int tidx = 0; tidx < n_touched; tidx++)
+            {
+                const int j = touched_ptr[tidx];
+                if(drain_one_cell(j, any_wakeup)) {touched_ptr[n_kicked++] = j;}
+            }
+        }
+        if(any_wakeup) {NeedToWakeupParticles_local = 1;}
         if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
     }
     else
     {
-        /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
-         * when <= 4096 cells are kicked, raise only those kicked indices via one
-         * gizmo_motion_bound_raise() call; when > 4096 cells are kicked, stream each
-         * bounded chunk into the tree and spatial index (ancestor walks while sparse,
-         * switching to deferred single-sweep propagation once dense) and always call
-         * gpu_step_sidx_finish_motion_raise() to complete any deferred sweep and reset
-         * chunk state. */
         int kicked_buf[4096];
         int n_kicked = 0;
         int spilled_chunks = 0;
         for(int j = 0; j < N_gas; j++)
         {
             if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
-            if(drain_one_cell(j))
+            if(drain_one_cell(j, any_wakeup))
             {
                 if(n_kicked == 4096)
                 {
@@ -326,6 +345,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                 kicked_buf[n_kicked++] = j;
             }
         }
+        if(any_wakeup) {NeedToWakeupParticles_local = 1;}
         if(!spilled_chunks)
         {
             if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
@@ -354,42 +374,81 @@ void mechanical_fb_calc_toplevel(void)
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
        port); the legacy galaxy_sf/mechanical_fb_gpu.cc evaluator has been deleted. */
     {
-        /* Build SUPERSET active list: any star active in ANY mode is included.
-           addFB_evaluate_active_check(ii, -2) with a negative iteration acts as
-           "check all modes" — the fb_loop_iteration<0 branch fires for every
-           event type. Canonical single-predicate form; avoids hard-coding the
-           {-2..3} range in multiple call sites (MechFBSpec::is_active is the
-           runner-side mirror of this same predicate). */
-        int num_active = 0;
-        for(int ii : ActiveParticleList) {
-            if(addFB_evaluate_active_check(ii, -2)) num_active++;
+        /* Build SUPERSET active list AND per-mode activity mask in a single
+         * OpenMP pass while preserving exact ActiveParticleList order. */
+        const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
+        const int max_modes = mechfb_compute_num_modes();
+        int mode_loc[6] = {0, 0, 0, 0, 0, 0};
+        std::vector<int> nl_active_vec;
+        const int n_act = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
+            const int nthr = omp_get_max_threads();
+            std::vector<std::vector<int>> t_act((size_t) nthr);
+            std::vector<int> t_mode((size_t) nthr * 6u, 0);
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_act = t_act[(size_t) tid];
+                int *my_mode = &t_mode[(size_t) tid * 6u];
+#pragma omp for schedule(static)
+                for(int a = 0; a < n_act; a++) {
+                    const int ii = ActiveParticleList[a];
+                    if(addFB_evaluate_active_check(ii, -2)) {
+                        my_act.push_back(ii);
+                        my_mode[0] = 1;
+                        my_mode[1] = 1;
+                        for(int m = 2; m < max_modes; m++) {
+                            if(!my_mode[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {my_mode[m] = 1;}
+                        }
+                    }
+                }
+            }
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) {
+                tot += t_act[(size_t) t].size();
+                for(int m = 0; m < max_modes; m++) {
+                    if(t_mode[(size_t) t * 6u + (size_t) m]) {mode_loc[m] = 1;}
+                }
+            }
+            nl_active_vec.reserve(tot);
+            for(int t = 0; t < nthr; t++) {
+                nl_active_vec.insert(nl_active_vec.end(), t_act[(size_t) t].begin(), t_act[(size_t) t].end());
+            }
+        } else
+#endif
+        {
+            for(int a = 0; a < n_act; a++) {
+                const int ii = ActiveParticleList[a];
+                if(addFB_evaluate_active_check(ii, -2)) {
+                    nl_active_vec.push_back(ii);
+                    mode_loc[0] = 1;
+                    mode_loc[1] = 1;
+                    for(int m = 2; m < max_modes; m++) {
+                        if(!mode_loc[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {mode_loc[m] = 1;}
+                    }
+                }
+            }
         }
-        /* Multi-rank correctness: ghost_prep is collective so all ranks must agree
-         * on whether to call it. MPI_Allreduce first; if no rank has any source,
-         * every rank skips the mech_fb path entirely (no allocation, no kernel). */
-        int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-        MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(!any_active) { return; }
+        const int num_active = (int) nl_active_vec.size();
+        /* Single 6-int MPI_Allreduce replaces the prior 1-int reduce with zero extra collectives. */
+        int mode_glob[6] = {0, 0, 0, 0, 0, 0};
+        MPI_Allreduce(mode_loc, mode_glob, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(!mode_glob[0]) { return; }
+        int active_modes[6] = {0, 0, 0, 0, 0, 0};
+        int num_active_modes = 0;
+        for(int m = 0; m < max_modes; m++) {
+            if(mode_glob[m]) {active_modes[num_active_modes++] = modes_canonical[m];}
+        }
 
-        /* persistent grow-only buffer: no per-step alloc or O(N_gas) zero. The
-         * buffer is all-zero at entry by the drain-zero invariant below.
-         * Kept AFTER the active-count reduce above so a globally quiet step
-         * never allocates it. If any rank could not obtain it, every rank must
-         * skip together: peers deposit into this buffer through the feedback
-         * exchange, so one rank cannot bow out alone. The failing rank has
-         * already asked for the stop, naming the buffer. */
         LocalGasMechFBInfoTemp = mechfb_get_persistent_gas_delta(N_gas);
         int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
-        int *nl_active = (int *) mymalloc("mechfb_nl_active",
-            (num_active > 0 ? num_active : 1) * sizeof(int));
-        {int aa = 0; for(int ii : ActiveParticleList) {
-            if(addFB_evaluate_active_check(ii, -2)) nl_active[aa++] = ii;
-        }}
-        mechfb_run_iterative(nl_active, num_active,
-                              LocalGasMechFBInfoTemp, N_gas);
-        myfree(nl_active);
+        int dummy_active = 0;
+        mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
+                              num_active, LocalGasMechFBInfoTemp, N_gas,
+                              active_modes, num_active_modes);
     }
 
 

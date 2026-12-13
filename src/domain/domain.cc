@@ -21,6 +21,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
+#include "../mesh/mode_b_local_walker.h" /* invalidate host-DRAM Mode-B mirror before repartition */
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -735,6 +736,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    mode_b_host_tree_invalidate();
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
@@ -1061,6 +1063,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    mode_b_host_tree_invalidate();
     int i; size_t bytes; double t0, t1;
     LightRepartitionCount++;
     DomainCallsSincePeanoOrder++; /* a repartition exchanges particles, so it decays the ordering just as a full decomposition does */

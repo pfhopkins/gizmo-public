@@ -801,6 +801,7 @@ void hydro_force(void)
             args.num_active  = gizmo_sym_num_active;
             if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
                 args.dispatch_override = NlrForceMode::B;
+                args.global_active_known_nonempty = true;
             }
         }
         run_neighbor_loop<HydroForceSpec>(args);

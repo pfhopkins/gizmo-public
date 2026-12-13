@@ -323,7 +323,7 @@ inline void mode_d_pack_envelopes(const ModeDExportRecord *rec, int n_records, c
             env.NodeList[c] = rec[i0 + c].node;
         }
         for(int t = c; t < NODELISTLENGTH; t++) {env.NodeList[t] = -1;}
-        env.origin_slot = r0.active; env.origin_rank = this_task; env.n_nodes = c; env.reserved_wire_padding = 0;
+        env.origin_slot = r0.active; env.origin_rank = this_task; env.n_nodes = c; env.cache_slot = -1;
         env.active = snapshot[r0.active];
         if(r0.peer >= 0 && r0.peer < n_peers) {Kokkos::atomic_add(&per_peer[r0.peer], 1);}   /* likewise, never outside the table */
     });

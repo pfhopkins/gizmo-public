@@ -81,8 +81,11 @@ public:
     void release_storage();
 
     /* Open a round: forget the previous round's requests, exchange counts.
-     * counts_to_peer has NTask entries; the self entry is ignored. */
-    void exchange_counts(const int *counts_to_peer, double *dt_count_exch = nullptr);
+     * counts_to_peer has NTask entries; the self entry is ignored.
+     * When any_more_rounds_out is non-null, piggybacks my_more_rounds into the
+     * same MPI_Alltoall (2 ints/peer) and writes the global continuation bit. */
+    void exchange_counts(const int *counts_to_peer, double *dt_count_exch = nullptr,
+                         int my_more_rounds = 0, int *any_more_rounds_out = nullptr);
 
     /* query_to_peer[p] holds sent_counts[p] queries of query_bytes each. */
     void post_query_sends(const void *const *query_to_peer, size_t query_bytes);
@@ -117,6 +120,8 @@ public:
     void finish(size_t reply_bytes, double *dt_reply_finish_wait = nullptr);
 
 private:
+    std::vector<int>         send_pairs;
+    std::vector<int>         recv_pairs;
     std::vector<MPI_Request> reqs_query_send;
     std::vector<MPI_Request> reqs_reply_recv;
     std::vector<int>         reply_recv_peer;      /* parallel to reqs_reply_recv */
@@ -234,14 +239,36 @@ public:
     /* Counts exchange + post all query-payload Isends + all reply Irecvs.
      * `queries_per_peer` is caller-owned and MUST stay alive and unmodified
      * until finish() returns (the Isends read from its storage).
-     * queries_per_peer[ThisTask] must be empty. */
+     * queries_per_peer[ThisTask] must be empty.
+     * When any_more_rounds_out is non-null, piggybacks my_more_rounds into the
+     * same count Alltoall and writes the global continuation flag to *any_more_rounds_out. */
     void begin(const std::vector<std::vector<TQuery>>& queries_per_peer,
                double *dt_count_exch = nullptr)
+    {
+        begin_impl(queries_per_peer, 0, nullptr, dt_count_exch);
+    }
+
+    void begin(const std::vector<std::vector<TQuery>>& queries_per_peer,
+               int my_more_rounds, int *any_more_rounds_out,
+               double *dt_count_exch = nullptr)
+    {
+        begin_impl(queries_per_peer, my_more_rounds, any_more_rounds_out, dt_count_exch);
+    }
+
+private:
+    void begin_impl(const std::vector<std::vector<TQuery>>& queries_per_peer,
+                    int my_more_rounds, int *any_more_rounds_out,
+                    double *dt_count_exch)
     {
         const int nt = NTask;
         recv_replies.assign(nt, std::vector<TReply>{});
         held_reply_bufs.clear();
-        if(nt <= 1) {core.sent_counts.assign(nt, 0); core.recv_counts.assign(nt, 0); return;}
+        if(nt <= 1) {
+            core.sent_counts.assign(nt, 0);
+            core.recv_counts.assign(nt, 0);
+            if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
+            return;
+        }
         std::vector<int> counts(nt, 0);
         std::vector<const void *> send_ptr(nt, nullptr);
         std::vector<void *> recv_ptr(nt, nullptr);
@@ -250,7 +277,7 @@ public:
             counts[p] = (int)queries_per_peer[p].size();
             send_ptr[p] = queries_per_peer[p].data();
         }
-        core.exchange_counts(counts.data(), dt_count_exch);
+        core.exchange_counts(counts.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
         core.post_query_sends(send_ptr.data(), sizeof(TQuery));
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask || core.sent_counts[p] <= 0) continue;
@@ -259,6 +286,8 @@ public:
         }
         core.post_reply_recvs(recv_ptr.data(), sizeof(TReply));
     }
+
+public:
 
     /* Stage the next whole-peer group of incoming queries (see the core).
      * group_queries[i] holds the envelopes from group_peers[i], in send order. */

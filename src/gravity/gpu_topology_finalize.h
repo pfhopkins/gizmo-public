@@ -74,6 +74,11 @@ void *gpu_tree_alloc_bytes(size_t bytes, const char *label);  /* generic SharedS
 void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label);  /* as above, for Nodes / Extnodes / imported-leaf sidecars (placed per GPU_TREE_NODE_ARRAYS_PLACEMENT) */
 void  gpu_tree_free_bytes(void *p);        /* matching free */
 void  gpu_tree_free_bytes_batch(void *const *ptrs, int count); /* batch async host-prefetch + single sync + free */
+int   gpu_tree_node_arrays_on_device(void); /* 1 iff GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 on a non-host default Kokkos space */
+int   gpu_tree_storage_on_device(void);     /* 1 iff GPU_TREE_STORAGE_PLACEMENT == 2 on a non-host default Kokkos space */
+void  gpu_tree_fill_int(int *ptr, size_t count, int value); /* initialize a SharedSpace int array on the default space */
+void  gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes); /* bulk staged DMA copy from SharedSpace to HostSpace */
+void  gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes); /* device-side copy between SharedSpace tree allocations */
 
 /*! Put a shared-space block into the state its release is cheapest from; call it
  *  immediately before releasing one.  gpu_tree_free_bytes and the gravity-tree mirror
@@ -92,6 +97,17 @@ void  gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t
  *  where it is FIRST TOUCHED, so one the host fills and the device reads stays host-resident
  *  and is fetched a page at a time for the whole of every device read of it. */
 void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what);
+
+/* GPU-packed host-DRAM mirror for Mode-B walks when tree node/storage arrays are device-placed:
+ * streams compact 128 B ModeBHostNode + (Nextnode, Father) directly from HBM into grow-only
+ * host-preferred SharedSpace buffers. Returns 0 on success, -1 on non-GPU / OOM fallback. */
+struct ModeBHostNode;
+int   gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
+                                int num_nodes, int tree_slots, int ntopleaves, int n_part_copy);
+int   gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,
+                                             int n, int tree_base, int num_nodes);
+int   gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes);
+void  gpu_mode_b_host_tree_free(void);
 
 #ifdef __cplusplus
 }

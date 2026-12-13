@@ -534,6 +534,11 @@ struct SinkFeedSpec {
      * h_j to dominate that effective reach. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
+    static constexpr bool                    mode_b_sym_step_cache_producer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_consumer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_topology_invariant = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     /* WritePattern describes runner-managed AccumData reduction;
      * uses_ghost_writeback is the orthogonal axis governing direct j-side

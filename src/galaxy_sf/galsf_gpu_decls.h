@@ -33,6 +33,7 @@ struct MechFBCallScalars;
  * values are read through the same scalars struct instead of bare All.*.
  * Defined in galaxy_sf/mechfb_loop.cc. */
 void mechfb_fill_call_scalars(struct MechFBCallScalars *scalars);
+int  mechfb_compute_num_modes(void);
 /* Persistent grow-only gas-delta buffer replacing per-step alloc + O(N_gas) zero
  * + free; mechfb_reset_one_gas_delta re-zeros one drained cell (SSOT). */
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas);
@@ -41,7 +42,9 @@ int  mechfb_take_touched_local_gas(int **out_buf, int *out_count);
 void mechfb_release_touched_tracker(void);
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                          int n_gas);
+                          int n_gas,
+                          const int *active_modes = nullptr,
+                          int num_active_modes = 0);
 
 
 /* ---- radfb_local: radiation_pressure_winds — runner-template ported.

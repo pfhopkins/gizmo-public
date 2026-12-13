@@ -2408,6 +2408,7 @@ void hydro_gradient_calc(void)
                 args.dispatch_override = NlrForceMode::A;
             } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
                 args.dispatch_override = NlrForceMode::B;
+                args.global_active_known_nonempty = true;
             }
         }
 

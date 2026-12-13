@@ -45,6 +45,10 @@
 #include "../declarations/gpu_dispatch_templates.h"   /* the backend's lane count, which decides how lanes spread over targets */
 #include "../mesh/device_packet_walk.h"               /* the packet traversal mechanics this walk shares with the neighbour walk */
 #include "gpu_gravity_tree.h"
+#include "gpu_topology_finalize.h"
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
 #include "../mesh/gpu_neighbor_list.h"            /* the particle touched set's epoch lifecycle (host side) */
 #include "gpu_gravtree.h"
 #include "forcetree.h"
@@ -3139,6 +3143,8 @@ static int gpu_shortrange_tables_acquire(void)
     }
     memcpy(g_d_shortrange_tab,     shortrange_table,           sz);
     memcpy(g_d_shortrange_pot_tab, shortrange_table_potential, sz);
+    gizmo_gpu_place_shared(g_d_shortrange_tab,     sz, GPU_TREE_STORAGE_PLACEMENT, "grav_shortrange_tab");
+    gizmo_gpu_place_shared(g_d_shortrange_pot_tab, sz, GPU_TREE_STORAGE_PLACEMENT, "grav_shortrange_pot_tab");
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     g_d_shortrange_tidal_tab = (float *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
     if(!g_d_shortrange_tidal_tab) {
@@ -3147,6 +3153,7 @@ static int gpu_shortrange_tables_acquire(void)
         return 1;
     }
     memcpy(g_d_shortrange_tidal_tab, shortrange_table_tidal, sz);
+    gizmo_gpu_place_shared(g_d_shortrange_tidal_tab, sz, GPU_TREE_STORAGE_PLACEMENT, "grav_shortrange_tidal_tab");
 #endif
     g_shortrange_tables_ready = 1;
     return 0;
@@ -4256,6 +4263,10 @@ static int gpu_ewald_tables_acquire(void)
     memcpy(g_d_fcorry,  fy, sz);
     memcpy(g_d_fcorrz,  fz, sz);
     memcpy(g_d_potcorr, fp, sz);
+    gizmo_gpu_place_shared(g_d_fcorrx,  sz, GPU_TREE_STORAGE_PLACEMENT, "grav_ewald_fcorrx");
+    gizmo_gpu_place_shared(g_d_fcorry,  sz, GPU_TREE_STORAGE_PLACEMENT, "grav_ewald_fcorry");
+    gizmo_gpu_place_shared(g_d_fcorrz,  sz, GPU_TREE_STORAGE_PLACEMENT, "grav_ewald_fcorrz");
+    gizmo_gpu_place_shared(g_d_potcorr, sz, GPU_TREE_STORAGE_PLACEMENT, "grav_ewald_potcorr");
     g_ewald_fac_intp = fi;
     g_ewald_tables_ready = 1;
     return 0;

@@ -395,6 +395,8 @@ struct RadFBRPSpec {
     static constexpr const char *loop_name = "radfbrp";
     static constexpr bool keeps_neighbour_mass_positive = true;   /* its neighbour writes are velocity/momentum kicks only */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: iter-1 kicks atomic_add Pj.Vel/Cj.VelPred/Pj.dp, pair-keyed RNG + staged wt_sum order-indep, never read back -> ulp */
+    static constexpr int          modeb_omp_work_per_active = 64; /* RtauMax searches ~10^3-10^4 gas cells/source (~100x standard 1*h_i); thread even small firing-star counts (N >= 2) */
+    static constexpr bool         after_iter_host_parallel_safe = true; /* after_iter writes only per_active_local[call_slot] */
 
     /* Search policy. Legacy radfb_local_gpu.cc:259 used NGB_SEARCH_ONEWAY +
      * j_type_bitmask=1 (gas only). */

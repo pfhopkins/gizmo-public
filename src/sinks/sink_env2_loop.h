@@ -151,6 +151,11 @@ struct SinkEnv2Spec {
      * See sink_env2_loop.h:100. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL;
+    static constexpr bool                    mode_b_sym_step_cache_producer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_consumer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_topology_invariant = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     /* WritePattern + uses_ghost_writeback are orthogonal axes. sink_env2
      * is pure i-side (no j-writes); writeback bundle is empty. The

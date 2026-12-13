@@ -34,6 +34,9 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
@@ -613,23 +616,76 @@ void radiation_pressure_winds_consolidated(void)
         if (HostAll->RP_Local_Momentum_Renormalization > 0)
         {
             const int num_active_global_in = (int)ActiveParticleList.size();
-            active_src.reserve(num_active_global_in);
-            host_locals.reserve(num_active_global_in);
-            for (int a = 0; a < num_active_global_in; a++) {
-                int i = ActiveParticleList[a];
-                RadFBRPLocalIn loc;
-                double radius_out;
-                if (is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {
-                    radfb_rp_log_n_checked += 1.0;
-                }
-                if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
-                    active_src.push_back(i);
-                    host_locals.push_back(loc);
-                    radfb_rp_log_mom_supply += (double)loc.dE_over_c;
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-                    radfb_rp_log_mom_supply += (double)loc.jet_momentum_tocouple;
+            const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active_global_in);
+            if (use_omp) {
+#ifdef _OPENMP
+                const int nthr = omp_get_max_threads();
+#else
+                const int nthr = 1;
 #endif
-                    radfb_rp_log_sum_radius += radius_out;
+                std::vector<std::vector<int>> t_src((size_t)nthr);
+                std::vector<std::vector<RadFBRPLocalIn>> t_loc((size_t)nthr);
+                double loc_checked = 0.0, loc_mom = 0.0, loc_rad = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthr) reduction(+:loc_checked, loc_mom, loc_rad)
+#endif
+                {
+#ifdef _OPENMP
+                    const int tid = omp_get_thread_num();
+#else
+                    const int tid = 0;
+#endif
+                    auto &my_src = t_src[(size_t)tid];
+                    auto &my_loc = t_loc[(size_t)tid];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (int a = 0; a < num_active_global_in; a++) {
+                        const int i = ActiveParticleList[a];
+                        if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                        loc_checked += 1.0;
+                        RadFBRPLocalIn loc;
+                        double radius_out;
+                        if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
+                            my_src.push_back(i);
+                            my_loc.push_back(loc);
+                            loc_mom += (double)loc.dE_over_c;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                            loc_mom += (double)loc.jet_momentum_tocouple;
+#endif
+                            loc_rad += radius_out;
+                        }
+                    }
+                }
+                radfb_rp_log_n_checked  += loc_checked;
+                radfb_rp_log_mom_supply += loc_mom;
+                radfb_rp_log_sum_radius += loc_rad;
+                size_t tot_s = 0;
+                for (int t = 0; t < nthr; t++) {tot_s += t_src[(size_t)t].size();}
+                active_src.reserve(tot_s);
+                host_locals.reserve(tot_s);
+                for (int t = 0; t < nthr; t++) {
+                    active_src.insert(active_src.end(), t_src[(size_t)t].begin(), t_src[(size_t)t].end());
+                    host_locals.insert(host_locals.end(), t_loc[(size_t)t].begin(), t_loc[(size_t)t].end());
+                }
+            } else {
+                active_src.reserve(num_active_global_in);
+                host_locals.reserve(num_active_global_in);
+                for (int a = 0; a < num_active_global_in; a++) {
+                    const int i = ActiveParticleList[a];
+                    if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                    radfb_rp_log_n_checked += 1.0;
+                    RadFBRPLocalIn loc;
+                    double radius_out;
+                    if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
+                        active_src.push_back(i);
+                        host_locals.push_back(loc);
+                        radfb_rp_log_mom_supply += (double)loc.dE_over_c;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                        radfb_rp_log_mom_supply += (double)loc.jet_momentum_tocouple;
+#endif
+                        radfb_rp_log_sum_radius += radius_out;
+                    }
                 }
             }
         }

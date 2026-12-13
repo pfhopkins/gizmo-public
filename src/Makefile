@@ -801,6 +801,9 @@ endif
 ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
 OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
 endif
+ifeq (,$(findstring GPU_TREE_STORAGE_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_STORAGE_PLACEMENT=2
+endif
 endif
 
 
