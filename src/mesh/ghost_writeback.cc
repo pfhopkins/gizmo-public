@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <new>
+#include <algorithm>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -109,6 +110,340 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
     int *home_rank  = ghost_get_home_rank();
     int *home_index = ghost_get_home_index();
     (void)home_index;  /* used by callbacks; some need it indirectly */
+
+    /* ---- ZERO-ALLREDUCE SPARSE PEER-SCOPED FAST PATH ----
+     * Because ghost pool creation/park/restore/cleanup are strictly collective across
+     * MPI_COMM_WORLD, ghost_wb_peer_topology() returns the same active/inactive answer on
+     * every rank. Reverse writeback can ONLY travel from B -> A when fwd_recv_cnt[A] > 0 on B
+     * (equivalently fwd_send_cnt[B] > 0 on A). Using exact peer P2P eliminates BOTH
+     * MPI_Allreduce calls, the dense N*NTask MPI_Alltoall, and all O(NTask) allocations/loops. */
+    const int *wb_peers = nullptr, *fwd_send_cnt = nullptr, *fwd_recv_cnt = nullptr;
+    int n_wb_peers = 0;
+    if (ghost_wb_peer_topology(&wb_peers, &n_wb_peers, &fwd_send_cnt, &fwd_recv_cnt)) {
+        static unsigned int wb_p2p_seq = 0;
+        const int tag_cnt = 27528 + (int)((wb_p2p_seq & 31u) * 2u);
+        const int tag_dat = tag_cnt + 1;
+        wb_p2p_seq++;
+
+        auto find_peer_slot = [wb_peers, n_wb_peers](int rank) -> int {
+            int lo = 0, hi = n_wb_peers - 1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int v = wb_peers[mid];
+                if (v == rank) return mid;
+                if (v < rank) lo = mid + 1; else hi = mid - 1;
+            }
+            return -1;
+        };
+
+        long long local_records_sent = 0;
+        if (n_wb_peers == 0) {
+            for (int c = 0; c < N; c++) { bundle->callbacks[c]->cleanup(bundle->callbacks[c]->ctx); }
+            if (bundle->loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
+                long long global_records = 0;
+                MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+                if (global_records > 0) {
+                    PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                                 bundle->loop_name, global_records);
+                }
+            }
+            return;
+        }
+
+        struct WritebackPeerHit { int g; int c; int p; };
+        std::vector<std::vector<WritebackPeerHit>> p_thread_hits;
+        std::vector<int> p_send_cnt, p_recv_cnt, p_send_bytes, p_recv_bytes;
+        std::vector<size_t> p_send_disp, p_recv_disp, p_cb_off;
+        std::vector<MPI_Request> reqs;
+        std::vector<MPI_Status> statuses;
+        try {
+            p_send_cnt.assign((size_t)n_wb_peers * (size_t)N, 0);
+            p_recv_cnt.assign((size_t)n_wb_peers * (size_t)N, 0);
+            p_send_bytes.assign((size_t)n_wb_peers, 0);
+            p_recv_bytes.assign((size_t)n_wb_peers, 0);
+            p_send_disp.assign((size_t)n_wb_peers, 0);
+            p_recv_disp.assign((size_t)n_wb_peers, 0);
+            p_cb_off.assign((size_t)n_wb_peers * (size_t)N, 0);
+            reqs.resize((size_t)2 * (size_t)n_wb_peers);
+            statuses.resize((size_t)2 * (size_t)n_wb_peers);
+        } catch (const std::bad_alloc &) {
+            for (int c = 0; c < N; c++) { bundle->callbacks[c]->cleanup(bundle->callbacks[c]->ctx); }
+            gizmo_fatal_hard_exit_reviewed(7741,
+                "REVIEWED_HARD_MID_PROTOCOL: ghost_writeback P2P metadata OOM",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        bool p_compact = (skip_local_scan != 0);
+        int send_layout_ok = 1;
+
+        if (!skip_local_scan && num_ghosts > 0) {
+#ifdef _OPENMP
+            const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_ghosts);
+#else
+            const int use_omp_p = 0;
+#endif
+            if (use_omp_p) {
+#ifdef _OPENMP
+                const int max_thr = omp_get_max_threads();
+                int actual_nthr = 0;
+                int omp_oom = 0;
+                int bad_peer = 0;
+                try {
+                    p_thread_hits.resize((size_t)max_thr);
+                    std::vector<std::vector<int>> t_cnt((size_t)max_thr, std::vector<int>((size_t)n_wb_peers * (size_t)N, 0));
+#pragma omp parallel num_threads(max_thr) reduction(|:omp_oom, bad_peer)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int nt  = omp_get_num_threads();
+                        if (tid == 0) { actual_nthr = nt; }
+                        const int g0 = (int)(((long long)tid * num_ghosts) / nt);
+                        const int g1 = (int)(((long long)(tid + 1) * num_ghosts) / nt);
+                        int *lc = t_cnt[(size_t)tid].data();
+                        auto &lh = p_thread_hits[(size_t)tid];
+                        int last_r = -1, last_p = -1;
+                        try {
+                            for (int g = g0; g < g1; g++) {
+                                const int r = home_rank[g];
+                                const int p = (r == last_r) ? last_p : find_peer_slot(r);
+                                last_r = r; last_p = p;
+                                if (p < 0) { bad_peer |= 1; break; }
+                                for (int c = 0; c < N; c++) {
+                                    if (bundle->callbacks[c]->delta_for_ghost(bundle->callbacks[c]->ctx, g, num_local)) {
+                                        lc[(size_t)p * (size_t)N + (size_t)c]++;
+                                        lh.push_back({g, c, p});
+                                    }
+                                }
+                            }
+                        } catch (const std::bad_alloc &) {
+                            omp_oom = 1;
+                            lh.clear();
+                        }
+                    }
+                    if (bad_peer) {
+                        send_layout_ok = 0;
+                        p_thread_hits.clear();
+                    } else if (!omp_oom && actual_nthr > 0 && actual_nthr <= max_thr) {
+                        p_thread_hits.resize((size_t)actual_nthr);
+                        for (int tid = 0; tid < actual_nthr; tid++) {
+                            const int *lc = t_cnt[(size_t)tid].data();
+                            for (size_t k = 0; k < p_send_cnt.size(); k++) {
+                                p_send_cnt[k] += lc[k];
+                                local_records_sent += lc[k];
+                            }
+                        }
+                        p_compact = true;
+                    } else {
+                        p_thread_hits.clear();
+                        std::fill(p_send_cnt.begin(), p_send_cnt.end(), 0);
+                        local_records_sent = 0;
+                    }
+                } catch (const std::bad_alloc &) {
+                    p_thread_hits.clear();
+                    std::fill(p_send_cnt.begin(), p_send_cnt.end(), 0);
+                    local_records_sent = 0;
+                }
+#endif
+            }
+            if (!p_compact && send_layout_ok) {
+                try {
+                    p_thread_hits.resize(1);
+                    auto &lh = p_thread_hits[0];
+                    int last_r = -1, last_p = -1;
+                    for (int g = 0; g < num_ghosts; g++) {
+                        const int r = home_rank[g];
+                        const int p = (r == last_r) ? last_p : find_peer_slot(r);
+                        last_r = r; last_p = p;
+                        if (p < 0) { send_layout_ok = 0; break; }
+                        for (int c = 0; c < N; c++) {
+                            if (bundle->callbacks[c]->delta_for_ghost(bundle->callbacks[c]->ctx, g, num_local)) {
+                                p_send_cnt[(size_t)p * (size_t)N + (size_t)c]++;
+                                local_records_sent++;
+                                lh.push_back({g, c, p});
+                            }
+                        }
+                    }
+                    if (send_layout_ok) { p_compact = true; }
+                } catch (const std::bad_alloc &) {
+                    p_thread_hits.clear();
+                    std::fill(p_send_cnt.begin(), p_send_cnt.end(), 0);
+                    local_records_sent = 0;
+                    int last_r = -1, last_p = -1;
+                    for (int g = 0; g < num_ghosts; g++) {
+                        const int r = home_rank[g];
+                        const int p = (r == last_r) ? last_p : find_peer_slot(r);
+                        last_r = r; last_p = p;
+                        if (p < 0) { send_layout_ok = 0; break; }
+                        for (int c = 0; c < N; c++) {
+                            if (bundle->callbacks[c]->delta_for_ghost(bundle->callbacks[c]->ctx, g, num_local)) {
+                                p_send_cnt[(size_t)p * (size_t)N + (size_t)c]++;
+                                local_records_sent++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        size_t total_send_bytes = 0;
+        for (int p = 0; p < n_wb_peers && send_layout_ok; p++) {
+            size_t running = 0;
+            for (int c = 0; c < N; c++) {
+                const size_t ds = bundle->callbacks[c]->delta_size;
+                const size_t cnt = (size_t)p_send_cnt[(size_t)p * (size_t)N + (size_t)c];
+                if (ds > 0 && cnt > ((size_t)INT_MAX - running) / ds) { send_layout_ok = 0; break; }
+                p_cb_off[(size_t)p * (size_t)N + (size_t)c] = running;
+                running += cnt * ds;
+            }
+            if (!send_layout_ok || running > (size_t)INT_MAX - total_send_bytes) { send_layout_ok = 0; break; }
+            p_send_bytes[(size_t)p] = (int)running;
+            p_send_disp[(size_t)p] = total_send_bytes;
+            total_send_bytes += running;
+        }
+
+        char *send_buf = (send_layout_ok && total_send_bytes > 0) ? (char *)malloc(total_send_bytes) : NULL;
+        if (send_layout_ok && total_send_bytes > 0 && !send_buf) { send_layout_ok = 0; }
+        if (!send_layout_ok) {
+            for (int p = 0; p < n_wb_peers; p++) { p_send_cnt[(size_t)p * (size_t)N] = -1; }
+        }
+
+        /* Round 1: sparse P2P count exchange over active peers ONLY (0 Allreduce, 0 Alltoall). */
+        int n_req = 0;
+        for (int p = 0; p < n_wb_peers; p++) {
+            const int t = wb_peers[p];
+            if (fwd_send_cnt[t] > 0) {
+                MPI_Irecv(&p_recv_cnt[(size_t)p * (size_t)N], N, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            }
+        }
+        for (int p = 0; p < n_wb_peers; p++) {
+            const int t = wb_peers[p];
+            if (fwd_recv_cnt[t] > 0) {
+                MPI_Isend(&p_send_cnt[(size_t)p * (size_t)N], N, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            }
+        }
+        if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+
+        int peer_aborted = 0;
+        int recv_layout_ok = 1;
+        size_t total_recv_bytes = 0;
+        for (int p = 0; p < n_wb_peers; p++) {
+            if (p_recv_cnt[(size_t)p * (size_t)N] < 0) { peer_aborted = 1; break; }
+            size_t running = 0;
+            for (int c = 0; c < N; c++) {
+                const size_t ds = bundle->callbacks[c]->delta_size;
+                const size_t cnt = (size_t)p_recv_cnt[(size_t)p * (size_t)N + (size_t)c];
+                if (ds > 0 && cnt > ((size_t)INT_MAX - running) / ds) { recv_layout_ok = 0; break; }
+                running += cnt * ds;
+            }
+            if (!recv_layout_ok || running > (size_t)INT_MAX - total_recv_bytes) { recv_layout_ok = 0; break; }
+            p_recv_bytes[(size_t)p] = (int)running;
+            p_recv_disp[(size_t)p] = total_recv_bytes;
+            total_recv_bytes += running;
+        }
+        char *recv_buf = (!peer_aborted && recv_layout_ok && total_recv_bytes > 0) ? (char *)malloc(total_recv_bytes) : NULL;
+        if (!peer_aborted && recv_layout_ok && total_recv_bytes > 0 && !recv_buf) { recv_layout_ok = 0; }
+
+        if (!send_layout_ok || peer_aborted || !recv_layout_ok) {
+            free(recv_buf); free(send_buf);
+            p_thread_hits.clear();
+            for (int c = 0; c < N; c++) { bundle->callbacks[c]->cleanup(bundle->callbacks[c]->ctx); }
+            gizmo_fatal_hard_exit_reviewed(7741,
+                "REVIEWED_HARD_MID_PROTOCOL: ghost_writeback P2P layout overflow or OOM",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+
+        if (total_send_bytes > 0 || total_recv_bytes > 0) {
+            /* Pack only non-empty sends */
+            if (total_send_bytes > 0) {
+                std::vector<int> p_prog;
+                try {
+                    p_prog.assign((size_t)n_wb_peers * (size_t)N, 0);
+                } catch (const std::bad_alloc &) {
+                    free(recv_buf); free(send_buf);
+                    p_thread_hits.clear();
+                    for (int c = 0; c < N; c++) { bundle->callbacks[c]->cleanup(bundle->callbacks[c]->ctx); }
+                    gizmo_fatal_hard_exit_reviewed(7741,
+                        "REVIEWED_HARD_MID_PROTOCOL: ghost_writeback P2P pack progress OOM",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                if (p_compact) {
+                    for (size_t th = 0; th < p_thread_hits.size(); th++) {
+                        const auto &hits = p_thread_hits[th];
+                        for (size_t hi = 0; hi < hits.size(); hi++) {
+                            const int g = hits[hi].g, c = hits[hi].c, p = hits[hi].p;
+                            const ghost_writeback_callback *cb = bundle->callbacks[c];
+                            const int idx_p = p_prog[(size_t)p * (size_t)N + (size_t)c]++;
+                            const size_t offset = p_send_disp[(size_t)p] + p_cb_off[(size_t)p * (size_t)N + (size_t)c] + (size_t)idx_p * cb->delta_size;
+                            cb->pack_delta(cb->ctx, g, num_local, send_buf + offset);
+                        }
+                    }
+                } else {
+                    int last_r = -1, last_p = -1;
+                    for (int g = 0; g < num_ghosts; g++) {
+                        const int r = home_rank[g];
+                        const int p = (r == last_r) ? last_p : find_peer_slot(r);
+                        last_r = r; last_p = p;
+                        if (p < 0) continue;
+                        for (int c = 0; c < N; c++) {
+                            const ghost_writeback_callback *cb = bundle->callbacks[c];
+                            if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                                const int idx_p = p_prog[(size_t)p * (size_t)N + (size_t)c]++;
+                                const size_t offset = p_send_disp[(size_t)p] + p_cb_off[(size_t)p * (size_t)N + (size_t)c] + (size_t)idx_p * cb->delta_size;
+                                cb->pack_delta(cb->ctx, g, num_local, send_buf + offset);
+                            }
+                        }
+                    }
+                }
+            }
+            p_thread_hits.clear();
+
+            /* Round 2: sparse P2P payload exchange ONLY for non-zero peer segments. */
+            n_req = 0;
+            for (int p = 0; p < n_wb_peers; p++) {
+                if (p_recv_bytes[(size_t)p] > 0) {
+                    MPI_Irecv(recv_buf + p_recv_disp[(size_t)p], p_recv_bytes[(size_t)p], MPI_BYTE,
+                              wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                }
+            }
+            for (int p = 0; p < n_wb_peers; p++) {
+                if (p_send_bytes[(size_t)p] > 0) {
+                    MPI_Isend(send_buf + p_send_disp[(size_t)p], p_send_bytes[(size_t)p], MPI_BYTE,
+                              wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                }
+            }
+            if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+
+            /* Canonical ascending-rank apply loop (wb_peers is sorted ascending). */
+            if (total_recv_bytes > 0) {
+                for (int p = 0; p < n_wb_peers; p++) {
+                    if (p_recv_bytes[(size_t)p] == 0) continue;
+                    size_t cb_base = p_recv_disp[(size_t)p];
+                    for (int c = 0; c < N; c++) {
+                        const ghost_writeback_callback *cb = bundle->callbacks[c];
+                        const size_t ds = cb->delta_size;
+                        const int n_records = p_recv_cnt[(size_t)p * (size_t)N + (size_t)c];
+                        for (int r = 0; r < n_records; r++) {
+                            const void *rec = recv_buf + cb_base + (size_t)r * ds;
+                            cb->apply_delta(cb->ctx, rec);
+                            if (gx_motion_target_armed()) { gx_motion_target_mark_host(*(const int *)rec); }
+                        }
+                        cb_base += (size_t)n_records * ds;
+                    }
+                }
+                gpu_particles_arena_invalidate();
+            }
+        }
+        free(recv_buf); free(send_buf);
+        for (int c = 0; c < N; c++) { bundle->callbacks[c]->cleanup(bundle->callbacks[c]->ctx); }
+
+        if (bundle->loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
+            long long global_records = 0;
+            MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+            if (global_records > 0) {
+                PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                             bundle->loop_name, global_records);
+            }
+        }
+        return;
+    }
 
     /* ---- Per-callback per-rank count matrix.
      * send_count[c * NTask + t] = number of cb-c records to send to rank t.

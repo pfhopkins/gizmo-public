@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <vector>
 #include <algorithm>
@@ -60,6 +61,7 @@ static void gx_walk_drift_tables_refresh(void)
 #include "../gravity/forcetree.h"       /* BITFLAG_TOPLEVEL, force_host_lazy_drift_ti */
 #include "../gravity/gpu_gravity_tree.h" /* node SoA + drift certification */
 #include "../gravity/gpu_peano_walk.h"   /* the domain mirrors the top-leaf map reads */
+#include "../gravity/gpu_topology_finalize.h"   /* gpu_tree_node_arrays_on_device */
 #include "../gravity/gpu_morton_functions.h" /* Morton128 keys for the index build */
 #include "../domain/domain_key_functions.h"  /* the one position -> integer coordinate mapping */
 #include "../gravity/ags_functions.h"        /* the AGS inputs of the after-drift reach rule */
@@ -3695,33 +3697,55 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
  * drifted, and both backends hand those to the same accept
  * (gx_send_set_accept_rows), which drifts them and keeps the exact set.
  *
- * Node geometry comes from the SoA mirror, never the managed Nodes[]/Extnodes[]
- * arrays: streaming those from a kernel is memory-bound to the point of erasing
- * the win.  Leaf fields are staged into a compact array first, for the same
- * reason and because the walk-export path does not build the tile geometry that
- * other device searches read.
- *
- * The device walk cannot drift a stale node the way the host walk does (that
- * needs a lock).  It does not have to: it only runs when the node sweep has
- * certified the whole tree current at this time AND no host lazy drift has
- * happened since, which is the same pair of conditions the device gravity walk
- * uses.  The certification is checked immediately before launch, because the
- * discovery walks themselves arm the lazy-drift latch — a sender walk earlier in
- * the same exchange can withdraw device legality.  Ordering violations therefore
- * make the test fail and route to the host, never corrupt a result. */
+ * The one-way walk uses the certified-current SoA geometry. The symmetric
+ * walk gathers the current or predicted box length and per-mask radius band
+ * from the canonical nodes once, then uses the SoA's centres and links. Both
+ * walks stage compact leaf records before starting the batched traversal. */
 
 /* Per-leaf staged record.  `type` is negative for a particle the receiver can never
  * send -- no mass, or not in the supply pool -- so the kernel tests one integer where
  * the host tests three conditions across two arrays.  `pos` is where the particle is
  * once drifted to the current time, and `half_width` how far from there it can be
- * along any axis (particle_motion_envelope), negative when its motion cannot be
- * bounded.  The leaf test adds its own rounding allowance (motion_envelope_test_slack),
- * so the device's candidates are a superset of what the host's exact test accepts. */
+ * along any axis (particle_motion_envelope). `motion` distinguishes a current
+ * point, a bounded stale position, and an unbounded one. */
 struct gx_recv_leaf_t {
     double pos[3];
     double half_width;
+    double h;               /* policy radius, or its after-drift bound */
     int    type;
+    int    motion;
 };
+
+struct GxRecvNodeBounds {
+    MyFloat len;
+    MyFloat hmax;           /* max per-type band over the supply mask, before scaling */
+};
+
+/* The same read-only node prediction as mode_b_predict_node_bounds. The
+ * canonical length, clock and bands are read together, including host lazy
+ * drifts that may not have published a new SoA length. */
+KOKKOS_INLINE_FUNCTION
+static GxRecvNodeBounds gx_recv_predict_node(const struct NODE &node, const struct extNODE &ext,
+                                             unsigned int supply_mask, integertime ti_now,
+                                             const struct DriftKickTableView &tables, double max_kr)
+{
+    const bool stale = node.Ti_current != ti_now;
+    const double dt = stale ? get_drift_factor_impl(node.Ti_current, ti_now, 1.0, &tables) : 0.0;
+    GxRecvNodeBounds bounds{node.len, 0};
+    if(stale) {bounds.len = (MyFloat)((double)node.len + TREE_NODE_WIDENING_DELTA((double)ext.vmax, dt));}
+    int invalid = 0;
+    for(int t = 0; t < 6; t++) {
+        if(!(supply_mask & (1u << t))) {continue;}
+        MyFloat h = ext.hmax_per_type[t];
+        if(stale) {
+            if(!(h >= 0)) {invalid = 1; h = (MyFloat)max_kr;}
+            else if(h > 0) {h = (MyFloat)aggregate_radius_bound((double)h, (double)ext.divVmax, dt, max_kr, &invalid);}
+        }
+        if(h > bounds.hmax) {bounds.hmax = h;}
+    }
+    if(invalid) {bounds.hmax = -1;}
+    return bounds;
+}
 
 /* The leaf half of the receiver walk: record a locally-owned particle that may be a
  * neighbour of the query once drifted to the current time: kept if the box round the
@@ -3734,6 +3758,7 @@ struct gx_recv_leaf_t {
 struct GxRecvCandidates {
     const struct gx_recv_leaf_t *leaves;
     unsigned int supply_mask;
+    bool symmetric;
     int         *out;
     int          cap;
     int          n_found;
@@ -3745,7 +3770,15 @@ struct GxRecvCandidates {
         if(lf.type < 0) {return;}
         if(!(supply_mask & (1u << lf.type))) {return;}
         int keep = 1;
-        if(lf.half_width >= 0.0) {
+        if(symmetric && lf.h > reach) {reach = lf.h;}
+        if(symmetric && lf.motion == PARTICLE_MOTION_CURRENT) {
+            const double q[3] = {qx, qy, qz};
+            /* Keep boundary candidates when device and host round the distance differently. */
+            const double reach_with_slack = reach + motion_envelope_test_slack(lf.pos, q, reach);
+            double dx = lf.pos[0] - qx, dy = lf.pos[1] - qy, dz = lf.pos[2] - qz;
+            NEAREST_XYZ(dx, dy, dz, 1);
+            keep = dx*dx + dy*dy + dz*dz < reach_with_slack * reach_with_slack;
+        } else if(lf.motion != PARTICLE_MOTION_UNBOUNDED) {
             const double q[3] = {qx, qy, qz};
             const double hw = lf.half_width + motion_envelope_test_slack(lf.pos, q, reach);
             keep = gx_boxpair_overlap_wrap_and_test(lf.pos[0] - qx, lf.pos[1] - qy, lf.pos[2] - qz,
@@ -3758,55 +3791,82 @@ struct GxRecvCandidates {
     }
 };
 
+/* The shared traversal takes one opening radius for the whole row. Symmetric
+ * resume uses a separate opening radius at every node and the query radius
+ * again at the leaf. The index classes and start-node checks are the same as
+ * gx_device_tree_walk and the host resume walk. */
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_walk_symmetric(const struct gx_export_envelope_t &env, const GxDeviceTreeView &tree,
+                                    const GxRecvNodeBounds *node_bounds, int n_local_nodes, int n_topleaves,
+                                    double j_reach_scale, GxRecvCandidates &emit, int *anomaly)
+{
+    for(int k = 0; k < env.n_nodes; k++) {
+        const int start = env.nodes[k];
+        const GxStartNode cls = gx_classify_start_node(start, tree);
+        if(cls == GxStartNode::EndOfList) {break;}
+        if(cls == GxStartNode::Skip) {continue;}
+        if(cls == GxStartNode::Malformed || start - tree.node_base >= n_local_nodes) {
+            Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
+            return;
+        }
+        int no = tree.node_nextnode[start - tree.node_base];
+        while(no >= 0) {
+            if(no < tree.particle_slots) {
+                if(no < tree.local_particle_slots) {emit.visit(no, env.pos[0], env.pos[1], env.pos[2], env.h);}
+                no = tree.nextnode_aux[no];
+                continue;
+            }
+            if(no >= tree.pseudo_start && no - tree.pseudo_start < n_topleaves) {
+                no = tree.nextnode_aux[tree.particle_slots + (no - tree.pseudo_start)];
+                continue;
+            }
+            const int kn = no - tree.node_base;
+            /* Foreign children are skipped below. Any other route into foreign slots is malformed. */
+            if(kn < 0 || kn >= n_local_nodes) {
+                Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
+                return;
+            }
+            if(tree.node_bitflags[kn] & (1u << BITFLAG_TOPLEVEL)) {break;}
+            const int sibling = tree.node_sibling[kn];
+            const GxRecvNodeBounds bounds = node_bounds[kn];
+            if(bounds.hmax < 0) {
+                Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
+                return;
+            }
+            const double node_h = (double)bounds.hmax * j_reach_scale;
+            const double reach = (node_h > env.h) ? node_h : env.h;
+            const double hw = 0.5 * (double)bounds.len;
+            const Vec3<MyFloat> &center = tree.node_center[kn];
+            const int child = tree.node_nextnode[kn];
+            const bool foreign_child = child >= tree.foreign_base && child < tree.pseudo_start;
+            const int do_open = gx_extended_overlap_wrap_and_test((double)center[0] - env.pos[0],
+                                   (double)center[1] - env.pos[1], (double)center[2] - env.pos[2], hw, hw, hw, reach);
+            no = (do_open && !foreign_child) ? child : sibling;
+        }
+    }
+}
+
 /* One envelope's traversal.  Returns the number of candidates, writing the first
  * `cap` of them to `out` (the caller re-runs with the true count when a row
  * overflows its scratch slot).  Mirrors mode_b_walk_impl's three index classes
  * exactly; see mesh/mode_b_local_walker.cc for the host original.
  *
- * `anomaly` reports the one state the host treats as fatal: an index in the gap
- * between the particle slots and the node base, which belongs to neither and
- * means the tree is malformed.  The host stops the run there, so the device
- * cannot simply stop walking -- that would silently truncate an envelope.  It
- * records the state and the caller reproduces the host's stop. */
+ * `anomaly` reports malformed tree data, such as an index in the gap between
+ * the particle slots and the node base. The caller stops the run instead of
+ * accepting a truncated envelope. */
 KOKKOS_INLINE_FUNCTION
 static int gx_recv_walk_one(const struct gx_export_envelope_t &env,
-                            unsigned int supply_mask,
-                            int type_mask_trusted,
-                            const Vec3<MyFloat> *node_center,
-                            const MyFloat *node_len,
-                            const int *node_sibling,
-                            const int *node_nextnode,
-                            const unsigned int *node_bitflags,
-                            const int *nextnode_aux,
+                            const GxDeviceTreeView &tree, unsigned int supply_mask,
+                            const GxRecvNodeBounds *node_bounds, int n_local_nodes, int n_topleaves,
+                            double j_reach_scale,
                             const struct gx_recv_leaf_t *leaves,
-                            int tree_base, int tree_slots, int node_capacity,
-                            int foreign_base, int pseudo_start, int num_local,
                             int *anomaly, int *out, int cap)
 {
-    GxDeviceTreeView tree;
-    tree.node_center    = node_center;
-    tree.node_len       = node_len;
-    tree.node_sibling   = node_sibling;
-    tree.node_nextnode  = node_nextnode;
-    tree.node_bitflags  = node_bitflags;
-    tree.type_mask_trusted = type_mask_trusted;   /* read on the host; a device read of the
-                                                   * host global would be silently wrong */
-    tree.nextnode_aux   = nextnode_aux;
-    tree.node_base      = tree_base;
-    tree.particle_slots = tree_slots;
-    tree.local_particle_slots = num_local;
-    tree.node_capacity  = node_capacity;
-    tree.foreign_base   = foreign_base;
-    tree.pseudo_start   = pseudo_start;
-
-    GxRecvCandidates emit;
-    emit.leaves      = leaves;
-    emit.supply_mask = supply_mask;
-    emit.out         = out;
-    emit.cap         = cap;
-    emit.n_found     = 0;
-
-    gx_device_tree_walk(env, tree, emit, anomaly, supply_mask);
+    GxRecvCandidates emit{leaves, supply_mask, node_bounds != nullptr, out, cap, 0};
+    if(node_bounds) {
+        gx_recv_walk_symmetric(env, tree, node_bounds, n_local_nodes, n_topleaves, j_reach_scale, emit, anomaly);
+    }
+    else {gx_device_tree_walk(env, tree, emit, anomaly, supply_mask);}
     return emit.n_found;
 }
 
@@ -3851,8 +3911,8 @@ static T *gx_recv_alloc(const char *label, size_t count)
  * policy question -- who is expected to have drifted the nodes, and what to do
  * when nobody has -- and the answer differs by caller, so each one settles it at
  * its own site rather than inheriting a rule written for another. */
-int gx_device_tree_view_build(struct GxDeviceTreeView *out, int local_particle_slots,
-                              const char *caller)
+static int gx_device_tree_view_build_impl(struct GxDeviceTreeView *out, int local_particle_slots,
+                                         const char *caller, bool widen_on_open)
 {
     /* A tree mirror is required, and it exists whenever a tree does: the build
      * pipeline that fills it runs inside force_treebuild, which every
@@ -3908,9 +3968,12 @@ int gx_device_tree_view_build(struct GxDeviceTreeView *out, int local_particle_s
     out->node_vmax            = soa->vmax;
     out->node_ti              = soa->node_ti;
     out->ti_now               = All.Ti_Current;
-    gx_walk_drift_tables_refresh();
-    out->drift_tables_ok      = g_walk_drift_tables_ok;
-    if(g_walk_drift_tables_ok) {out->drift_tables = g_walk_drift_tables;}
+    out->drift_tables_ok      = 0;
+    if(widen_on_open) {
+        gx_walk_drift_tables_refresh();
+        out->drift_tables_ok = g_walk_drift_tables_ok;
+        if(g_walk_drift_tables_ok) {out->drift_tables = g_walk_drift_tables;}
+    }
     out->node_center          = soa->center;
     out->node_len             = soa->len;
     out->node_sibling         = soa->sibling;
@@ -3923,8 +3986,14 @@ int gx_device_tree_view_build(struct GxDeviceTreeView *out, int local_particle_s
     out->node_capacity        = node_capacity;
     out->foreign_base         = foreign_base;
     out->pseudo_start         = pseudo_start;
+    out->n_topleaves          = NTopleaves;
     out->type_mask_trusted    = TypePresenceMaskTrusted;
     return 0;
+}
+
+int gx_device_tree_view_build(struct GxDeviceTreeView *out, int local_particle_slots, const char *caller)
+{
+    return gx_device_tree_view_build_impl(out, local_particle_slots, caller, /*widen_on_open=*/true);
 }
 
 /* ---- The touched-set workspace ------------------------------------------
@@ -4679,39 +4748,32 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-
-    /* ONEWAY only.  A symmetric search accepts a pair on the NEIGHBOUR's radius as
-     * well as the query's, so it has to bound, per node, how far the particles of
-     * each type below it reach -- Extnodes[].hmax_per_type[].  Those bands are host
-     * AoS only.  The per-node type-presence bits the device walk does carry answer
-     * whether a type is there, which is enough to skip a node but not to decide
-     * whether one of its particles reaches back, so they do not close this gap.
-     * Symmetric callers are answered by the host walk. */
-    if(search_mode != NGB_SEARCH_ONEWAY) {return GX_RECEIVER_DECLINED;}
+    const bool symmetric = search_mode == NGB_SEARCH_SYMMETRIC;
+    if(!symmetric && search_mode != NGB_SEARCH_ONEWAY) {return GX_RECEIVER_DECLINED;}
     if(n_env <= 0 || num_pool <= 0 || !send_set) {return GX_RECEIVER_DECLINED;}
 
     const int num_local = ghost_get_num_local();
     if(num_local <= 0) {return GX_RECEIVER_DECLINED;}
 
-    /* DISPATCH FLOOR.  Staging the local leaves costs O(num_local) whatever the
-     * envelopes ask for, while the traversal it enables scales with the envelope
-     * count -- so on a step with little to answer the staging is pure overhead,
-     * and the corridor already loses the small and middle bins to fixed per-call
-     * costs of exactly this kind.  Requiring each envelope to cover a fixed
-     * number of staged particles keeps the device path out of that regime.
-     * Structural and rank-local: no caller identity, no tuning knob.
-     * The ratio is provisional and is what the pricing arm sets. */
-    const long GX_RECV_LEAVES_PER_ENVELOPE = 32;
-    if(n_env * GX_RECV_LEAVES_PER_ENVELOPE < (long)num_local) {return GX_RECEIVER_DECLINED;}
+    /* Both staging passes must scale with the received queries. Check before
+     * refreshing device state or allocating workspace, even on a sparse rank. */
+    constexpr long GX_RECV_ITEMS_PER_ENVELOPE = 32;
+    constexpr long GX_RECV_SYMMETRIC_MIN_ENVELOPES = 32;
+    const int n_local_nodes = Numnodestree;
+    const long nstage = symmetric ? (long)num_local + n_local_nodes : num_local;
+    if(n_env < (nstage + GX_RECV_ITEMS_PER_ENVELOPE - 1) / GX_RECV_ITEMS_PER_ENVELOPE ||
+       (symmetric && n_env < GX_RECV_SYMMETRIC_MIN_ENVELOPES)) {return GX_RECEIVER_DECLINED;}
+    if(symmetric && (!Nodes_base || !Extnodes_base || !P || n_local_nodes <= 0 || n_local_nodes > MaxNodes)) {
+        return GX_RECEIVER_DECLINED;
+    }
 
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     struct GxDeviceTreeView tree_view;
-    if(gx_device_tree_view_build(&tree_view, num_local, "gx_device_receiver_walk") != 0) {return GX_RECEIVER_DECLINED;}
-    const int tree_base     = tree_view.node_base;
-    const int tree_slots    = tree_view.particle_slots;
-    const int node_capacity = tree_view.node_capacity;
-    const int foreign_base  = tree_view.foreign_base;
-    const int pseudo_start  = tree_view.pseudo_start;
+    if(gx_device_tree_view_build_impl(&tree_view, num_local, "gx_device_receiver_walk", /*widen_on_open=*/false) != 0) {
+        return GX_RECEIVER_DECLINED;
+    }
+    const int n_topleaves = NTopleaves;
+    const double j_reach_scale = j_radius_scale * safety_factor;
 
     /* The traversal reads node geometry, which drifts, so the nodes have to be
      * current before it runs -- the host walk achieves that by drifting each
@@ -4728,7 +4790,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
      * advanced nodes to this time: the sweep skips nodes that are already
      * current and so would leave their mirrors behind. Then, and only then, the
      * host answers. */
-    if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {
+    if(!symmetric && !gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {
         /* The geometry is current by neither route -- no sweep certified it and
          * this tree was not built at this time.  A host lazy drift at this time
          * advanced nodes without their mirrors, and a sweep skips already-current
@@ -4750,8 +4812,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         return GX_RECEIVER_DECLINED;
 #endif
     }
-
     using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    if(symmetric) {
+        gx_walk_drift_tables_refresh();
+        if(!g_walk_drift_tables_ok) {return GX_RECEIVER_DECLINED;}
+    }
+    const bool stage_nodes_on_host = symmetric && !gpu_tree_node_arrays_on_device() && !gizmo_gpu_default_space_is_host();
 
     /* One envelope's accepted pairs are distinct local particles, so a row can
      * never exceed num_local.  Sizing the emission buffer to at least that lets
@@ -4767,6 +4833,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
      * throw escaping this function would take the rank down between the envelope
      * exchange and the caller's reduction.  Reserving them here turns that into
      * the same decline every other resource failure produces. */
+    std::unique_ptr<GxRecvNodeBounds[]> node_bounds_h;
     std::vector<struct gx_recv_leaf_t>     leaf_h;
     std::vector<struct gx_export_envelope_t> env_h;
     std::vector<int>     counts_h;
@@ -4774,7 +4841,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     std::vector<int>     pairs_h;
     std::vector<struct gx_candidate_row> rows_h;
     try {
-        leaf_h.resize((size_t)num_local);
+        if(stage_nodes_on_host) {node_bounds_h.reset(new GxRecvNodeBounds[n_local_nodes]);}
+        if(!symmetric) {leaf_h.resize((size_t)num_local);}
         env_h.resize((size_t)GX_RECV_BATCH);
         counts_h.resize((size_t)GX_RECV_BATCH);
         offsets_h.resize((size_t)GX_RECV_BATCH);
@@ -4788,6 +4856,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     }
 
     struct gx_recv_leaf_t *leaf_d = gx_recv_alloc<struct gx_recv_leaf_t>("gx_recv_leaf", (size_t)num_local);
+    GxRecvNodeBounds *node_bounds_d = symmetric ? gx_recv_alloc<GxRecvNodeBounds>("gx_recv_node_bounds", n_local_nodes) : nullptr;
     struct gx_export_envelope_t *env_d = gx_recv_alloc<struct gx_export_envelope_t>("gx_recv_env", (size_t)GX_RECV_BATCH);
     int     *scratch_d = gx_recv_alloc<int>("gx_recv_scratch", (size_t)GX_RECV_BATCH * GX_RECV_STRIDE);
     int     *counts_d  = gx_recv_alloc<int>("gx_recv_counts",  (size_t)GX_RECV_BATCH);
@@ -4795,11 +4864,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     int     *pairs_d   = gx_recv_alloc<int>("gx_recv_pairs",   (size_t)pair_cap);
     int     *anomaly_d = gx_recv_alloc<int>("gx_recv_anomaly", 1);
 
-    if(!leaf_d || !env_d || !scratch_d || !counts_d || !offsets_d || !pairs_d || !anomaly_d) {
+    if(!leaf_d || (symmetric && !node_bounds_d) || !env_d || !scratch_d || !counts_d || !offsets_d || !pairs_d || !anomaly_d) {
         printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
                ThisTask, num_local);
         fflush(stdout);
         if(leaf_d)    {gizmo_gpu_free_device(leaf_d);}
+        if(node_bounds_d) {gizmo_gpu_free_device(node_bounds_d);}
         if(env_d)     {gizmo_gpu_free_device(env_d);}
         if(scratch_d) {gizmo_gpu_free_device(scratch_d);}
         if(counts_d)  {gizmo_gpu_free_device(counts_d);}
@@ -4815,17 +4885,56 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     using UmDevI64  = Kokkos::View<int64_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
     int status_staging_failed = 0;
-    /* Stage the leaf fields the walk reads.  One pass over the local particles,
-     * host-side, into a compact record; the AoS is never touched from device.  The
-     * position a particle that is behind will be drifted to is taken here, from the host
-     * tables, so the kernel reads the record instead of the particle state and the tables. */
-    {
+    if(symmetric) {
+        const struct NODE *nodes = Nodes_base;
+        const struct extNODE *ext = Extnodes_base;
+        struct particle_data *pp = P;
+        const struct gas_cell_data *cell = CellP;
+        const integertime ti_now = All.Ti_Current;
+        const double max_kr = (double)All.MaxKernelRadius;
+        const double min_kr = (double)All.MinKernelRadius;
+        const double growth = kernel_radius_drift_max_growth_factor();
+        const struct DriftKickTableView tables = g_walk_drift_tables;
+        if(stage_nodes_on_host) {
+            /* Read the canonical nodes where they reside and upload only the compact bounds. */
+            const struct DriftKickTableView host_tables = drift_kick_table_view_host();
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_local_nodes))
+            for(int k = 0; k < n_local_nodes; k++) {
+                node_bounds_h[k] = gx_recv_predict_node(nodes[k], ext[k], supply_mask, ti_now, host_tables, max_kr);
+            }
+            gizmo_gpu_copy_to_device(node_bounds_d, node_bounds_h.get(), (size_t)n_local_nodes * sizeof(GxRecvNodeBounds));
+            node_bounds_h.reset();
+        } else {
+            Kokkos::parallel_for("gx_recv_node_bounds", n_local_nodes, KOKKOS_LAMBDA(int k) {
+                node_bounds_d[k] = gx_recv_predict_node(nodes[k], ext[k], supply_mask, ti_now, tables, max_kr);
+            });
+        }
+        Kokkos::parallel_for("gx_recv_leaf_bounds", num_local, KOKKOS_LAMBDA(int j) {
+            struct gx_recv_leaf_t rec{};
+            rec.type = -1;
+            const int type = (int)pp[j].Type;
+            if(type >= 0 && type < 6 && (supply_mask & (1u << type)) && pp[j].Mass > 0) {
+                rec.type = type;
+                rec.motion = particle_motion_envelope(j, pp, cell, ti_now, &tables, rec.pos, &rec.half_width);
+                if(rec.motion == PARTICLE_MOTION_CURRENT) {
+                    rec.h = nlr_particle_symmetric_radius(pp[j], radius_policy) * j_reach_scale;
+                } else if(rec.motion == PARTICLE_MOTION_BOUNDED) {
+                    rec.h = nlr_particle_symmetric_radius_after_drift_P(j, pp, growth, min_kr, radius_policy) * j_reach_scale;
+                }
+            }
+            leaf_d[j] = rec;
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("gx_recv_symmetric_bounds", num_local);
+    } else {
+        /* The one-way path stages leaves on the host. The symmetric leaf kernel
+         * lets the shared accept validate each candidate's pool slot. */
         const integertime ti_now = All.Ti_Current;
         const struct DriftKickTableView drift_tables = drift_kick_table_view_host();
         long n_unmapped = 0;
 #pragma omp parallel for schedule(static) reduction(+:n_unmapped)
         for(int j = 0; j < num_local; j++) {
-            struct gx_recv_leaf_t rec;
+            struct gx_recv_leaf_t rec{};
             int in_pool = 0;
             if(j_to_pool && j < npart_bound) {
                 const int pp = j_to_pool[j];
@@ -4838,9 +4947,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             rec.pos[0] = (double)P[j].Pos[0]; rec.pos[1] = (double)P[j].Pos[1]; rec.pos[2] = (double)P[j].Pos[2];
             rec.half_width = 0.0;
             if(rec.type >= 0) {
-                double hw = 0.0;
-                const int motion = particle_motion_envelope(j, P, CellP, ti_now, &drift_tables, rec.pos, &hw);
-                rec.half_width = (motion == PARTICLE_MOTION_UNBOUNDED) ? -1.0 : hw;
+                rec.motion = particle_motion_envelope(j, P, CellP, ti_now, &drift_tables, rec.pos, &rec.half_width);
             }
             leaf_h[(size_t)j] = rec;
         }
@@ -4866,13 +4973,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         Kokkos::deep_copy(zd, zh);
     }
 
-    const Vec3<MyFloat>  *node_center   = tree_view.node_center;
-    const MyFloat        *node_len      = tree_view.node_len;
-    const int            *node_sibling  = tree_view.node_sibling;
-    const int            *node_nextnode = tree_view.node_nextnode;
-    const unsigned int   *node_bitflags = tree_view.node_bitflags;
-    const int            *nextnode_aux  = tree_view.nextnode_aux;
-
     int status = status_staging_failed ? GX_RECEIVER_FAILED : GX_RECEIVER_COMPLETED;
 
     for(long base = 0; base < n_env && status == GX_RECEIVER_COMPLETED; base += GX_RECV_BATCH) {
@@ -4892,15 +4992,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             const struct gx_recv_leaf_t *leaf_v = leaf_d;
             int *scratch_v = scratch_d; int *counts_v = counts_d; int *anom_v = anomaly_d;
             const int stride = GX_RECV_STRIDE;
-            const int type_mask_trusted_v = TypePresenceMaskTrusted;   /* captured by value */
             Kokkos::parallel_for("gx_recv_walk", nb, KOKKOS_LAMBDA(int b) {
-                counts_v[b] = gx_recv_walk_one(env_v[b], supply_mask, type_mask_trusted_v,
-                                               node_center, node_len, node_sibling,
-                                               node_nextnode, node_bitflags, nextnode_aux,
-                                               leaf_v,
-                                               tree_base, tree_slots, node_capacity,
-                                               foreign_base, pseudo_start, num_local,
-                                               anom_v,
+                counts_v[b] = gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
+                                               n_local_nodes, n_topleaves, j_reach_scale, leaf_v, anom_v,
                                                &scratch_v[(size_t)b * stride], stride);
             });
             Kokkos::fence();
@@ -4959,7 +5053,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 int64_t *offsets_v = offsets_d; int *pairs_v = pairs_d; int *anom_v = anomaly_d;
                 const int stride = GX_RECV_STRIDE;
                 const int rr0 = r0;
-                const int type_mask_trusted_v = TypePresenceMaskTrusted;   /* captured by value */
                 Kokkos::parallel_for("gx_recv_compact", r1 - r0, KOKKOS_LAMBDA(int t) {
                     const int b = rr0 + t;
                     const int n = counts_v[b];
@@ -4971,12 +5064,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     } else {
                         /* Overflowed its scratch slot: re-walk straight into the
                          * final position. */
-                        gx_recv_walk_one(env_v[b], supply_mask, type_mask_trusted_v,
-                                         node_center, node_len, node_sibling,
-                                         node_nextnode, node_bitflags, nextnode_aux,
-                                         leaf_v,
-                                         tree_base, tree_slots, node_capacity,
-                                         foreign_base, pseudo_start, num_local,
+                        gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
+                                         n_local_nodes, n_topleaves, j_reach_scale, leaf_v,
                                          anom_v, &pairs_v[dst], n);
                     }
                 });
@@ -5026,6 +5115,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     }
 
     gizmo_gpu_free_device(leaf_d);
+    if(node_bounds_d) {gizmo_gpu_free_device(node_bounds_d);}
     gizmo_gpu_free_device(env_d);
     gizmo_gpu_free_device(scratch_d);
     gizmo_gpu_free_device(counts_d);
@@ -5033,11 +5123,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     gizmo_gpu_free_device(pairs_d);
     gizmo_gpu_free_device(anomaly_d);
 
-    /* The host walk stops the run on this state, so reaching it here means the
-     * same thing.  Falling back would only hide a malformed tree: the host walk
-     * would meet it too. */
+    /* Stop on a malformed tree, including any walk link into an unstaged node. */
     if(anomaly) {
-        printf("gx_device_receiver_walk: task %d walked into the index gap between the particle slots and the node base, or was handed an incompletely filled tree view; either way the walk cannot answer\n",
+        printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",
                ThisTask);
         fflush(stdout);
         endrun(90001024);
@@ -5046,6 +5134,60 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     /* A pass that gave up reports FAILED rather than declining: what it already
      * handed to the send set cannot be taken back by a host rerun. */
     return status;
+}
+
+
+/* The ghost supply pool and its reverse map, selected where P[] lives (see gpu_neighbor_list.h).  The kernels read only
+ * Type and Mass (sfc_pool_member) and no All.* field.  Declines (-1) before touching the outputs' contents in any way the
+ * host path would not overwrite. */
+int gizmo_gpu_build_supply_pool(int num_total, int type_bitmask, int **pool_out, int *j_to_pool_out)
+{
+    if(!pool_out || !j_to_pool_out || num_total <= 0 || !P) {return -1;}
+    *pool_out = NULL;
+    if(gizmo_gpu_default_space_is_host() != 0 || gizmo_particle_storage_device_reads_in_place() == 0 ||
+       gizmo_gpu_memory_is_host_coherent() != 0 ||
+       !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) num_total)) {return -1;}
+    const size_t map_b = (size_t) num_total * sizeof(int);
+    if(!gizmo_device_has_room(2 * map_b, 0.5)) {return -1;}   /* the map, and the pool at its largest */
+    int *d_map = (int *) gizmo_gpu_alloc_device(map_b, "gx_supply_map");
+    if(!d_map) {return -1;}
+    const struct particle_data *P_d = P;
+    const int mask = type_bitmask;
+    int n_pool = 0, *d_pool = NULL, *h_pool = NULL;
+    bool ok = true;
+    try {
+        /* exclusive scan in index order: the slot a member gets is the one the host's ordered selection gives it */
+        Kokkos::parallel_scan("gx_supply_pool_scan", Kokkos::RangePolicy<>(0, num_total),
+            KOKKOS_LAMBDA(const int i, int &before, const bool final_pass) {
+                const int member = sfc_pool_member(&P_d[i], mask);
+                if(final_pass) {d_map[i] = member ? before : -1;}
+                before += member;
+            }, n_pool);
+        if(n_pool > 0) {
+            d_pool = (int *) gizmo_gpu_alloc_device((size_t) n_pool * sizeof(int), "gx_supply_pool");
+            if(d_pool) {
+                Kokkos::parallel_for("gx_supply_pool_fill", Kokkos::RangePolicy<>(0, num_total),
+                    KOKKOS_LAMBDA(const int i) {const int s = d_map[i]; if(s >= 0) {d_pool[s] = i;}});
+                Kokkos::fence("gx_supply_pool_fill");
+            } else {ok = false;}
+        }
+    } catch(...) {
+        try { Kokkos::fence("gx_supply_pool_recover"); }
+        catch(...) {gizmo_fatal_fast_exit(7740, "gizmo_gpu_build_supply_pool: recovery fence failed after Kokkos exception");}
+        ok = false;
+    }
+    if(ok && gizmo_gpu_check_last_error("gx_supply_pool", num_total)) {ok = false;}
+    if(ok) {
+        h_pool = (int *) malloc((size_t) (n_pool > 0 ? n_pool : 1) * sizeof(int));
+        if(!h_pool) {ok = false;}
+    }
+    if(ok && !gizmo_gpu_copy_from_device_staged(j_to_pool_out, d_map, map_b)) {ok = false;}
+    if(ok && n_pool > 0 && !gizmo_gpu_copy_from_device_staged(h_pool, d_pool, (size_t) n_pool * sizeof(int))) {ok = false;}
+    if(d_pool) {gizmo_gpu_free_device_unfenced(d_pool);}
+    gizmo_gpu_free_device_unfenced(d_map);
+    if(!ok) {free(h_pool); return -1;}
+    *pool_out = h_pool;
+    return n_pool;
 }
 
 

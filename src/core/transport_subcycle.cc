@@ -8,6 +8,7 @@
  */
 
 #include <mpi.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -39,6 +40,7 @@ extern int  hydro_substep_dev_cache_can_prepack_kick(int);
 extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_data *, const struct gas_cell_data *);
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
+extern void hydro_substep_dev_cache_clear_uploaded_csr(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
@@ -49,9 +51,32 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char
 extern int  hydro_substep_dev_cache_pack_ghosts_device(const int *, char *, int, size_t);
 extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char *, int, size_t, const int *, int);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
+extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int);
+extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+extern int  transport_restore_tier1_pack_device(const int *, char *, int, size_t);
+extern int  transport_restore_tier1_unpack_device(const int *, const char *, int, size_t, const int *, int);
+extern int  transport_restore_tier2_pack_device(const int *, char *, int, size_t);
+extern int  transport_restore_tier2_unpack_device(const int *, const char *, int, size_t, const int *, int);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+extern int  transport_level_tdt_pack_device(const int *, char *, int, size_t);
+extern int  transport_level_tdt_unpack_device(const int *, const char *, int, size_t, const int *, int);
+extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int);
+extern int transport_level_gpu_needs(int, int *);
+extern int transport_level_gpu_copy_steps(double *, double *);
+extern int transport_level_gpu_init_strides(int, int, int);
+extern int transport_level_gpu_export_strides(const int *, int *, bool);
+extern int transport_level_gpu_smooth(int *, const int *, int *);
+extern void transport_level_gpu_end(const int *, int64_t);
+#endif
+#if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+extern void transport_subcycle_gpu_finish_setup(void);
+#endif
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
+extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
@@ -96,184 +121,57 @@ static struct {
     long long identity_epoch, eligibility_epoch;
 } g_kept_topology = {0, 0, 0, 0, 0, 0};
 
+/* Logical CSR offsets index pair caches. The optional row starts index the
+ * unchanged canonical neighbor array. */
+static std::vector<int64_t> g_transport_pair_starts;
+
+const int64_t *transport_subcycle_pair_starts(void)
+{
+    return g_transport_pair_starts.empty() ? nullptr : g_transport_pair_starts.data();
+}
+
 static int g_substep_ghosts_compact_only = 0;
 
-#if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && \
-    !defined(TRANSPORT_SUBCYCLE_COOLING) && \
-    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
-    !defined(GENERAL_RELATIVITY) && \
-    !defined(HYDRO_MESHLESS_FINITE_VOLUME) && \
-    !defined(HYDRO_SPH) && \
-    !defined(EOS_ANEOS) && \
-    !defined(EOS_TILLOTSON) && \
-    !defined(EOS_HELMHOLTZ) && \
-    !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
-    !defined(KERNEL_CRK_FACES) && \
-    !defined(COSMIC_RAY_FLUID) && \
-    !defined(CBE_INTEGRATOR_RADIATION) && \
-    !defined(SHEARING_BOX) && \
-    !defined(TURB_DIFF_DYNAMIC)
-#define TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE 1
-
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
 /* Two-tier compact ghost restore for transport_subcycle_reuse_kept_topology():
- * Tier 1 (~320 B/ghost vs ~3,008 B/ghost full P+CellP) refreshes every field read by
- * topology pruning, pack_substep_cell_full/geom, and compact HBM substep kernels,
- * always carrying real P.{Type,Mass,TimeBin} even for non-gas slots so Tier 2's
- * sender/receiver filter matches identically.
- * Tier 2 (filtered strictly to inactive gas ghosts, skipped altogether on all-active
- * steps) supplies the remaining hydro/MHD/EOS/gradient fields read by eval_wakeup_row
- * under HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY. Any fallback to non-compact evaluation calls
- * transport_substep_ensure_full_ghosts_if_needed() to refresh full ghosts first. */
-template <typename Visit>
-static inline void transport_restore_tier1_p_fields(struct particle_data &p, Visit &&visit)
-{
-    visit(p.Type);
-    visit(p.Mass);
-    visit(p.TimeBin);
-    visit(p.Pos);
-    visit(p.KernelRadius);
-    visit(p.dt_step);
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    visit(p.TimestepDilationFactor);
-#endif
-#ifdef SINK_WIND_SPAWN
-    visit(p.ID);
-#endif
-#ifdef HYDRO_MULTIFLUID
-    visit(p.FluidType);
-#endif
-}
-
-template <typename Visit>
-static inline void transport_restore_tier1_cell_fields(struct gas_cell_data &c, Visit &&visit)
-{
-    visit(c.Density);
-    visit(c.VelPred);
-    visit(c.NV_T);
-    visit(c.ConditionNumber);
-#ifdef MHD_CONSTRAINED_GRADIENT
-    visit(c.FlagForConstrainedGradients);
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-    visit(c.DelayTime);
-#endif
-    visit(c.Rad_E_gamma_Pred);
-    visit(c.Rad_Flux_Pred);
-    visit(c.Rad_Kappa);
-#ifdef RT_FLUXLIMITER
-    visit(c.Rad_Flux_Limiter);
-#endif
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    visit(c.ET);
-#endif
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature);
-#endif
-}
-
-static size_t transport_restore_tier1_p_bytes(void)
-{
-    static struct particle_data probe_p;
-    size_t b = 0;
-    transport_restore_tier1_p_fields(probe_p, [&](auto &f) { b += sizeof(f); });
-    return b;
-}
-
-static size_t transport_restore_tier1_cell_bytes(void)
-{
-    static struct gas_cell_data probe_c;
-    size_t b = 0;
-    transport_restore_tier1_cell_fields(probe_c, [&](auto &f) { b += sizeof(f); });
-    return b;
-}
-
+ * SSOT POD payload structs and KOKKOS_INLINE_FUNCTION pack/unpack helpers live in
+ * hydro/hydro_pair_types.h so host staging and GPU-direct MPI share bit-identical wire layouts. */
 static size_t transport_restore_tier1_bytes(void)
 {
-    return transport_restore_tier1_p_bytes() + transport_restore_tier1_cell_bytes();
+    return sizeof(struct transport_restore_tier1_payload);
 }
 
 static void transport_restore_tier1_pack(int index, char *dst)
 {
-    transport_restore_tier1_p_fields(P[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
-    if(P[index].Type != 0 || index >= N_gas) {
-        memset(dst, 0, transport_restore_tier1_cell_bytes());
-        return;
-    }
-    transport_restore_tier1_cell_fields(CellP[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+    struct transport_restore_tier1_payload rec;
+    transport_restore_tier1_pack_one(P, CellP, N_gas, index, rec);
+    memcpy(dst, &rec, sizeof(rec));
 }
 
 static void transport_restore_tier1_unpack(int index, const char *src)
 {
-    transport_restore_tier1_p_fields(P[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
-    P[index].Ti_current = All.Ti_Current;
-    if(P[index].Type != 0) {return;}
-    transport_restore_tier1_cell_fields(CellP[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
-}
-
-template <typename Visit>
-static inline void transport_restore_tier2_fields(struct particle_data &p, struct gas_cell_data &c, Visit &&visit)
-{
-    visit(p.NumNgb);
-    visit(c.Mass);
-    visit(c.Pressure);
-    visit(c.InternalEnergyPred);
-    visit(c.MaxSignalVel);
-    visit(c.FaceClosureError);
-    visit(c.Temperature);
-    visit(c.Gamma);
-    visit(c.MeanMolecularWeight);
-#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
-    visit(c.u_anchor);
-#endif
-#ifdef EOS_GENERAL
-    visit(c.SoundSpeed);
-#endif
-#ifdef COOL_MOLECFRAC_NONEQM
-    visit(c.MolecularMassFraction);
-    visit(c.Ne);
-#endif
-    visit(c.Gradients.Density);
-    visit(c.Gradients.Pressure);
-    visit(c.Gradients.Velocity);
-#ifdef DOGRAD_SOUNDSPEED
-    visit(c.Gradients.SoundSpeed);
-#endif
-#ifdef DOGRAD_INTERNAL_ENERGY
-    visit(c.Gradients.InternalEnergy);
-#endif
-#ifdef MAGNETIC
-    visit(c.BPred);
-    visit(c.Gradients.B);
-#ifdef DIVBCLEANING_DEDNER
-    visit(c.PhiPred);
-    visit(c.Gradients.Phi);
-#endif
-#endif
+    struct transport_restore_tier1_payload rec;
+    memcpy(&rec, src, sizeof(rec));
+    transport_restore_tier1_unpack_one(P, CellP, All.Ti_Current, index, rec);
 }
 
 static size_t transport_restore_tier2_bytes(void)
 {
-    static struct particle_data probe_p;
-    static struct gas_cell_data probe_c;
-    size_t b = 0;
-    transport_restore_tier2_fields(probe_p, probe_c, [&](auto &f) { b += sizeof(f); });
-    return b;
+    return sizeof(struct transport_restore_tier2_payload);
 }
 
 static void transport_restore_tier2_pack(int index, char *dst)
 {
-    if(P[index].Type != 0 || index >= N_gas) {
-        memset(dst, 0, transport_restore_tier2_bytes());
-        return;
-    }
-    transport_restore_tier2_fields(P[index], CellP[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+    struct transport_restore_tier2_payload rec;
+    transport_restore_tier2_pack_one(P, CellP, N_gas, index, rec);
+    memcpy(dst, &rec, sizeof(rec));
 }
 
 static void transport_restore_tier2_unpack(int index, const char *src)
 {
-    if(P[index].Type != 0) {return;}
-    transport_restore_tier2_fields(P[index], CellP[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
+    struct transport_restore_tier2_payload rec;
+    memcpy(&rec, src, sizeof(rec));
+    transport_restore_tier2_unpack_one(P, CellP, index, rec);
 }
 
 static int transport_restore_inactive_filter(int slot, const void *vctx)
@@ -349,38 +247,46 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
         const long n_act_list = (long)ActiveParticleList.size();
         const int *act_data = ActiveParticleList.data();
-        int fast_matched = 0;
-        if(n_act_list == (long)gizmo_sym_num_active && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_list)) {
-            /* Fast parallel check when every active particle is still present 1-to-1 in gizmo_sym_active_indices. */
-            int all_match = 1;
+        int gpu_subseq_done = 0;
+        if(n_act_list > 0 && n_act_list <= (long)INT_MAX) {
+            gpu_subseq_done = transport_subcycle_check_active_subseq_gpu(
+                act_data, (int)n_act_list, gizmo_sym_active_indices, gizmo_sym_num_active,
+                &ok, &local_pruned);
+        }
+        if(!gpu_subseq_done) {
+            int fast_matched = 0;
+            if(n_act_list == (long)gizmo_sym_num_active && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_list)) {
+                /* Fast parallel check when every active particle is still present 1-to-1 in gizmo_sym_active_indices. */
+                int all_match = 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(&:all_match)
 #endif
-            for(long k = 0; k < n_act_list; k++) {
-                const int ii = act_data[k];
-                if(ii != gizmo_sym_active_indices[k] || P[ii].Type != 0 || P[ii].Mass <= 0) {all_match = 0;}
+                for(long k = 0; k < n_act_list; k++) {
+                    const int ii = act_data[k];
+                    if(ii != gizmo_sym_active_indices[k] || P[ii].Type != 0 || P[ii].Mass <= 0) {all_match = 0;}
+                }
+                fast_matched = all_match;
             }
-            fast_matched = all_match;
-        }
-        if(!fast_matched) {
-            int k = 0;
-            for(long idx = 0; idx < n_act_list; idx++) {
-                const int ii = act_data[idx];
-                if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
-                while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+            if(!fast_matched) {
+                int k = 0;
+                for(long idx = 0; idx < n_act_list; idx++) {
+                    const int ii = act_data[idx];
+                    if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
+                    while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+                        const int skipped = gizmo_sym_active_indices[k];
+                        if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                        local_pruned = 1;
+                        k++;
+                    }
+                    if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
+                    k++;
+                }
+                while(ok && k < gizmo_sym_num_active) {
                     const int skipped = gizmo_sym_active_indices[k];
                     if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
                     local_pruned = 1;
                     k++;
                 }
-                if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
-                k++;
-            }
-            while(ok && k < gizmo_sym_num_active) {
-                const int skipped = gizmo_sym_active_indices[k];
-                if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
-                local_pruned = 1;
-                k++;
             }
         }
     }
@@ -404,16 +310,24 @@ static int transport_subcycle_reuse_kept_topology(void)
             if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
         } else {
             static struct ghost_compact_record restore_t1 = {
-                transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack, NULL
+                transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack,
+                NULL, NULL,
+                transport_restore_tier1_pack_device, transport_restore_tier1_unpack_device
             };
             if(ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK) {
                 all_ok = 0;
             } else {
                 if(any_has_inactive) {
                     static struct ghost_compact_record restore_t2 = {
-                        transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack, NULL
+                        transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack,
+                        NULL, NULL,
+                        transport_restore_tier2_pack_device, transport_restore_tier2_unpack_device
                     };
-                    if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
+                    const size_t plan_max = (restore_t2.bytes > 64) ? restore_t2.bytes : 64;
+                    if(ghost_corridor_plan_build(plan_max)
+                       && ghost_corridor_plan_run(&restore_t2, GHOST_CORRIDOR_INACTIVE_GAS)) {
+                        /* pure P2P inactive-gas restore succeeded */
+                    } else if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
                         all_ok = 0;
                     }
                 }
@@ -506,15 +420,28 @@ void transport_subcycle_prepare_topology(void)
 {
     cpu_charge(CPU_MISC, measure_time());
     g_substep_ghosts_compact_only = 0;
+    g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
     {
+        if(gizmo_controlled_stop_local_reason() != NULL) {return;}
         const double gsl_safety = gizmo_ghost_safety_factor();
         gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
     }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    transport_level_assign();
+    if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
+#endif
+#if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    transport_subcycle_gpu_finish_setup();
 #endif
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+}
+
+void transport_subcycle_finish_topology(void)
+{
+    g_transport_pair_starts.clear();
+    hydro_substep_dev_cache_clear_uploaded_csr();
+    gizmo_sym_neighbor_list_free();
+    ghost_exchange_cleanup();
 }
 
 /* ======================================================================================== */
@@ -780,6 +707,11 @@ static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
 static int g_substep_run_on_host = 0;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+static int *g_level_gradient_neighbors = nullptr;
+static size_t g_level_gradient_neighbors_cap = 0;
+static constexpr size_t GIZMO_LEVEL_SORT_RETAIN_CAP_BYTES = 256ULL * 1024ULL * 1024ULL;
+#endif
 
 extern "C" int transport_substep_geom_pool_trim_if_idle(void)
 {
@@ -793,6 +725,11 @@ extern "C" int transport_substep_geom_pool_trim_if_idle(void)
 
 void transport_substep_geom_pool_release_all(void)
 {
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+    free(g_level_gradient_neighbors);
+    g_level_gradient_neighbors = nullptr;
+    g_level_gradient_neighbors_cap = 0;
+#endif
     if(g_substep_geom_dev_pool) {
         gizmo_gpu_fence_device();
         gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
@@ -1051,6 +988,10 @@ static void transport_substep_cache_acquire(void)
 static void transport_substep_rebuild_topology(void)
 {
     g_substep_ghosts_compact_only = 0;
+    g_transport_pair_starts.clear();
+#if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    transport_subcycle_gpu_finish_setup();
+#endif
     /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts,
      * and poll collectively so a flush failure stops cleanly before exporting partial state. */
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
@@ -1090,23 +1031,27 @@ static int transport_substep_ensure_full_ghosts_if_needed(int need_full_local)
    step's number of sub-steps (run.cc, set before the hydro pass); the sub-steps at which no cell on any rank
    updates (those that are not multiples of the smallest k_i anywhere) are skipped. */
 static std::vector<int> g_level_slot_stride;   /* k_i by particle slot (local and ghost) across the sub-step loop; zero otherwise */
-static int g_level_strides_dirty = 0;          /* 1 iff g_level_slot_stride may contain non-zero entries */
+static std::vector<int> g_level_touched_rows;
+static int g_level_ghost_begin = 0, g_level_ghost_end = 0;
 static int g_level_ghost_strides_valid = 0;    /* 1 iff g_level_slot_stride matches on owner & ghost for g_level_ghost_epoch */
 static unsigned long long g_level_ghost_epoch = 0;
-static struct transport_level_rows g_level_rows = {0, 1, {0}};   /* the rows by stride class; n_classes = 0: every row on every sub-step */
-static int g_level_round_step = 1;              /* the smallest k_i on any rank */
+static struct transport_level_rows g_level_rows = {0, 1, {0}};
+static int g_level_round_step = 1;
 
 static void transport_level_clear_strides(void)
 {
-    if(g_level_strides_dirty) {
-        const int n_s = (int)g_level_slot_stride.size();
-        int *stride_ptr = g_level_slot_stride.data();
+    int *strides = g_level_slot_stride.data();
+    const int *touched = g_level_touched_rows.data();
+    const int n_rows = (int)g_level_touched_rows.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_s))
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows))
 #endif
-        for(int k = 0; k < n_s; k++) {stride_ptr[k] = 0;}
-        g_level_strides_dirty = 0;
+    for(int aa = 0; aa < n_rows; aa++) {strides[touched[aa]] = 0;}
+    if(g_level_ghost_end > g_level_ghost_begin) {
+        std::fill(strides + g_level_ghost_begin, strides + g_level_ghost_end, 0);
     }
+    g_level_touched_rows.clear();
+    g_level_ghost_begin = g_level_ghost_end = 0;
     g_level_ghost_strides_valid = 0;
     ghost_refresh_stride_plan_clear();
 }
@@ -1133,10 +1078,24 @@ static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; 
 
 /* Shared stride-plan class index for the cells that updated on producing round s
  * (s == 0: all classes; s > 0: floor_log2(s & -s)). Used identically by both the
- * synchronous refresh and kick-only dual-stream async overlap. */
+ * synchronous refresh and the single-stream boundary-first overlap. */
 static inline int transport_level_stride_class_for_round(int s)
 {
     return (s <= 0) ? (g_level_rows.n_classes - 1) : transport_level_floor_log2(s & (-s));
+}
+
+static int transport_level_overlap_class(int transport_sub)
+{
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+    if(!transport_subcycle_last_round(transport_sub) && NTask > 1 && g_level_ghost_strides_valid
+       && ghost_provenance_epoch() == g_level_ghost_epoch
+       && transport_substep_ghost_record_bytes() == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
+        return transport_level_stride_class_for_round(transport_sub);
+    }
+#else
+    (void)transport_sub;
+#endif
+    return -1;
 }
 
 /* the number of rows updating at sub-step s: every row at s = 0, else the rows with k_i <= the largest power of two dividing s */
@@ -1155,11 +1114,12 @@ static struct transport_level_rows transport_level_rows_for(int transport_sub)
     return rows;
 }
 
-/* Sort the rows of the shared list by k_i (counting sort over the power-of-two classes; stable), moving the active list, the
-   row offsets and the neighbours together, through plain-heap copies (the list may sit on the memory manager's stack, which must
-   not see an out-of-order allocation). Only the host list is reordered: the sub-steps never read its device copy. */
-static void transport_level_sort_rows(int n_classes, int *old_neighbors_buf, int *old_row_at_buf,
-                                      int *old_active_buf, int64_t *old_offsets_buf)
+/* Stable stride-class permutation. Keep logical pair indices contiguous for
+ * prefix-sized geometry/signal caches while resolving each row's physical
+ * start separately. The external gradient CSR requires contiguous rows. */
+static void transport_level_sort_rows(int n_classes, int *row_order,
+                                      const int *old_active, int64_t *old_offsets,
+                                      int *gradient_neighbors)
 {
     const int n_rows = gizmo_sym_num_active;
     int n_class[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
@@ -1193,7 +1153,7 @@ static void transport_level_sort_rows(int n_classes, int *old_neighbors_buf, int
     g_level_rows.n_classes = n_classes;
     if(n_occupied <= 1) {return;}   /* one class: already in order */
 
-    /* Stable exclusive prefix sum per (class, block) preserves exact ascending-row order within each class. */
+    /* Each block owns disjoint positions and preserves its canonical row order. */
     for(int c = 0; c < n_classes; c++) {
         int cur = first_of_class[c];
         for(int blk = 0; blk < nblk; blk++) {
@@ -1212,67 +1172,51 @@ static void transport_level_sort_rows(int n_classes, int *old_neighbors_buf, int
         const int hi = (int)((long long)n_rows * (blk + 1) / nblk);
         for(int aa = lo; aa < hi; aa++) {
             const int c = transport_level_floor_log2(g_level_slot_stride[gizmo_sym_active_indices[aa]]);
-            old_row_at_buf[cur[c]++] = aa;
+            row_order[cur[c]++] = aa;
         }
     }
 
     int64_t *offsets = gizmo_sym_neighbor_list.offsets;
     int *neighbors = gizmo_sym_neighbor_list.neighbors;
-    const int64_t total_pairs = offsets[n_rows];
-    memcpy(old_active_buf, gizmo_sym_active_indices, (size_t)n_rows * sizeof(int));
-    memcpy(old_offsets_buf, offsets, (size_t)(n_rows + 1) * sizeof(int64_t));
-    if(total_pairs > 0) {
-        const int64_t chunk = 65536;
-        const int64_t n_chunks = (total_pairs + chunk - 1) / chunk;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (int)(total_pairs > (int64_t)INT_MAX ? INT_MAX : total_pairs)))
-#endif
-        for(int64_t b = 0; b < n_chunks; b++) {
-            const int64_t beg = b * chunk;
-            const int64_t cnt = ((total_pairs - beg) < chunk) ? (total_pairs - beg) : chunk;
-            memcpy(old_neighbors_buf + beg, neighbors + beg, (size_t)cnt * sizeof(int));
-        }
-    }
-
-    /* Two-pass parallel exclusive prefix sum of reordered row lengths into offsets[0..n_rows]. */
-    int64_t blk_pair_off[129] = {0};
+    memcpy(old_offsets, offsets, ((size_t)n_rows + 1) * sizeof(int64_t));
+    int64_t block_pairs[129] = {};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(nblk) if(row_threaded && nblk > 1)
 #endif
     for(int blk = 0; blk < nblk; blk++) {
         const int lo = (int)((long long)n_rows * blk / nblk);
         const int hi = (int)((long long)n_rows * (blk + 1) / nblk);
-        int64_t s = 0;
+        int64_t sum = 0;
         for(int r = lo; r < hi; r++) {
-            const int aa = old_row_at_buf[r];
-            s += (old_offsets_buf[aa + 1] - old_offsets_buf[aa]);
+            const int aa = row_order[r];
+            sum += old_offsets[aa + 1] - old_offsets[aa];
         }
-        blk_pair_off[blk + 1] = s;
+        block_pairs[blk + 1] = sum;
     }
-    for(int blk = 1; blk <= nblk; blk++) {blk_pair_off[blk] += blk_pair_off[blk - 1];}
+    for(int blk = 1; blk <= nblk; blk++) {block_pairs[blk] += block_pairs[blk - 1];}
     offsets[0] = 0;
+    int64_t *pair_starts = g_transport_pair_starts.empty() ? nullptr : g_transport_pair_starts.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(nblk) if(row_threaded && nblk > 1)
 #endif
     for(int blk = 0; blk < nblk; blk++) {
         const int lo = (int)((long long)n_rows * blk / nblk);
         const int hi = (int)((long long)n_rows * (blk + 1) / nblk);
-        int64_t cur = blk_pair_off[blk];
+        int64_t cur = block_pairs[blk];
         for(int r = lo; r < hi; r++) {
-            const int aa = old_row_at_buf[r];
-            cur += (old_offsets_buf[aa + 1] - old_offsets_buf[aa]);
+            const int aa = row_order[r];
+            const int64_t begin = old_offsets[aa], len = old_offsets[aa + 1] - begin;
+            gizmo_sym_active_indices[r] = old_active[aa];
+            if(pair_starts) {pair_starts[r] = begin;}
+            if(gradient_neighbors && len > 0) {
+                memcpy(gradient_neighbors + cur, neighbors + begin, (size_t)len * sizeof(int));
+            }
+            cur += len;
             offsets[r + 1] = cur;
         }
     }
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
-#endif
-    for(int r = 0; r < n_rows; r++) {
-        const int aa = old_row_at_buf[r];
-        const int64_t len = old_offsets_buf[aa + 1] - old_offsets_buf[aa];
-        gizmo_sym_active_indices[r] = old_active_buf[aa];
-        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors_buf + old_offsets_buf[aa], (size_t)len * sizeof(int));}
+    if(gradient_neighbors) {
+        memcpy(neighbors, gradient_neighbors, (size_t)offsets[n_rows] * sizeof(int));
     }
 }
 
@@ -1301,20 +1245,29 @@ static void transport_level_stride_unpack(int index, const char *src)
 
 /* Collective: send one record to the ghosts. Returns 0 if the pool had to be re-imported (whole cells: the
    transport steps travel with them; the strides do not). */
-static int transport_level_ghost_send(struct ghost_compact_record *rec)
+static int transport_level_ghost_send(const struct ghost_compact_record *rec)
 {
     if(NTask == 1) {return 1;}
-    if(ghost_refresh_values_compact(rec) == GHOST_REFRESH_OK) {return 1;}
+    if(ghost_corridor_plan_is_valid() && ghost_corridor_plan_run(rec, GHOST_CORRIDOR_ALL_GAS)) {return 1;}
+    if(rec->prepare_host_pack) {
+        /* The compact fallback can use GPU-direct once its host fallback
+         * is safe. The generic exchange otherwise treats this as host-only. */
+        rec->prepare_host_pack();
+        struct ghost_compact_record ready = *rec;
+        ready.prepare_host_pack = nullptr;
+        if(ghost_refresh_values_compact(&ready) == GHOST_REFRESH_OK) {return 1;}
+    } else if(ghost_refresh_values_compact(rec) == GHOST_REFRESH_OK) {
+        return 1;
+    }
     transport_substep_rebuild_topology();
     return 0;
 }
 
 /* The per-slot strides cover every local and ghost slot (the pool may have been re-imported by a ghost send) */
-static void transport_level_fit_slots(int *ghost_begin, int *ghost_end)
+static void transport_level_fit_slots(void)
 {
     const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
-    if((int)g_level_slot_stride.size() < n_slots) {g_level_slot_stride.resize((size_t)n_slots, 0);}   /* grows only; all zero between calls */
-    *ghost_begin = IMIN(*ghost_begin, ghost_get_num_local()); *ghost_end = IMAX(*ghost_end, ghost_get_num_local() + ghost_get_num_ghosts());
+    if((int)g_level_slot_stride.size() < n_slots) {g_level_slot_stride.resize((size_t)n_slots, 0);}
 }
 
 /* The transport step of active gas cell i (step dt_i), from the values after the source injection that follows the timestep
@@ -1345,55 +1298,116 @@ static void transport_level_assign(void)
     g_level_rows.n_classes = 0; g_level_round_step = 1;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
     const int n_rows = gizmo_sym_num_active;
-    int ghost_begin = ghost_get_num_local(), ghost_end = ghost_begin + ghost_get_num_ghosts();   /* the ghost slots written below */
-    transport_level_fit_slots(&ghost_begin, &ghost_end);
+    transport_level_fit_slots();
 
-    std::vector<double> own_step(n_rows > 0 ? n_rows : 1), hydro_dt(n_rows > 0 ? n_rows : 1);
+    const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
+    int gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
+        gizmo_sym_neighbor_list.offsets, gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
+        IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()));
+    std::vector<double> own_step, hydro_dt;
+    if(!gpu_levels) {
+        own_step.resize((size_t)n_rows);
+        hydro_dt.resize((size_t)n_rows);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-    for(int aa = 0; aa < n_rows; aa++) {
-        const int i = gizmo_sym_active_indices[aa];
-        hydro_dt[aa] = get_particle_timestep_in_physical(i, P);
-        own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
-        CellP[i].Transport_Dt_Subcycle = own_step[aa];
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = gizmo_sym_active_indices[aa];
+            hydro_dt[aa] = get_particle_timestep_in_physical(i, P);
+            own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
+            CellP[i].Transport_Dt_Subcycle = own_step[aa];
+        }
     }
-    static struct ghost_compact_record tdt_record = {transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack};
-    transport_level_ghost_send(&tdt_record);
-    transport_level_fit_slots(&ghost_begin, &ghost_end);
+    if(NTask > 1 && !ghost_corridor_plan_is_valid()) {(void)ghost_corridor_plan_build(64);}
+    static struct ghost_compact_record tdt_record = {
+        transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack,
+        NULL, transport_subcycle_gpu_finish_setup,
+        transport_level_tdt_pack_device, transport_level_tdt_unpack_device
+    };
+    const int same_topology = transport_level_ghost_send(&tdt_record);
+    transport_level_fit_slots();
 
-    /* each row's need, from its own and its neighbours' transport steps; N rises to the largest need (a source injection after
-       the timestep pass can raise a cell's), never falls (the hydro pass already used it) */
-    std::vector<int> need(n_rows > 0 ? n_rows : 1, 1);
-    int need_max_local = 1, need_max = 1;
+    std::vector<int> need;
+    int need_max_local = 1;
+    int need_failed = 0;
+    if(gpu_levels && same_topology) {
+        need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local);
+    } else {
+        transport_subcycle_gpu_finish_setup();
+        if(gpu_levels) {
+            /* Reimport replaced the CSR, while the original double-precision
+             * own/hydro steps still belong to the same local rows. */
+            own_step.resize((size_t)n_rows);
+            hydro_dt.resize((size_t)n_rows);
+            need_failed = !transport_level_gpu_copy_steps(hydro_dt.data(), own_step.data());
+            transport_level_gpu_end(nullptr, 0);
+            gpu_levels = 0;
+        }
+        need.resize((size_t)n_rows);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(max:need_max_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-    for(int aa = 0; aa < n_rows; aa++) {
-        double tdt = own_step[aa];
-        for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
-            const int j = gizmo_sym_neighbor_list.neighbors[q];   /* hydro-inactive neighbours too, on purpose: the face uses both cells' coefficients */
-            if(P[j].Type == 0 && CellP[j].Transport_Dt_Subcycle > 0) {tdt = DMIN(tdt, CellP[j].Transport_Dt_Subcycle);}
+        for(int aa = 0; aa < n_rows; aa++) {
+            double tdt = own_step[aa];
+            for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
+                const int j = gizmo_sym_neighbor_list.neighbors[q];
+                if(P[j].Type == 0 && CellP[j].Transport_Dt_Subcycle > 0) {
+                    tdt = DMIN(tdt, CellP[j].Transport_Dt_Subcycle);
+                }
+            }
+            need[aa] = transport_subcycle_need(hydro_dt[aa], tdt, TRANSPORT_SUBCYCLE);
+            if(need[aa] > need_max_local) {need_max_local = need[aa];}
         }
-        need[aa] = transport_subcycle_need(hydro_dt[aa], tdt, TRANSPORT_SUBCYCLE);
-        if(need[aa] > need_max_local) {need_max_local = need[aa];}
     }
-    MPI_Allreduce(&need_max_local, &need_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int touched_oom = 0;
+    try {g_level_touched_rows.resize((size_t)n_rows);}
+    catch(const std::bad_alloc &) {touched_oom = 1;}
+    int need_in[3] = {need_max_local, need_failed || gizmo_controlled_stop_local_reason() != nullptr, touched_oom};
+    int need_out[3] = {1, 0, 0};
+    MPI_Allreduce(need_in, need_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(need_out[1]) {
+        g_level_touched_rows.clear();
+        transport_level_gpu_end(nullptr, 0);
+        return;
+    }
+    const int need_max = need_out[0];
     if(need_max > All.Transport_Subcycle_N) {
         if(ThisTask == 0) {printf("Transport subcycling: %d sub-steps (raised from %d by a cell's need after source injection)\n", need_max, All.Transport_Subcycle_N);}
         All.Transport_Subcycle_N = need_max; All.Transport_Subcycle_dt_fraction = 1.0 / (double)need_max;
     }
     const int n_sub = All.Transport_Subcycle_N;
-    if(n_sub <= 1) {return;}   /* one sub-step: every row updates on it (the same on every rank) */
+    bool keep_gpu_csr = false;
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+    keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
+#endif
+    if(n_sub <= 1 || need_out[2]) {
+        g_level_touched_rows.clear();
+        transport_level_gpu_end(keep_gpu_csr ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
+        if(need_out[2] && n_sub > 1 && ThisTask == 0) {
+            printf("Transport sub-step levels: touched-row scratch OOM; every cell takes every sub-step this step\n");
+        }
+        return;
+    }
     int sentinel = 1, n_classes = 1; while(sentinel < n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {sentinel <<= 1; n_classes++;}   /* a cell needing one update takes it at s = 0 only */
-    g_level_strides_dirty = 1;
+    if(n_rows > 0) {
+        std::copy_n(gizmo_sym_active_indices, n_rows, g_level_touched_rows.data());
+    }
+    g_level_ghost_begin = ghost_get_num_local();
+    g_level_ghost_end = g_level_ghost_begin + ghost_get_num_ghosts();
+    const int *send_slots = ghost_get_send_home_idx(nullptr);
+    if(gpu_levels) {
+        if(transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1)) {
+            (void)transport_level_gpu_export_strides(send_slots, g_level_slot_stride.data(), false);
+        }
+    } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-    for(int aa = 0; aa < n_rows; aa++) {
-        int stride = sentinel;
-        if(need[aa] > 1) {stride = 1; while(2 * stride * need[aa] <= n_sub) {stride <<= 1;}}   /* the largest power of two <= N / need */
-        g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
+        for(int aa = 0; aa < n_rows; aa++) {
+            int stride = sentinel;
+            if(need[aa] > 1) {stride = 1; while(2LL * stride * need[aa] <= n_sub) {stride <<= 1;}}
+            g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
+        }
     }
 
     /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence.
@@ -1403,7 +1417,7 @@ static void transport_level_assign(void)
        every rank in lockstep on the collective below. */
     static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
-    int *next_stride = (n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
+    int *next_stride = (!gpu_levels && n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
         int changed = 0;
         const int stride_len = (int)g_level_slot_stride.size();
@@ -1412,7 +1426,9 @@ static void transport_level_assign(void)
         const int *act_p = gizmo_sym_active_indices;
         const int64_t *off_p = gizmo_sym_neighbor_list.offsets;
         const int *ngb_p = gizmo_sym_neighbor_list.neighbors;
-        if(next_stride != NULL) {
+        if(gpu_levels) {
+            (void)transport_level_gpu_smooth(stride_rw, send_slots, &changed);
+        } else if(next_stride != NULL) {
             for(int local_iter = 0; local_iter < 32; local_iter++) {
                 int local_changed = 0;
 #ifdef _OPENMP
@@ -1425,7 +1441,7 @@ static void transport_level_assign(void)
                     for(int64_t q = off_p[aa]; q < off_p[aa + 1]; q++) {
                         const int j = ngb_p[q];
                         const int k_j = (j >= 0 && j < stride_len) ? stride_ro[j] : 0;
-                        if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+                        if(k_j > 0 && stride > 2LL * k_j) {stride = 2 * k_j;}
                     }
                     next_stride[aa] = stride;
                     if(stride != cur) {local_changed |= 1;}
@@ -1446,7 +1462,7 @@ static void transport_level_assign(void)
                     for(int64_t q = off_p[aa]; q < off_p[aa + 1]; q++) {
                         const int j = ngb_p[q];
                         const int k_j = (j >= 0 && j < stride_len) ? stride_rw[j] : 0;
-                        if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+                        if(k_j > 0 && stride > 2LL * k_j) {stride = 2 * k_j;}
                     }
                     if(stride != stride_rw[i]) {stride_rw[i] = stride; local_changed = 1;}
                 }
@@ -1454,106 +1470,67 @@ static void transport_level_assign(void)
                 changed = 1;
             }
         }
-        int any_changed = 0;
-        MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(!any_changed) {converged = 1; break;}
+        int smooth_in[2] = {changed, gizmo_controlled_stop_local_reason() != nullptr};
+        int smooth_out[2] = {};
+        MPI_Allreduce(smooth_in, smooth_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(smooth_out[1]) {
+            free(next_stride);
+            transport_level_gpu_end(nullptr, 0);
+            transport_level_clear_strides();
+            return;
+        }
+        if(!smooth_out[0]) {converged = 1; break;}
         strides_ok = transport_level_ghost_send(&stride_record);
-        transport_level_fit_slots(&ghost_begin, &ghost_end);
+        transport_level_fit_slots();
     }
     free(next_stride);
-    /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective ONLY on ranks whose
-       local rows actually span >1 stride class, reusing persistent bounded (<=256 MiB) host buffers
-       so multi-class full steps avoid per-step mmap/munmap TLB shootdowns and zero-page faults. */
-    static struct TransportLevelSortScratch {
-        int *row = NULL;
-        int *act = NULL;
-        int64_t *off = NULL;
-        int *ngb = NULL;
-        size_t row_cap = 0;
-        size_t ngb_cap = 0;
-        void release(void) {
-            free(ngb); free(off); free(act); free(row);
-            ngb = NULL; off = NULL; act = NULL; row = NULL;
-            row_cap = 0; ngb_cap = 0;
-        }
-        ~TransportLevelSortScratch() { release(); }
-    } s_sort_scratch;
-    constexpr size_t kSortRetainMaxBytes = 256ULL * 1024ULL * 1024ULL;
-    const int n_rows_now = gizmo_sym_num_active;
-    const int64_t pairs_now = (n_rows_now > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_now] : 0;
-    int *sort_old_ngb = NULL, *sort_old_row = NULL, *sort_old_act = NULL;
-    int64_t *sort_old_off = NULL;
-    int sort_ephemeral_row = 0, sort_ephemeral_ngb = 0;
-    int sort_alloc_ok = 1;
+    int stride_download_ok = 1;
+    if(gpu_levels && strides_ok && converged) {
+        stride_download_ok = transport_level_gpu_export_strides(gizmo_sym_active_indices,
+                                                               g_level_slot_stride.data(), true);
+    }
+    int sort_alloc_ok = stride_download_ok;
     int k_min_local = sentinel;
-    unsigned int class_mask = 0u;
-    if(strides_ok && converged) {
+    const int n_rows_now = gizmo_sym_num_active;
+    std::vector<int> row_order;
+    std::vector<int64_t> old_offsets;
+    int *gradient_neighbors = nullptr;
+    if(strides_ok && converged && stride_download_ok) {
+        unsigned int class_mask = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(min:k_min_local) reduction(|:class_mask) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#pragma omp parallel for schedule(static) reduction(min:k_min_local) reduction(|:class_mask) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_now))
 #endif
         for(int aa = 0; aa < n_rows_now; aa++) {
             const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
             if(ks < k_min_local) {k_min_local = ks;}
-            class_mask |= (1u << transport_level_floor_log2(ks));
+            class_mask |= 1u << transport_level_floor_log2(ks);
         }
-        const int local_multi_class = ((class_mask & (class_mask - 1u)) != 0u) ? 1 : 0;
-        if(local_multi_class && n_classes > 1 && n_rows_now > 0) {
-            const size_t need_rows = (size_t)n_rows_now;
-            const size_t need_ngb  = (pairs_now > 0) ? (size_t)pairs_now : 0;
-            const size_t row_bytes = need_rows * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t);
-            const size_t ngb_bytes = need_ngb * sizeof(int);
-            const size_t retained_ngb_bytes = s_sort_scratch.ngb_cap * sizeof(int);
-            if(need_rows <= s_sort_scratch.row_cap) {
-                sort_old_row = s_sort_scratch.row;
-                sort_old_act = s_sort_scratch.act;
-                sort_old_off = s_sort_scratch.off;
-            } else if(row_bytes + retained_ngb_bytes <= kSortRetainMaxBytes) {
-                free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
-                s_sort_scratch.row = (int *)malloc(need_rows * sizeof(int));
-                s_sort_scratch.act = (int *)malloc(need_rows * sizeof(int));
-                s_sort_scratch.off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
-                if(s_sort_scratch.row && s_sort_scratch.act && s_sort_scratch.off) {
-                    s_sort_scratch.row_cap = need_rows;
-                    sort_old_row = s_sort_scratch.row;
-                    sort_old_act = s_sort_scratch.act;
-                    sort_old_off = s_sort_scratch.off;
-                } else {
-                    free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
-                    s_sort_scratch.row = NULL; s_sort_scratch.act = NULL; s_sort_scratch.off = NULL;
-                    s_sort_scratch.row_cap = 0;
-                    sort_alloc_ok = 0;
-                }
-            } else {
-                sort_old_row = (int *)malloc(need_rows * sizeof(int));
-                sort_old_act = (int *)malloc(need_rows * sizeof(int));
-                sort_old_off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
-                sort_ephemeral_row = 1;
-                if(!sort_old_row || !sort_old_act || !sort_old_off) {sort_alloc_ok = 0;}
-            }
-            const size_t retained_row_bytes = (s_sort_scratch.row_cap > 0)
-                ? (s_sort_scratch.row_cap * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t)) : 0;
-            if(sort_alloc_ok && need_ngb > 0) {
-                if(need_ngb <= s_sort_scratch.ngb_cap) {
-                    sort_old_ngb = s_sort_scratch.ngb;
-                } else if(retained_row_bytes + ngb_bytes <= kSortRetainMaxBytes) {
-                    free(s_sort_scratch.ngb);
-                    s_sort_scratch.ngb = (int *)malloc(ngb_bytes);
-                    if(s_sort_scratch.ngb) {
-                        s_sort_scratch.ngb_cap = need_ngb;
-                        sort_old_ngb = s_sort_scratch.ngb;
+        if((class_mask & (class_mask - 1u)) != 0u) {
+            try {
+                row_order.resize((size_t)n_rows_now);
+                old_offsets.resize((size_t)n_rows_now + 1);
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+                /* The external gradient consumer still accepts a contiguous CSR. */
+                keep_gpu_csr = false;
+                const size_t n_pairs = (size_t)gizmo_sym_neighbor_list.total_pairs;
+                if(n_pairs > 0) {
+                    if(n_pairs <= g_level_gradient_neighbors_cap) {
+                        gradient_neighbors = g_level_gradient_neighbors;
                     } else {
-                        s_sort_scratch.ngb_cap = 0;
-                        sort_alloc_ok = 0;
+                        const size_t bytes = n_pairs * sizeof(int);
+                        gradient_neighbors = (int *)malloc(bytes);
+                        if(gradient_neighbors && bytes <= GIZMO_LEVEL_SORT_RETAIN_CAP_BYTES) {
+                            free(g_level_gradient_neighbors);
+                            g_level_gradient_neighbors = gradient_neighbors;
+                            g_level_gradient_neighbors_cap = n_pairs;
+                        }
                     }
-                } else {
-                    sort_old_ngb = (int *)malloc(ngb_bytes);
-                    sort_ephemeral_ngb = 1;
-                    if(!sort_old_ngb) {sort_alloc_ok = 0;}
+                    sort_alloc_ok = (gradient_neighbors != nullptr);
                 }
-            }
-            if(!sort_alloc_ok) {
-                s_sort_scratch.release();
-            }
+#else
+                g_transport_pair_starts.resize((size_t)n_rows_now);
+#endif
+            } catch(const std::bad_alloc &) {sort_alloc_ok = 0;}
         }
     }
     int min_in[2] = {k_min_local, sort_alloc_ok}, min_out[2] = {sentinel, 1};
@@ -1570,11 +1547,12 @@ static void transport_level_assign(void)
             printf("Transport sub-step levels: %s; every cell takes every sub-step this step\n",
                    !strides_ok ? "ghost pool re-imported" : (!converged ? "smoothing did not converge" : "row-sort scratch OOM"));
         }
-        transport_level_sort_rows(1, NULL, NULL, NULL, NULL);
+        g_transport_pair_starts.clear();
+        transport_level_sort_rows(1, nullptr, nullptr, nullptr, nullptr);
         transport_level_clear_strides();
     } else {
         g_level_round_step = min_out[0];
-        transport_level_sort_rows(n_classes, sort_old_ngb, sort_old_row, sort_old_act, sort_old_off);
+        transport_level_sort_rows(n_classes, row_order.data(), g_level_touched_rows.data(), old_offsets.data(), gradient_neighbors);
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
@@ -1591,8 +1569,10 @@ static void transport_level_assign(void)
         }
 #endif
     }
-    if(sort_ephemeral_ngb) {free(sort_old_ngb);}
-    if(sort_ephemeral_row) {free(sort_old_off); free(sort_old_act); free(sort_old_row);}
+    transport_level_gpu_end(keep_gpu_csr && strides_ok && !gradient_neighbors ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+    if(gradient_neighbors != g_level_gradient_neighbors) {free(gradient_neighbors);}
+#endif
 }
 #endif /* TRANSPORT_SUBCYCLE_CELL_LEVELS */
 #ifndef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1862,10 +1842,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts_wb))
-#endif
-            for(int g = 0; g < num_ghosts_wb; g++) {P[num_local + g].wakeup = 0;}
+            hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);
             ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
@@ -1901,7 +1878,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
             }
         }
-        if(!g_transport_substep_flush_failed && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+        bool queued_with_kick = false;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE)
+        if(!g_transport_substep_flush_failed && substep_mode == HYDRO_PAIR_SUBSTEP_LATER
+           && direct_substep_out && !g_substep_run_on_host) {
+            queued_with_kick = transport_substep_kick_prepare_round(n_rows_now,
+                transport_level_overlap_class(transport_sub), transport_subcycle_last_round(transport_sub),
+                g_substep_geom, g_substep_geom_pairs);
+        }
+#endif
+        if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_neighbor_list.offsets,
@@ -2031,14 +2017,7 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
     if(was_hbm_active) {
-        int overlap_c_max = -1;
-#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-        if(!is_last && NTask > 1 && g_level_ghost_strides_valid
-           && ghost_provenance_epoch() == g_level_ghost_epoch
-           && transport_substep_ghost_record_bytes() == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
-            overlap_c_max = transport_level_stride_class_for_round(transport_sub);
-        }
-#endif
+        const int overlap_c_max = transport_level_overlap_class(transport_sub);
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {

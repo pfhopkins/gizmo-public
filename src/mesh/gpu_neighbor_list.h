@@ -397,18 +397,18 @@ enum {
 };
 
 /* Device traversal of received export envelopes (the supply-rank half of
-   request-driven ghost discovery).  Resumes a bounded subtree walk from each
-   envelope's start nodes, records at every local leaf the particles that may be
-   neighbours once drifted, and hands those candidates to gx_send_set_accept_rows --
-   the same accept the host walk's candidates go through, so the two backends are
-   interchangeable.
+   request-driven ghost discovery). Supports NGB_SEARCH_ONEWAY and
+   NGB_SEARCH_SYMMETRIC. Symmetric discovery uses the scaled per-type node bands
+   and policy-specific leaf reach, predicted to the current time. Both modes
+   resume from each envelope's start nodes and pass candidates to the same
+   gx_send_set_accept_rows used by the host walk.
 
    Returns GX_RECEIVER_DECLINED when it declined, in which case the caller must run
    the host walk instead.  Every decline is decided before anything is emitted, so
    the two backends never interleave in the send set.  Declining is rank-local and
    safe: the window this runs in contains no collectives.  Reasons to decline are a
-   search mode not yet supported here, too little work to be worth staging the
-   local leaves, the node geometry not being certified current on the device, a
+   search mode other than one-way or symmetric, too little work to stage the
+   walk inputs, unavailable current or predictable node geometry, a
    tree mirror that does not cover the range the walk may reach, and allocation
    failure.
 
@@ -422,9 +422,9 @@ enum {
 
    envelope_peer[k] is the task that sent envelope k, non-decreasing in k.
    j_to_pool / npart_bound map a local particle index to its slot in the supply
-   pool (negative = not in the pool).  radius_policy, j_radius_scale and
-   safety_factor are the caller's symmetric-search reach, passed unchanged to the
-   shared accept; ONEWAY ignores them. */
+   pool (negative = not in the pool). radius_policy and the product of
+   j_radius_scale and safety_factor determine the symmetric discovery reach.
+   The shared accept receives those arguments unchanged. */
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -432,6 +432,14 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set);
+
+/* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
+   reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
+   j_to_pool_out[0..num_total) (pool slot, -1 for a non-member), sets *pool_out to a malloc'd pool the caller owns, and
+   returns its length -- the same pool and map the host selection gives, element for element.  Returns -1 (declined: no
+   discrete device, storage not device-resident or host-coherent, too few particles, no room, failure) with *pool_out NULL
+   and nothing the caller may rely on written: the caller builds on the host.  Rank-local, no collective. */
+int gizmo_gpu_build_supply_pool(int num_total, int type_bitmask, int **pool_out, int *j_to_pool_out);
 
 /* Describe this rank's tree to the device walk, or say why it cannot be
    described.  Returns 0 with *out filled, 1 with *out untouched and a one-shot

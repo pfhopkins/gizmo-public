@@ -3389,6 +3389,7 @@ void read_parameter_file(char *fname)
 #if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
                     if(gpu_force_update_backend_is_device()) {
                         *((int *)addr[i])=INT_MAX;
+                        g_tree_update_host_below_default_intmax = 1;
                         printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
                         continue;
                     }
@@ -3652,6 +3653,7 @@ void read_parameter_file(char *fname)
 
     /* now communicate the relevant parameters to the other processes */
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_tree_update_host_below_default_intmax, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #ifdef CHIMES
     if(ThisTask == 0)
     {

@@ -160,19 +160,15 @@ static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *
  * recovered from the range when they are needed.
  *
  * Scratch, not tree state: it is reset at the start of every emit (a build that is retried must not
- * see the previous attempt's records) and released once the chain has been written, before anything
- * can insert into the tree.  A leaf's membership is therefore never described anywhere that could go
- * stale, which is the same reason no member count is kept on the node.
+ * see the previous attempt's records) and kept alive across let_run_exchange() so the GPU LET packer
+ * can pre-aggregate multi-particle leaves directly, then released by
+ * gpu_topology_build_release_leaf_chain() at the end of let_run_exchange()/force_treebuild() before
+ * anything can insert into the tree.  A leaf's membership is therefore never described anywhere that
+ * could go stale, which is the same reason no member count is kept on the node.
  *
  * A leaf recorded here holds at least two particles, so there can be no more than half as many
  * records as there are particle slots. */
 #if TREE_LEAF_BUCKET_SIZE > 1
-struct LeafChainRecord {
-    int range_first;   /* first member, as an index into the build's sorted order */
-    int count;         /* members, always >= 2 */
-    int parent_abs;    /* the node they hang from, as an absolute tree index */
-    int successor;     /* where the walk goes after this leaf; filled in after threading */
-};
 static struct LeafChainRecord *g_leaf_chain = NULL;
 static int   g_leaf_chain_count = 0;    /* records written by the last emit; counted on the device (TOPO_CTR_LEAF_CHAIN) */
 static int   g_last_build_leaf_chain_count = 0; /* persists across gpu_leaf_chain_materialize() for LET pack gating */
@@ -1619,6 +1615,17 @@ extern "C" const int *gpu_topology_build_particle_topleaf_host_ptr(int npart)
     return g_particle_topleaf;
 }
 
+extern "C" int gpu_topology_build_particle_topleaf_full_npart(void)
+{
+    if(g_bfs_num_levels <= 0 || !g_particle_topleaf) {return -1;}
+    return g_topleaf_data_full_npart;
+}
+
+extern "C" int gpu_topology_build_slot_map_active(void)
+{
+    return g_slot_map_active ? 1 : 0;
+}
+
 /* The two passes below finish a multi-particle leaf, and both divide a leaf across threads rather
  * than giving one thread the whole leaf.  That division is the point: a leaf may hold anything from
  * two particles to several thousand, and walking a long one in a single thread while its neighbours
@@ -1866,15 +1873,41 @@ extern "C" int gpu_leaf_chain_materialize(void)
         return 1;
     }
 
-    /* These records describe this build only, and they are released here rather than kept for the
-     * next one: nothing downstream can then consult a leaf's membership, which is what keeps a later
-     * insertion into the live tree correct, and the memory does not sit held for the rest of the run
-     * on a code whose tree is already the thing competing for it. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
-    g_leaf_chain     = NULL;
-    g_leaf_chain_cap = 0;
-    g_leaf_chain_count  = 0;
+    /* Keep g_leaf_chain alive through let_run_exchange() so the GPU LET packer can pre-aggregate
+     * multi-particle leaf buckets directly from g_leaf_chain + g_sorted_idx without walking Nextnode[]
+     * chains; released at the end of let_run_exchange() / force_treebuild() via
+     * gpu_topology_build_release_leaf_chain() (and on teardown via gpu_topology_build_release()). */
     return 0;
+#endif
+}
+
+extern "C" const struct LeafChainRecord *gpu_topology_build_leaf_chain(int *count_out, int *sorted_npart_out)
+{
+#if TREE_LEAF_BUCKET_SIZE > 1
+    if(!g_leaf_chain || g_leaf_chain_count <= 0 || g_slot_map_active || !g_sorted_idx) {
+        if(count_out) {*count_out = 0;}
+        if(sorted_npart_out) {*sorted_npart_out = 0;}
+        return NULL;
+    }
+    if(count_out) {*count_out = g_leaf_chain_count;}
+    if(sorted_npart_out) {*sorted_npart_out = g_sorted_npart;}
+    return g_leaf_chain;
+#else
+    if(count_out) {*count_out = 0;}
+    if(sorted_npart_out) {*sorted_npart_out = 0;}
+    return NULL;
+#endif
+}
+
+extern "C" void gpu_topology_build_release_leaf_chain(void)
+{
+#if TREE_LEAF_BUCKET_SIZE > 1
+    if(g_leaf_chain) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
+        g_leaf_chain = NULL;
+    }
+    g_leaf_chain_cap   = 0;
+    g_leaf_chain_count = 0;
 #endif
 }
 

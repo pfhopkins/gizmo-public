@@ -280,12 +280,17 @@ void gx_device_tree_walk_impl(double qx, double qy, double qz, double reach,
             } else {
                 /* Pseudo-particle: another rank's subtree root, nothing local
                  * below it.  Step past exactly as the host walk does. */
+                const int pseudo_index = no - tree.pseudo_start;
+                if(pseudo_index >= tree.n_topleaves) {
+                    Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
+                    return;
+                }
                 if constexpr (gx_walk_policy_has_node_hook_v<LeafPolicy>) {
-                    const GxNodeDecision pseudo = leaf_policy.pseudo_decision(no - tree.pseudo_start);
+                    const GxNodeDecision pseudo = leaf_policy.pseudo_decision(pseudo_index);
                     if(pseudo.action == GxNodeAction::Malformed) {Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE); break;}
                     if(pseudo.action == GxNodeAction::RecordAndSibling) {leaf_policy.record(pseudo.tag);}
                 }
-                no = tree.nextnode_aux[tree.particle_slots + (no - tree.pseudo_start)];
+                no = tree.nextnode_aux[tree.particle_slots + pseudo_index];
             }
         }
     }

@@ -7,7 +7,8 @@
  * for timestep assignment and for tree nodes, are host-only and live in core/timestep.cc.
  *
  * Include order: after allvars.h, proto.h. */
-#pragma once
+#ifndef GIZMO_TIMESTEP_FUNCTIONS_H
+#define GIZMO_TIMESTEP_FUNCTIONS_H
 #include "../declarations/gpu_rng.h"   /* the near-wall offset of a reflected particle */
 
 #ifndef KOKKOS_INLINE_FUNCTION
@@ -92,9 +93,9 @@ double nuclear_zoom_dilation_amplitude(double r)
 #endif
     double amax = fac_amax;
     double r_amax = fac_amax * All.ForceSoftening[3]; // modify as needed
-    double index = 1;
     if(r < 1.e-10 || isnan(r) || isfinite(r)==0) {r = 1.e-10;}
-    return 1. + 1. / (1./amax + pow(r / r_amax, index));
+    /* The exponent is one. ROCm's general pow(x, 1.0) can round away from x. */
+    return 1. + 1. / (1./amax + r / r_amax);
 }
 #endif
 
@@ -1207,3 +1208,1333 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
     for(int k = 0; k < 3; ++k) {if(!(position[k] - position[k] == 0.)) {return false;}}
     return true;
 }
+
+
+/* These builds use host-only physics, shared state or a non-idempotent update
+ * before the integer-timeline checks. Keep their full host assignment. */
+#if !defined(FORCE_EQUAL_TIMESTEPS) && !defined(COSMIC_RAY_FLUID) && !defined(GENERAL_RELATIVITY) \
+    && !defined(DM_SIDM) && !defined(EOS_ELASTIC) && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
+    && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
+    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
+    && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !(SINGLE_STAR_TIMESTEPPING > 0) \
+    && (!defined(TURB_DRIVING) || defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE))
+#define GIZMO_TIMESTEP_DEVICE_SUPPORTED
+#endif
+
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || (defined(GALSF) && defined(RADTRANSFER))
+#define GIZMO_TIMESTEP_STELLAR_AGE
+#endif
+
+#endif /* GIZMO_TIMESTEP_FUNCTIONS_H */
+
+/* Include at the assignment entry points only. The rest of the timestep
+ * helpers above are used in many unrelated kernels. */
+#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) || (defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED))
+#include "../mesh/kernel.h"
+#include "../gravity/ags_functions.h"
+#include "predict_functions.h"
+template<class ActiveBins>
+static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
+                                                                    integertime ti_current,
+                                                                    const ActiveBins &active_bins)
+{
+    integertime ts = TIMEBASE;
+    while(ts > raw_step) {ts >>= 1;}
+    int flags = (ts == 1);
+    int bin = 0;
+    for(integertime step = ts; step > 1; step >>= 1) {++bin;}
+    if(bin > binold) {
+        while(active_bins[bin] == 0 && bin > binold) {--bin;}
+        ts = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+    }
+    if(ti_current >= TIMEBASE) {ts = 0; bin = 0;}
+    if(TIMEBASE - ti_current < ts) {
+        flags |= 2;
+        const integertime remaining = TIMEBASE - ti_current;
+        ts = TIMEBASE;
+        while(ts > remaining) {ts >>= 1;}
+    }
+    return {ts, bin, flags};
+}
+
+static KOKKOS_INLINE_FUNCTION double timestep_live_dilation(int i, struct particle_data *pp)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+    (void)i; (void)pp; return 1;
+#else
+
+    if(All.Time <= All.TimeBegin) {return 1;}
+    if(i < 0) {return 1;}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(pp[i].Type != 4) {return 1;}
+#ifdef HERMITE_INTEGRATION
+    if(eligible_for_hermite(i, pp)) {return 1;} /* Hermite-integrated stars remain on the undilated physical clock */
+#endif
+    double candidate = pp[i].StellarDilationCandidate;
+    if(!(candidate > 0. && candidate < 1.)) {candidate = 1.;}
+    double f_old = pp[i].TimestepDilationFactor;
+    if(!(f_old > 0. && f_old <= 1.)) {f_old = 1.;}
+    /* Ramp the dilation factor by at most a factor of two per step to match
+       the power-of-two timebin hierarchy and avoid abrupt kick transitions. */
+    candidate = DMAX(0.5 * f_old, DMIN(2.0 * f_old, candidate));
+    return DMAX(0.25, DMIN(1.0, candidate));
+#endif
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+    if(pp[i].Type != 4 && pp[i].Type != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return 1;} /* only do cosmological 'stars' type -and- the special smoothing-source-types */
+#else
+    if(pp[i].Type != 4) {return 1;} /* only do cosmological 'stars' type */
+#endif
+#endif
+
+    /* now specify some dilation factor a(r) or otherwise */
+    double a = 1;
+
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+    double r_to_sink = pp[i].Min_Distance_to_Sink;
+    if(pp[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {r_to_sink = 0;}
+    double wt = weight_function_for_weighted_motion_smoothing(r_to_sink, 0);
+    if(wt > 0 && wt < 1) {a = 1. / wt;}
+#endif
+
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    double r = distance_to_nearest_refinement_center(pp[i].Pos);
+#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 3)
+    r = sqrt(pp[i].Pos[0]*pp[i].Pos[0] + pp[i].Pos[1]*pp[i].Pos[1] + pp[i].Pos[2]*pp[i].Pos[2]);
+#endif
+    a = nuclear_zoom_dilation_amplitude(r);
+#endif
+
+    return 1. / a;
+#endif
+}
+
+
+#ifdef RADTRANSFER
+/* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
+static KOKKOS_INLINE_FUNCTION double timestep_radiation_courant(int p, double L_particle,
+                                                               particle_data *pp, gas_cell_data *cell)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    double v_face_mag = 0;
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
+    v_face_mag = pp[p].Vel.norm()/All.cf_atime;
+#endif
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
+#if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
+#ifdef SINK_WIND_SPAWN
+    if((cell[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (pp[p].ID == All.SpawnedWindCellID && pp[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
+#endif
+#endif
+    return dt_courant;
+}
+#endif
+
+/* the hydro Courant step of gas cell p (comoving size L_particle), at the signal speed csnd = MaxSignalVel / 2 */
+static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_particle,
+                                                         particle_data *pp, gas_cell_data *cell)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double csnd = 0.5 * cell[p].MaxSignalVel;
+    /* GR: MaxSignalVel is measured by the Eulerian observer, L is a coordinate length and dt a coordinate time. A consistent
+       coordinate form would allow a step larger by sqrt(gamma_nn)/alpha (x2 at the Kerr-Schild horizon); that was too large near
+       the horizon (Bondi failed), so this mixed form is kept on purpose as a safety margin in strongly curved regions. */
+    double courant_fac = All.CourantFac;
+#ifdef EOS_ELASTIC
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+    if(solid_material_is_elastic(cell[p].CompositionType) || cell[p].ElasticImpedanceNeighbour) /* in a gas+solid build, only solids and the gas next to them carry the dissipation */
+#endif
+    courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
+#endif
+    double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
+#if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
+    if(pp[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
+#endif
+    return dt_courant;
+}
+
+/* prefactor of the explicit diffusion timesteps */
+static KOKKOS_INLINE_FUNCTION double timestep_diffusion_prefactor(void)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    double dt_prefac_diffusion;
+    dt_prefac_diffusion = 0.5;
+#if (defined(GALSF) || defined(DIFFUSION_OPTIMIZERS)) && !defined(MHD_NON_IDEAL)
+    dt_prefac_diffusion = 1.8;
+#endif
+    return dt_prefac_diffusion;
+}
+
+#ifdef RADTRANSFER
+/* The transport step of the radiation in gas cell p (comoving size L_particle, signal speed csnd), given the step dt found so far:
+   called by get_timestep, and by the transport sub-steps after source injection. Writes the reduced-light Courant step to
+   *dt_courant_io (M1, ray grid) and, with SUPER_TIMESTEP_DIFFUSION, lowers *dt_superstep_io. */
+static KOKKOS_INLINE_FUNCTION double timestep_radiation_transport(int p, double dt, double L_particle, double csnd,
+     double dt_prefac_diffusion, double *dt_courant_io, double *dt_superstep_io, particle_data *pp, gas_cell_data *cell)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    double dt_courant = *dt_courant_io;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    double dt_superstep_explicit = *dt_superstep_io;
+#endif
+    double dt_rad = 1.e10 * dt; // make some ridiculously large number here
+
+    /* first check if we are using an explicit diffusion-type solver (FLD, OTVET). need to consider the standard diffusive timestep, which we calculate below */
+#if (defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION)) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX) /* for explicit diffusion, we include the usual second-order diffusion timestep */
+    int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
+    {
+#if defined(RT_SOLVER_EXPLICIT) // explicit solver -- need diffusion timestep //
+        double gradETmag = cell[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
+        double L_ETgrad_inv = sqrt(gradETmag) / (1.e-37 + cell[p].Rad_E_gamma[kf] * cell[p].Density/pp[p].Mass);
+        double L_RT_diffusion = DMIN(L_particle , 1./(3.*L_ETgrad_inv)) * All.cf_atime;
+        double dt_rt_diffusion = dt_prefac_diffusion * L_RT_diffusion*L_RT_diffusion / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, cell));
+        double dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
+        double dt_rt_work = All.CourantFac * DMIN( L_RT_diffusion / csnd , L_particle*All.cf_atime / ((2./3.)*sqrt(cell[p].Rad_E_gamma[kf]/pp[p].Mass)) ); /* time-step related to radiation work, radiation soundspeed, relevant in strongly-coupled limit */
+#ifdef RT_FLUXLIMITER /* if we are flux-limited, we can account for the flux limiter making the timestep advective */
+        if(dt_advective > dt_rt_diffusion) {dt_rt_diffusion *= 1. + (1.-cell[p].Rad_Flux_Limiter[kf]) * DMAX(0,(dt_advective/dt_rt_diffusion-1.));}
+        dt_advective = All.CourantFac * 0.5 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED;
+        dt_rt_diffusion = DMAX(dt_rt_diffusion, dt_advective);
+        dt_rt_work /= MIN_REAL_NUMBER + cell[p].Rad_Flux_Limiter[kf];
+        if((cell[p].Rad_Flux_Limiter[kf] <= 0)||(dt_rt_diffusion<=0)) {dt_rt_diffusion = 1.e9 * dt;}
+#endif
+        if((cell[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (cell[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER)) {dt_rt_diffusion = dt_advective;} /* if the radiation is totally negligible, just use an advective timestep instead */
+#ifdef SUPER_TIMESTEP_DIFFUSION /* if super-timestepping, limit the -super- step with the advective step, since you can still get inaccuracies if this is not respected */
+        if(dt_rt_diffusion < dt_superstep_explicit) dt_superstep_explicit = dt_rt_diffusion; // explicit time-step
+        dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
+        if(dt_advective < dt_rad) dt_rad = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#else
+        if(dt_rt_diffusion < dt_rad) dt_rad = dt_rt_diffusion; // normal explicit time-step
+        if(dt_rt_work < dt_rad) {dt_rad = dt_rt_work;} // normal explicit time-step
+#endif
+#endif // explicit-solver check
+#if defined(RT_RAD_PRESSURE_FORCES) // -regardless- of if using an explicit solver, here the acceleration isn't saved to Rad_Accel so we calculate that timestep constraint
+        double gradErad = cell[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
+        double radacc = 0; // radiation acceleration for a timestep criterion; needs a density to divide by, and a cell without one imposes no constraint here
+        if(cell[p].Density > 0) {radacc = cell[p].flux_limiter(kf) * (sqrt(gradErad) / cell[p].Density) / All.cf_atime;}
+        if(gradErad > 0 && radacc > 0)
+        {
+            double dt_radacc = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * DMAX(ForceSoftening_KernelRadius_P(p, pp), pp[p].KernelRadius) / radacc);
+            if(dt_radacc < dt_rad) {dt_rad = dt_radacc;}
+        }
+#endif
+    } // end of loop over frequency bins
+#endif // end of conditional to check if we're using FLD or OTVET with an explicit solver
+
+
+    /* now consider the (simpler) CFL-type condition required for advective solvers like M1 or intensity/ray integrators */
+#if defined(RT_M1) || defined(RT_LOCALRAYGRID)
+    dt_courant = timestep_radiation_courant(p, L_particle, pp, cell);
+#if defined(GALSF) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // custom hacks for FIRE-RT tests; can override CFL condition with diffusion timestep certain limits
+    int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
+    {
+        double dt_rt_diffusion = dt_prefac_diffusion * (L_particle*All.cf_atime)*(L_particle*All.cf_atime) / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, cell));
+        if((cell[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (cell[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER) || (cell[p].Rad_E_gamma[kf] < 1.e-5*pp[p].Mass*cell[p].InternalEnergy)) {dt_rt_diffusion = 1.e10 * dt;} /* ignore particles where the radiation energy density is negligible */
+        dt_rad = DMIN(dt_rad, dt_rt_diffusion);
+    }
+    /* In the optically-thin / near-zero-opacity limit the FLD-style diffusion estimate above
+       diverges (rt_diffusion_coefficient ~ c_reduced/(kappa*rho) grows without bound as
+       kappa->0), which would demand an unphysical sub-free-streaming step. For the M1
+       advective solver the reduced-c Courant limit is the correct floor in that limit, so the
+       diffusion term may only relax the step upward, never push dt_rad below it. */
+    dt_rad = DMAX(dt_rad, dt_courant);
+    if(All.ComovingIntegrationOn) {dt_courant = DMAX(dt_courant, DMIN(dt_rad, 1.e3*dt_courant));}
+#endif
+    if(dt_courant < dt_rad) {dt_rad = dt_courant;}
+#endif // explicit advective-type solver check
+
+
+    /* one more check - we can optionally limit the timestep for explicit chemical timesteps: implicit solve is fine locally, but gets propagation somewhat wrong if timesteps too large, as that depends on opacity, which depends on ionization step! */
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION) /* make sure this doesn't overshoot the recombination time for the opacity to change for ionizing photons */
+    double ne_cgs = (cell[p].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS), dt_recombination = All.CourantFac * (3.3e12/ne_cgs) / UNIT_TIME_IN_CGS;
+    double dt_change = 1.e10*dt; if((cell[p].Rad_E_gamma[RT_FREQ_BIN_H0] > 0)&&(fabs(cell[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0])>0)) {dt_change = cell[p].Rad_E_gamma[RT_FREQ_BIN_H0] / fabs(cell[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0]);}
+    dt_recombination = DMIN(DMAX(dt_recombination,dt_change), DMAX(dt_courant,dt_rad));
+    if(dt_recombination < dt_rad) {dt_rad = dt_recombination;}
+#endif
+
+    *dt_courant_io = dt_courant;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    *dt_superstep_io = dt_superstep_explicit;
+#endif
+    (void)dt_superstep_io; (void)csnd; (void)dt_prefac_diffusion; (void)L_particle;
+    return dt_rad;
+}
+#endif
+
+static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
+                                      double dt_displacement, particle_data *pp, gas_cell_data *cell)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
+    integertime ti_step; int k; k=0;
+#ifdef TRANSPORT_SUBCYCLE
+    if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = MAX_REAL_NUMBER;}
+#endif
+
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+    /* freeze this particle's dilation factor for the step we are about to assign. Every later
+       conversion of its integer step back to physical time must use this same value, so that the
+       physical landing time of the step cannot mutate as the particle moves. Set here at entry so
+       it covers every exit from this function. */
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    const double old_dilation = pp[p].TimestepDilationFactor;
+#endif
+    pp[p].TimestepDilationFactor = timestep_live_dilation(p, pp);
+#endif
+
+#if defined(IO_GRADUAL_SNAPSHOT_RESTART) && defined(GIZMO_TIMESTEP_ASSIGN_HOST) // if on the first timestep of a snapshot restart, start at the lowest allowed timestep to minimize any transient effects
+    if(RestartFlag == 2 && All.Ti_Current == 0) {return 2;}
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    pp[p].SuperTimestepFlag = 0;
+    if( (pp[p].Type == 5) && pp[p].is_in_a_binary ) // candidate: need to decide whether to use super timestepping for binaries
+    {
+#if (SINGLE_STAR_TIMESTEPPING == 1) // to be conservative, use the semimajor axis, ie. the internal timescale is the orbital period
+	    double dt_bin = pp[p].Min_Sink_OrbitalTime / (2.*M_PI); // sqrt(a^3/GM) for binary
+	    if(0.03*pp[p].COM_dt_tidal>dt_bin) {pp[p].SuperTimestepFlag=2;
+	    } // external timestep is appropriately larger than 'internal' timestep, so use super-timestepping routine
+#else // to be more aggressive, use the instantaneous orbital timescale, ie. freefall time from the CURRENT orbital separation. This lets us super step an orbit on the close passages, even when it is affected by tides at apopase
+	    double dr = pp[p].comp_dx.norm();
+	    double dt_bin = sqrt(dr*dr*dr / (All.G * (pp[p].Mass + pp[p].comp_Mass)));
+        if(0.005*pp[p].COM_dt_tidal>dt_bin) {pp[p].SuperTimestepFlag=2;} // external timestep is appropriately larger than 'internal' timestep, so use super-timestepping routine [constant here stricter for more aggressive routine]
+#endif
+    }
+#endif
+
+
+
+#if defined(SPECIAL_POINT_MOTION)
+    {
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+        if(pp[p].Type != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES)
+#endif
+        {
+            Vec3<double> acc = pp[p].GravAccel * All.cf_a2inv;
+#ifdef PMGRID
+            acc += pp[p].GravPM * All.cf_a2inv;
+#endif
+            if(pp[p].Type==0) {
+                acc += cell[p].HydroAccel;
+#ifdef TURB_DRIVING
+                acc += cell[p].TurbAccel;
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+                acc += cell[p].Rad_Accel;
+#endif
+            }
+            pp[p].Acc_Total_PrevStep = acc;
+        }
+    }
+#endif
+
+
+    if(flag == 0)
+    {
+        ax = All.cf_a2inv * pp[p].GravAccel[0];
+        ay = All.cf_a2inv * pp[p].GravAccel[1];
+        az = All.cf_a2inv * pp[p].GravAccel[2];
+#ifdef PMGRID
+        ax += All.cf_a2inv * pp[p].GravPM[0];
+        ay += All.cf_a2inv * pp[p].GravPM[1];
+        az += All.cf_a2inv * pp[p].GravPM[2];
+#endif
+
+#if defined(TIDAL_TIMESTEP_CRITERION)
+#if defined(RT_USE_GRAVTREE) && !defined(SINGLE_STAR_FB_RT_HEATING)
+        if(pp[p].Type>0) // strictly this is better for accuracy, but not necessary
+#endif
+        ax = ay = az = 0.0; // we're getting our gravitational timestep criterion from the tidal tensor, but still want to do the accel criterion for other forces
+#endif
+
+        if(pp[p].Type == 0)
+        {
+            ax += cell[p].HydroAccel[0];
+            ay += cell[p].HydroAccel[1];
+            az += cell[p].HydroAccel[2];
+#ifdef TURB_DRIVING
+            ax += cell[p].TurbAccel[0];
+            ay += cell[p].TurbAccel[1];
+            az += cell[p].TurbAccel[2];
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+            ax += cell[p].Rad_Accel[0];
+            ay += cell[p].Rad_Accel[1];
+            az += cell[p].Rad_Accel[2];
+#endif
+        }
+
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[p].Type))
+        {   /* CBE moment-flux acceleration enters the accel timestep like HydroAccel does for gas;
+             * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
+            double a_cbe[3]; cbe_particle_moment_accel(p, a_cbe);
+            ax += a_cbe[0]; ay += a_cbe[1]; az += a_cbe[2];
+        }
+#endif
+
+        ac = sqrt(ax * ax + ay * ay + az * az);	/* this is now the physical acceleration */
+        *aphys = ac;
+    }
+    else
+    {ac = *aphys;}
+
+    if(ac == 0) {ac = 1.0e-30;}
+
+
+    if(flag > 0)
+    {
+        /* this is the non-standard mode; use timestep to get the maximum acceleration tolerated */
+        dt = flag * unit_integertime_in_physical(p, pp); /* convert dloga to physical timestep  */
+        ac = 2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp) / (dt * dt);
+        *aphys = ac;
+        return flag;
+    }
+    {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp);
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS_P(p, pp);} /* AGS particle size, not force-softening, like gas */
+#endif
+    if(h_for_accel_dt <= 0) {h_for_accel_dt = pp[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
+    dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
+
+#if (defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)) && defined(GALSF) && defined(GALSF_FB_MECHANICAL)
+    if(is_galsf_stellar_candidate_type(pp[p].Type, All.ComovingIntegrationOn) && (pp[p].Mass>0))
+    {
+        if((All.ComovingIntegrationOn)) // sort of a hack here, but acceptable in applications
+        {
+            double h_min = All.ForceSoftening[pp[p].Type], ags_h = DMIN(DMAX(pp[p].KernelRadius, h_min), 10.*h_min);
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+            ags_h = DMIN(DMAX(pp[p].AGS_KernelRadius , DMAX(pp[p].KernelRadius, h_min)) , DMAX(100.*h_min, 10.*pp[p].AGS_KernelRadius));
+#endif
+            dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime  * KERNEL_CORE_SIZE * ags_h / ac);
+        }
+    }
+#endif
+
+
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    double tidal_mag = pp[p].tidal_tensorps.frobenius_norm();
+    if(tidal_mag != pp[p].tidal_tensor_mag_prev) { /* a new tree walk measured the tensor: refresh its fractional change since the last measurement (steps that reuse the walk's force keep the last one) */
+        double tidal_mag_old = pp[p].tidal_tensor_mag_prev;
+        pp[p].tidal_tensor_frac_change = (tidal_mag_old > 0) ? fabs(tidal_mag - tidal_mag_old) / (tidal_mag + tidal_mag_old) : 0;
+        pp[p].tidal_tensor_mag_prev = tidal_mag;
+    }
+    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, pp), dt), All.MinSizeTimestep) / (pp[p].tidal_tensor_frac_change + MIN_REAL_NUMBER);
+    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (pp[p].tidal_tensor_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
+    {
+        double tt2 = pp[p].tidal_tensorps.frobenius_norm_sq();
+        double tracett = pp[p].tidal_tensorps.trace(); /* compute numbers needed below */
+        double H_eff = ForceSoftening_KernelRadius_P(p, pp); /* get value to calculate H we need to use in the equations below */
+        /* pp[p].tidal_zeta is the raw kernel sum of this particle's last tree walk and stays unconverted until the next walk:
+           a step that reuses the last walk's force (ADAPTIVE_TREEFORCE_UPDATE) still comes here, so the conversion goes into a
+           local and is never stored back, which would apply it again on every such step */
+        double zeta = 0;
+        if(tidal_mag > 0) {zeta = pp[p].tidal_zeta * (-All.G*(H_eff-All.ForceSoftening[pp[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*pp[p].Mass/pow(H_eff,NUMDIMS))));}
+        pp[p].tidal_tensorps_prevstep = zeta * pp[p].tidal_tensorps; /* save for next iteration in gravtree */
+    }
+#endif
+
+
+/* Safety factor on the two-body sink timestep. A Hermite-eligible particle divides it back out: the
+   4th-order integrator tolerates the longer step that these 2nd-order-calibrated coefficients shorten. */
+#ifndef SINK_TIMESTEP_SAFETY_FACTOR
+#define SINK_TIMESTEP_SAFETY_FACTOR (0.3)
+#endif
+
+/* Optional factor on the tidal timestep (Config option, default 1: the tidal step is set by ErrTolIntAccuracy alone). It scales
+   only the tidal-tensor estimate, not the gas self-gravity and cosmological floors below nor the dynamical time that sets the
+   tree-force update cadence. */
+#ifndef TIDAL_TIMESTEP_PREFAC
+#define TIDAL_TIMESTEP_PREFAC (1.0)
+#endif
+static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "TIDAL_TIMESTEP_PREFAC shortens the tidal timestep: it must lie in (0,1]");
+
+#ifdef TIDAL_TIMESTEP_CRITERION // tidal criterion obtains the same energy error in an optimally-softened Plummer sphere over ~100 crossing times as the Power 2003 criterion
+    double tidal_mag_dt = pp[p].tidal_tensorps.frobenius_norm_sq();
+    double dt_dynamical = sqrt(All.ErrTolIntAccuracy / (All.cf_a3inv * sqrt(tidal_mag_dt / 6))); // recovers sqrt(eta) * tdyn for a Keplerian potential
+    double dt_tidal = (TIDAL_TIMESTEP_PREFAC) * dt_dynamical;
+    if(pp[p].Type == 0) { // gas self-gravity timescale as a bare minimum
+        double dt_selfgravity = sqrt(All.ErrTolIntAccuracy/(All.G*cell[p].Density*All.cf_a3inv));
+        dt_tidal = DMIN(dt_selfgravity, dt_tidal); dt_dynamical = DMIN(dt_selfgravity, dt_dynamical);
+    }
+    if(All.ComovingIntegrationOn){ // floor to the dynamical time of the universe
+        double rho0 = (H0_CGS*H0_CGS*(3./(8.*M_PI*GRAVITY_G_CGS))*All.cf_a3inv / UNIT_DENSITY_IN_CGS);
+        double dt_hubble = sqrt(All.ErrTolIntAccuracy / (All.G * rho0));
+        dt_tidal = DMIN(dt_tidal, dt_hubble); dt_dynamical = DMIN(dt_dynamical, dt_hubble);
+    }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    pp[p].tdyn_step_for_treeforce = dt_dynamical; // hang onto this to decide how frequently to update the treeforce
+#endif
+#ifdef HERMITE_INTEGRATION
+    /* divide out the second-order margin, as the two-body criterion below does. After the tree-update
+       cadence above, which wants the unscaled dynamical estimate rather than the integrator's step. */
+    if(eligible_for_hermite(p, pp)) {dt_tidal /= SINK_TIMESTEP_SAFETY_FACTOR;}
+#endif
+
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    if(pp[p].SuperTimestepFlag>=2) {dt_tidal = (TIDAL_TIMESTEP_PREFAC) * sqrt(2*All.ErrTolIntAccuracy) * pp[p].COM_dt_tidal;} // the binary's centre-of-mass tidal step replaces the one above, so it takes the same factor
+#endif
+    dt=DMIN(dt,dt_tidal);
+#endif
+
+#ifdef SINGLE_STAR_TIMESTEPPING // this ensures that binaries advance in lock-step, which gives superior conservation
+    if(pp[p].Type == 5)
+    {
+        double dt_2body = sqrt(2*All.ErrTolIntAccuracy) * SINK_TIMESTEP_SAFETY_FACTOR / (1./pp[p].Min_Sink_Approach_Time + 1./pp[p].Min_Sink_Freefall_time); // timestep is harmonic mean of freefall and approach time
+#ifdef HERMITE_INTEGRATION
+        if(eligible_for_hermite(p, pp)) dt_2body /= SINK_TIMESTEP_SAFETY_FACTOR;
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        if(pp[p].is_in_a_binary && (pp[p].SuperTimestepFlag >= 2)) //binary candidate or a confirmed binary
+	    {    // First we need to construct the same 2-body timescale as above, but from the binary parameters. If this is longer than the above, there is another star that is requiring us to
+	         // take a short timestep, so we better not super-timestep otherwise we risk messing up that star's integration. But if it is consistent with the above, then we can safely super-timestep
+	        double Mtot=pp[p].comp_Mass+pp[p].Mass, dr=pp[p].comp_dx.norm_sq(), dv=pp[p].comp_dv.norm_sq(), dv_dot_dx=dot(pp[p].comp_dx,pp[p].comp_dv), binary_dt_2body=0;
+            double r_effective = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * ForceSoftening_KernelRadius_P(p, pp); // plummer-equivalent softening
+	        dr += r_effective*r_effective; // add in quadrature for simple softening estimate
+            dr=sqrt(dr); if(dv>0) {dv=sqrt(dv);} else {dv=0;}
+            double dt_2body_base = 1/(1./pp[p].Min_Sink_Approach_Time + 1./pp[p].Min_Sink_Freefall_time); // timestep is harmonic mean of freefall and approach time
+	        binary_dt_2body = 1. / (dv / dr + sqrt(All.G * Mtot / (dr*dr*dr)));
+	        if(fabs(binary_dt_2body - dt_2body_base)/dt_2body_base < 1e-2)
+	        { // If consistent with the binary parameters, we choose a super-timestep that gives ~constant number of timesteps per orbit
+                double SUPERTIMESTEPPING_NUM_STEPS_PER_ORBIT = 50;
+                dt_2body = 2.*M_PI / SUPERTIMESTEPPING_NUM_STEPS_PER_ORBIT * (binary_dt_2body*2); // orbital frequency is |dr x dv| / r^2, so timestep will be inverse to this
+	        } else {pp[p].SuperTimestepFlag = 0;}  // we still have to take a proper short N-body integration timestep due to a third body whose approach requires careful integration, so no super timestepping is possible
+	    }
+#endif
+        dt = DMIN(dt, dt_2body);
+#ifdef HERMITE_INTEGRATION
+        if(eligible_for_hermite(p, pp)) dt *= 1.4; // gives 10^-6 energy error per orbit for a 0.9 eccentricity binary
+#endif
+    }
+#if defined(SINGLE_STAR_FB_TIMESTEPLIMIT) && !defined(SELFGRAVITY_OFF)
+    if(pp[p].Type == 0) {dt = DMIN(dt, 0.5 * All.CourantFac * DMIN(pp[p].Min_Sink_FeedbackTime, pp[p].Min_Sink_Approach_Time));}
+#endif
+#endif // SINGLE_STAR_TIMESTEPPING
+
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    /* Particles using the adaptive kernel radius need a kernel-size signal-speed
+       timestep. Which TYPES require it depends on the active physics, so collect
+       the OR of all module triggers, then apply the single AGS Courant criterion.
+       Gate on AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE (the SSOT for AGS_KernelRadius/
+       AGS_vsig existence), NOT on ADAPTIVE_GRAVSOFT_FORALL alone -- that flag is
+       only one of several triggers (SIDM / fuzzy / CBE also need this limiter). */
+    int need_agscfl = 0;
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    int need_cbe_agscfl = 0;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FORALL)) && (pp[p].Type > 0)) {need_agscfl = 1;}
+#endif
+#ifdef DM_SIDM
+    if((1 << pp[p].Type) & (DM_SIDM)) {need_agscfl = 1;}
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[p].Type))
+    {
+        need_agscfl = 1;
+        need_cbe_agscfl = 1; /* CBE-moment-flux particle: gets the stricter factor below */
+    }
+#elif defined(DM_FUZZY)
+    if(pp[p].Type == 1) {need_agscfl = 1;}
+#endif
+    if(need_agscfl)
+    {
+        /* make sure smoothing length of non-gas particles doesn't change too much in one timestep */
+        double dt_divv = 0.1 / (MIN_REAL_NUMBER + All.cf_a2inv*fabs(pp[p].Particle_DivVel)); // with new integration accuracy in gravtree, we may not need to be super-conservative here. old code used pre-factor 0.25 here, see if we can get away with the larger value which is standard for gas below
+        if(dt_divv < dt) {dt = dt_divv;}
+        double dt_cour = 2. * All.CourantFac * (Get_Particle_Size_AGS_P(p, pp)*All.cf_atime) / (MIN_REAL_NUMBER + 0.5*pp[p].AGS_vsig); // can be generous here, really the signal velocity isn't that important in the collisionless case, but it is important with some of the physics above //
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+        if(need_cbe_agscfl) {dt_cour *= 0.25;} // stricter criterion for CBE moment fluxes (CBE particles only, not other AGS-CFL types) //
+#else
+        if(need_cbe_agscfl) {dt_cour *= 0.125;} // as above, tighter still: the top-hat face fluxes also transport second moment, through their gomega and pstress terms, and the compact-support signal speed |u|+c_x is not enough margin for those on its own //
+#endif
+        if(need_cbe_agscfl)
+        {   /* CBE mass-depletion criterion: cap the per-basis fractional mass change per step.
+             * m_eff-floor: regularize the softened basis mass as m_eff = max(m_b,
+             * CBEMassEffFloor*m_cell), so a near-empty placeholder/free-slot basis
+             * (m_b ~ eps*m_cell) receiving a cell-scale flux cannot force an absurdly small step,
+             * while an occupied basis (m_b > f_floor*m_cell) still constrains smoothly as it gains
+             * mass. Continuous (max, not a hard gate) -> no threshold chatter. Timestep-only (does
+             * NOT touch the flux/update). */
+            for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++)
+            {
+                const double m_b = pp[p].CBE_basis_moments[b][0];
+                if(!(m_b > 0)) continue;
+                const double m_eff = DMAX(m_b, All.CBEMassEffFloor * pp[p].Mass);
+                const double rate_m = DMAX(fabs(pp[p].CBE_basis_out_rate_dt[b][0]), fabs(pp[p].CBE_basis_moments_dt[b][0]));
+                if(rate_m > MIN_REAL_NUMBER) {double dt_m = 0.1 * m_eff / rate_m; if(dt_m < dt) {dt = dt_m;}}
+            }
+        }
+#endif
+        if(dt_cour < dt) {dt = dt_cour;}
+    }
+#endif
+
+
+#ifdef DM_FUZZY
+    if((pp[p].Type > 0) && (pp[p].AGS_Density > 0))
+    {
+        /* fuzzy DM admits longitudinal waves with group velocity =(hbar/m_dm)*k, so need a courant criterion, but because of scaling with k (like diffusion), timestep is quadratic in resolution */
+        double L_particle_ags_x = Get_Particle_Size_AGS_P(p, pp) * All.cf_atime;
+        double dt_cour_ags_fuzzy = 0.25 * (L_particle_ags_x*L_particle_ags_x) / All.ScalarField_hbar_over_mass; // wavespeed of resolve-able waves
+        if(dt_cour_ags_fuzzy < dt) {dt = dt_cour_ags_fuzzy;}
+        dt_cour_ags_fuzzy = 0.25 * L_particle_ags_x / sqrt(MIN_REAL_NUMBER + (10./9.)*pp[p].AGS_Numerical_QuantumPotential/pp[p].Mass); // wavespeed based on 'stored' sub-grid energy [can get comparable]
+        if(dt_cour_ags_fuzzy < dt) {dt = dt_cour_ags_fuzzy;}
+    }
+#endif
+
+
+#ifdef DO_FLUID_ALTSPECIES_DRAG_CALCULATION
+    if(IS_PARTICLE_DRAGVALID(pp[p].Type, pp[p].FluidType))
+    {
+        /* a grain has no cell of its own, so the surrounding gas temperature and ionized fraction are carried onto
+           it and the composition estimated from them */
+        csnd = gas_soundspeed2_around_grain(pp[p].Gas_Temperature, pp[p].Gas_fion);
+        csnd += (pp[p].Gas_Velocity - pp[p].Vel).norm_sq();
+#if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
+        csnd += pp[p].Gas_B.norm_sq() / (2.0 * pp[p].Gas_Density + MIN_REAL_NUMBER);
+#endif
+        csnd = sqrt(csnd);
+        double L_particle = pp[p].Get_Particle_Size();
+        dt_courant = 0.5 * All.CourantFac * (L_particle*All.cf_atime) / csnd;
+#if defined(GRAIN_BACKREACTION) || defined(CBE_INTEGRATOR_DUST)
+        if(6.*pp[p].Grain_AccelTimeMin < dt_courant) {dt_courant = 6.*pp[p].Grain_AccelTimeMin;}
+#endif
+#if defined(GRAIN_LORENTZFORCE) && defined(GRAIN_RDI_TESTPROBLEM)
+        if(All.Grain_Charge_Parameter != 0) {double bmag = pp[p].Gas_B.norm_sq();
+            if(bmag>0) {double dt_gyro = 1. / ((All.Grain_Charge_Parameter*sqrt(1.)/((All.Grain_Internal_Density/UNIT_DENSITY_IN_CGS)*(All.Grain_Size_Max/UNIT_LENGTH_IN_CGS))) * DMIN(100.,pow(All.Grain_Size_Max/pp[p].Grain_Size,2)) * sqrt(bmag)); if(dt_gyro>0 && dt_gyro<dt_courant) {dt_courant=dt_gyro;}}} /* this gives t_Lorentz in code units; sqrt[1] reflects expected unity mean density definition, hard-coded for rdi testproblem options here */
+#endif
+#ifdef PIC_MHD
+        if(pp[p].MHD_PIC_SubType>=3)
+        {
+            double lorentz_units = UNIT_B_IN_GAUSS * UNIT_VEL_IN_CGS * (ELECTRONCHARGE_CGS/(PROTONMASS_CGS*C_LIGHT_CGS)) / (UNIT_VEL_IN_CGS/UNIT_TIME_IN_CGS); // code velocity to CGS and B to Gauss, times base units e/(mp*c), then convert 'back' to code-units acceleration
+            double reduced_C = PIC_SPEEDOFLIGHT_REDUCTION * C_LIGHT_CODE, charge_to_mass_ratio_dimensionless = All.PIC_Charge_to_Mass_Ratio;
+#ifdef PIC_MHD_NEW_RSOL_METHOD
+            lorentz_units *= PIC_SPEEDOFLIGHT_REDUCTION; // the rsol enters by slowing down the forces here, acts as a unit shift for time
+#endif
+            double B2=(pp[p].Gas_B * All.cf_a2inv).norm_sq(), beta2=(pp[p].Vel * (1.0/(All.cf_atime*reduced_C))).norm_sq(); /* get magnitude and unit vector for B, and vector beta [-true- beta here] */
+            double gamma_lorentz = 1./sqrt(DMAX(1.-DMAX(DMIN(beta2,1.),0.),MIN_REAL_NUMBER)); // calculate lorentz factor (with safety factors included to prevent accidental nan here //
+            double dt_courant_pic = 0.5 / ((charge_to_mass_ratio_dimensionless/gamma_lorentz) * sqrt(B2) * lorentz_units); /* dt = 0.5/omega_gyro*/
+            if(dt_courant_pic < dt_courant) dt_courant = dt_courant_pic;
+        }
+#endif
+        if(dt_courant < dt) dt = dt_courant;
+    }
+#ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION
+    if(pp[p].Type>-1) {double dt_inj = 0.1 * pp[p].KernelRadius / C_LIGHT_CODE_REDUCED; if(pp[p].Type==4) {dt_inj*=0.25;} if(dt_inj < dt) {dt = dt_inj;}}
+#endif
+#endif
+
+
+    if((pp[p].Type == 0) && (pp[p].Mass > 0))
+        {
+            csnd = 0.5 * cell[p].MaxSignalVel ;
+            double L_particle = pp[p].Get_Particle_Size();
+            dt_courant = timestep_gas_courant(p, L_particle, pp, cell);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            double m_cbe = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                m_cbe += DMAX(cell[p].CBE_basis_moments[kb][0], 0.0);
+            if(m_cbe > 0) {
+#ifdef CBE_INTEGRATOR_RP_GAUSSIAN
+                const double cbe_courant_fac = 0.25;
+#else
+                const double cbe_courant_fac = 0.125;
+#endif
+                if(cell[p].CBE_MaxSignalVel > 0) {
+                    const double dt_cbe = 2.0 * All.CourantFac * cbe_courant_fac
+                                        * (L_particle * All.cf_atime) / cell[p].CBE_MaxSignalVel;
+                    dt_courant = DMIN(dt_courant, dt_cbe);
+                }
+                for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                    const double m_eff = DMAX(cell[p].CBE_basis_moments[kb][0],
+                                              All.CBEMassEffFloor * m_cbe);
+                    const double rate = cell[p].CBE_basis_out_mass_dt[kb];
+                    if(rate > MIN_REAL_NUMBER)
+                        dt_courant = DMIN(dt_courant, 0.1 * m_eff / rate);
+                }
+            }
+#endif
+            if(dt_courant < dt) dt = dt_courant;
+#ifdef GENERAL_RELATIVITY
+            {
+                /* (the C/C++ GR code also limited the change of the conserved energy tau per step to 10% of tau: removed, since with the Courant limit
+                   and the limit below it binds only in a handful of cell-steps and no test changes without it) */
+                const struct gr_metric *gr = &(cell[p].gr);
+                Vec3<double> vphys = Vphys(pp[p].Vel, gr);
+                double rho = gr_get_primitive_density(cell[p].Density, pp[p].Vel, gr, gr->limiter);
+                double hstar = 1.0 + cell[p].InternalEnergy + cell[p].Pressure/rho;
+                double Wl = lorentz_factor(gr->gamma, vphys, gr->limiter);
+                /* (not in the C/C++ GR code) where the internal energy is a small part of the energy of the cell (fast or cold
+                   flows), the inversion amplifies the error of the conserved variables in u by ~ tau/(rho0 u): the conserved update of the first-order
+                   sub-steps (the half-kicks and the drift prediction) then drains u until no positive u exists for the given D, S_j (tau < tau_min).
+                   The limit below bounds that error. */
+                /* energy consistency of the first-order sub-steps: the conserved variables are advanced linearly, so the kinetic energy recovered
+                   from S + dS exceeds the work v.dS by ~ (1/2) rho0 h* W^3 dv^2 (W^3 along v), which the inversion takes from the internal energy;
+                   with dv = |a| dt (a = the coordinate dv/dt of the last kick) this is at most GR_TIMESTEP_ENERGY_FRAC of rho0 u.
+                   Not applied where the inversion of a kick found no admissible u (tau < tau_min) and kept the previous one (gr_kick_impl): that u carries
+                   no information, and a limit ~ sqrt(u) would shrink the step without bound while a drain of u goes on.
+                   Not applied to test particles (GR_TEST_PARTICLE: geodesics, no hydro; their u is a placeholder) */
+#ifndef GR_TEST_PARTICLE
+                if((ac > MIN_REAL_NUMBER) && (cell[p].InternalEnergy > 0) && (cell[p].InversionKeptU == 0))
+                    {dt = DMIN(dt, sqrt(2.*GR_TIMESTEP_ENERGY_FRAC*cell[p].InternalEnergy/(hstar*Wl*Wl*Wl))/ac);}
+#endif
+            }
+#endif
+#ifdef EOS_ELASTIC
+            if(solid_material_is_elastic(cell[p].CompositionType) && cell[p].ElasticFiniteVolumeTimestep > 0) /* the solids' finite-volume step limit (constants.h) */
+            {
+                double dt_finite_volume = ELASTIC_FINITE_VOLUME_COURANT * cell[p].ElasticFiniteVolumeTimestep;
+                if(dt_finite_volume < dt) {dt = dt_finite_volume;}
+            }
+#endif
+
+#ifdef MHD_BATTERY_MECHANISMS
+            /* The battery builds a field out of nothing, at a rate set by the thermodynamic
+               gradients rather than by anything the hydro timestep knows about, so the Courant
+               condition does not see it. Resolve the time the source takes to change the field
+               it is building. The floor on the numerator matters: while the field grows linearly
+               from zero, |B|/|dB/dt| IS the elapsed time, so the bare ratio would drive the step
+               to zero at the start of a run for a field far too weak to matter. Adding a small
+               dimensionless fraction of the thermal pressure stops that, and is negligible once
+               the field carries any dynamical weight. */
+            if(cell[p].DtB_battery_magnitude > MIN_REAL_NUMBER)
+            {
+                const double eta_battery = 0.03;      /* fraction of the field-doubling time per step */
+                const double eps_battery = 1.0e-4;    /* dimensionless floor, in units of the thermal pressure */
+                const double b_sq = (cell[p].Bfield() * All.cf_a2inv).norm_sq(); /* physical, matching the stored rate */
+                const double p_thermal = cell[p].Pressure * All.cf_a3inv;
+                const double dt_battery = eta_battery * sqrt(b_sq + eps_battery * p_thermal)
+                                          / cell[p].DtB_battery_magnitude;
+                if(dt_battery < dt) {dt = dt_battery;}
+            }
+#endif
+
+            double dt_prefac_diffusion = timestep_diffusion_prefactor();
+#ifdef SUPER_TIMESTEP_DIFFUSION
+            double dt_superstep_explicit = 1.e10 * dt;
+#endif
+
+
+
+#ifdef CONDUCTION
+            if(cell[p].Kappa_Conduction > 0) /* no conductivity means no conduction constraint at all; without this test the regularizer below stands in for the zero and returns a finite limit that is not physical. A real conductivity at low density genuinely does demand a short step, so that case is left alone */
+            {
+                double L_cond_inv = sqrt(cell[p].Gradients.InternalEnergy[0]*cell[p].Gradients.InternalEnergy[0] +
+                                         cell[p].Gradients.InternalEnergy[1]*cell[p].Gradients.InternalEnergy[1] +
+                                         cell[p].Gradients.InternalEnergy[2]*cell[p].Gradients.InternalEnergy[2]) / cell[p].InternalEnergy;
+                double L_cond = DMAX(L_particle , 1./(L_cond_inv + 1./L_particle)) * All.cf_atime;
+                double dt_conduction = dt_prefac_diffusion * L_cond*L_cond / (MIN_REAL_NUMBER + cell[p].Kappa_Conduction);
+                // since we use CONDUCTIVITIES, not DIFFUSIVITIES, we need to add a power of density to get the right units //
+                dt_conduction *= cell[p].Density * All.cf_a3inv;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
+                double dt_advective = dt_conduction * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_cond_inv))*All.cf_atime / L_cond);
+                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#else
+                if(dt_conduction < dt) dt = dt_conduction; // normal explicit time-step
+#endif
+            }
+#endif
+
+
+/* No battery-specific CFL: the battery EMF is a SOURCE, not a self-feedback
+   growth mode. Pure source dB/dt = const integrates as a linear ramp -- no
+   intrinsic stability constraint. Once B grows to dynamically-relevant
+   values, the existing MaxSignalVel-driven CFL just below picks up the
+   Alfven speed and limits dt naturally. An energy-fraction limiter on the
+   battery contribution to dB/dt is applied per-cell in
+   hydro_toplevel.cc::out2particle_hydra, which is the right place
+   (limits |dE_mag|/dt, not |B|/dt). */
+
+#ifdef MHD_NON_IDEAL
+            {
+                double b_grad = 0, b_mag = 0;
+                for(int k=0;k<3;k++)
+                {
+                    b_grad += cell[p].Gradients.B[k].norm_sq();
+                    b_mag += cell[p].Bfield_component(k) * cell[p].Bfield_component(k);
+                }
+                double L_cond_inv = MIN_REAL_NUMBER + sqrt(b_grad / (MIN_REAL_NUMBER + b_mag));
+                double L_cond = DMAX(0.5*L_particle , DMIN(L_particle , 1./(L_cond_inv + 1./L_particle))) * All.cf_atime;
+                L_cond = DMIN( L_particle , DMAX(1./L_cond_inv, 0.5*L_particle) ) * All.cf_atime; // more conservative estimator - may be needed sometimes to deal accurately with steep local gradients //
+                double diff_coeff = fabs(cell[p].Eta_MHD_OhmicResistivity_Coeff) + fabs(cell[p].Eta_MHD_HallEffect_Coeff) + fabs(cell[p].Eta_MHD_AmbiPolarDiffusion_Coeff);
+                double dt_conduction = dt_prefac_diffusion * L_cond*L_cond / (MIN_REAL_NUMBER + diff_coeff);
+#if defined(MHD_NON_IDEAL_EVOLVED_FLUX)
+                if(diff_coeff > 0)
+                {   /* the evolved non-ideal field propagates at the reduced speed of light: a Courant condition. The larger diffusive
+                       step above is taken instead only where the field relaxes to the standard non-ideal value within that step: the
+                       slowest (transverse) relaxation exponent over it, c~^2 dt (eta_O+eta_A)/eta_NI^2, must be large (residual < e^-10).
+                       There the evolved solver reproduces the standard one; elsewhere the explicit coupling needs the Courant step. */
+                    double dt_nonideal = All.CourantFac * (L_particle*All.cf_atime) / MHD_NON_IDEAL_REDUCED_C_CODE;
+                    double eta_OA = fabs(cell[p].Eta_MHD_OhmicResistivity_Coeff) + fabs(cell[p].Eta_MHD_AmbiPolarDiffusion_Coeff), eta_H = cell[p].Eta_MHD_HallEffect_Coeff;
+                    double relax_exponent = MHD_NON_IDEAL_REDUCED_C_CODE * MHD_NON_IDEAL_REDUCED_C_CODE * dt_conduction * eta_OA / (MIN_REAL_NUMBER + eta_OA*eta_OA + eta_H*eta_H);
+                    if((dt_conduction > dt_nonideal) && (relax_exponent >= 10.)) {dt_nonideal = dt_conduction;}
+                    if(dt_nonideal < dt) {dt = dt_nonideal;}
+                }
+#elif defined(SUPER_TIMESTEP_DIFFUSION)
+                if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
+                double dt_advective = dt_conduction * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_cond_inv))*All.cf_atime / L_cond);
+                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#else
+                if(dt_conduction < dt) dt = dt_conduction; // normal explicit time-step
+#endif
+            }
+#endif
+
+
+#ifdef COSMIC_RAY_FLUID
+            int k_CRegy;
+            for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++)
+            {
+                if(Get_Gas_CosmicRayPressure(p, k_CRegy, cell) > 1.0e-20)
+                {
+                    int explicit_timestep_on, cr_diffusion_opt = 1;
+                    double CRPressureGradScaleLength = Get_CosmicRayGradientLength(p,k_CRegy, pp, cell);
+                    double L_cr_weak; L_cr_weak = CRPressureGradScaleLength;
+                    double kappa_cr_eff = fabs(cell[p].CosmicRayDiffusionCoeff[k_CRegy]);
+                    kappa_cr_eff *= cosmicrayfluid_rsol_corrfac(k_CRegy); // account for RSOL factor as it actually appears in the flux eqn in code units with this RSOL form
+                    double L_cr_strong = DMAX(L_particle*All.cf_atime , 1./(1./CRPressureGradScaleLength + 1./(L_particle*All.cf_atime)));
+                    double coeff_inv = 0.67 * L_cr_strong * dt_prefac_diffusion / (1.e-33 + kappa_cr_eff * (GAMMA_COSMICRAY(k_CRegy)-1.));
+                    double dt_conduction =  L_cr_strong * coeff_inv; /* true diffusion requires the stronger timestep criterion be applied */
+                    explicit_timestep_on = 1;
+#if (CRFLUID_DIFFUSION_MODEL < 0)
+                    dt_conduction = L_cr_weak * coeff_inv; /* streaming allows weaker timestep criterion because it's really an advection equation */
+                    explicit_timestep_on = 0;
+#endif
+#ifdef GALSF
+                    /* for multi-physics problems, we will use a more aggressive timestep criterion
+                     based on whether or not the cosmic ray physics are relevant for what we are modeling */
+                    if((cell[p].CosmicRayEnergy[k_CRegy]==0)||(cell[p].DtCosmicRayEnergy[k_CRegy]==0))
+                    {
+                        dt_conduction = 10. * dt;
+                    } else {
+                        double delta_cr = dt_conduction*fabs(cell[p].DtCosmicRayEnergy[k_CRegy]);
+                        double dL_cr = CRPressureGradScaleLength / (L_particle*All.cf_atime);
+                        double thres_dL = 2., thres_egy = 1.e-3;
+                        if(cr_diffusion_opt==1) {thres_dL = 1.; thres_egy = 1.e-2;}
+                        if((dL_cr > thres_dL) || (delta_cr < thres_egy*cell[p].CosmicRayEnergy[k_CRegy]))
+                        {
+                            double dt_weak = DMIN(L_cr_weak*coeff_inv , (delta_cr + 1.e-4*cell[p].CosmicRayEnergy[k_CRegy])/fabs(cell[p].DtCosmicRayEnergy[k_CRegy]));
+                            if((dL_cr > thres_dL+1.) && (delta_cr < 0.1*thres_egy*cell[p].CosmicRayEnergy[k_CRegy])) {dt_conduction = dt_weak; explicit_timestep_on = 0;}
+                        }
+                    }
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                    if(explicit_timestep_on==1)
+                    {
+                        if(dt_prefac_diffusion > 1) {dt_conduction *= 0.5;}
+                        if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
+                        double dt_advective = dt_conduction * DMAX(1 , DMAX(L_cr_strong,L_cr_weak)/L_cr_strong);
+                        if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+                    } else {
+                        if(dt_conduction < dt) dt = dt_conduction; // this is an advective timestep and super-stepping doesn't apply
+                    }
+#else
+                    double cr_m1_speed = CRFLUID_REDUCED_C_CODE(k_CRegy); // pull for use below
+                    if(cr_diffusion_opt==1)
+                    {
+                        if(cell[p].CosmicRayEnergy[k_CRegy] > 0)
+                        {
+                            double dt_courant_CR = cosmic_ray_transport_dt(p, k_CRegy, L_particle);
+                            dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
+                        } else {dt_conduction=10.*dt;}
+                    } else {
+                        double dt_courant_CR = cosmic_ray_courant_dt(L_particle, cr_m1_speed);
+                        dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
+                    }
+                    if(dt_conduction < dt) {
+#ifdef TRANSPORT_SUBCYCLE
+                        cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_conduction);
+                        double dt_max_hydro = TRANSPORT_SUBCYCLE * dt_conduction;
+                        if(dt_max_hydro < dt) {dt = dt_max_hydro;}
+#else
+                        dt = dt_conduction; // normal explicit time-step
+#endif
+                    }
+#endif
+                }
+            }
+#endif
+
+
+#if defined(RADTRANSFER) && (!defined(CBE_INTEGRATOR_RADIATION) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
+            {
+#if defined(CBE_INTEGRATOR_RADIATION)
+                double dt_rad=timestep_radiation_courant(p, L_particle, pp, cell);
+                dt_courant=dt_rad;
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION)
+                double ne_cgs=cell[p].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
+                double dt_recombination=All.CourantFac*(3.3e12/ne_cgs)/UNIT_TIME_IN_CGS;
+                double dE_dt=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dE_dt+=cell[p].CBE_Rad_moments_dt[RT_FREQ_BIN_H0][kb][0];
+                double dt_change=1.e10*dt;
+                if(cell[p].Rad_E_gamma[RT_FREQ_BIN_H0]>0&&fabs(dE_dt)>0) dt_change=cell[p].Rad_E_gamma[RT_FREQ_BIN_H0]/fabs(dE_dt);
+                dt_recombination=DMIN(DMAX(dt_recombination,dt_change),DMAX(dt_courant,dt_rad));
+                if(dt_recombination<dt_rad) dt_rad=dt_recombination;
+#endif
+#else
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                double dt_rad = timestep_radiation_transport(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit, pp, cell);
+#else
+                double dt_rad = timestep_radiation_transport(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, NULL, pp, cell);
+#endif
+#endif
+                if(dt_rad < dt) {
+#ifdef TRANSPORT_SUBCYCLE
+                    cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_rad);
+                    /* limit hydro dt so the subcycle cap is never exceeded, while allowing subcycling speedup */
+                    double dt_max_hydro = (TRANSPORT_SUBCYCLE - 0.5) * dt_rad; /* -0.5 safety margin for rounding */
+                    if(dt_max_hydro < dt) {dt = dt_max_hydro;}
+#else
+                    dt = dt_rad; // set the actual radiation timestep!
+#endif
+                }
+            }
+#endif // RADTRANSFER
+
+
+#ifdef VISCOSITY
+            if((cell[p].Eta_ShearViscosity != 0) || (cell[p].Zeta_BulkViscosity != 0)) /* no viscosity means no viscous constraint: same stand-in-regularizer trap as the conduction step above */
+            {
+                int kv1; double dv_mag=0,v_mag=1.0e-33;
+                v_mag += pp[p].Vel.norm_sq();
+                double dv_mag_all = 0.0;
+                for(kv1=0;kv1<3;kv1++)
+                {
+                    double dvmag_tmp = cell[p].Gradients.Velocity[kv1].norm_sq();
+                    dv_mag += dvmag_tmp /DMAX(pp[p].Vel[kv1]*pp[p].Vel[kv1],0.01*v_mag);
+                    dv_mag_all += dvmag_tmp;
+                }
+                dv_mag = sqrt(DMAX(dv_mag, dv_mag_all/v_mag));
+                double L_visc = DMAX(L_particle , 1. / (dv_mag + 1./L_particle)) * All.cf_atime;
+                double visc_coeff = sqrt(cell[p].Eta_ShearViscosity*cell[p].Eta_ShearViscosity + cell[p].Zeta_BulkViscosity*cell[p].Zeta_BulkViscosity);
+                double dt_viscosity = 0.25 * L_visc*L_visc / (1.0e-33 + visc_coeff) * cell[p].Density * All.cf_a3inv;
+                // since we use VISCOSITIES, not DIFFUSIVITIES, we need to add a power of density to get the right units //
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                if(dt_viscosity < dt_superstep_explicit) dt_superstep_explicit = dt_viscosity; // explicit time-step
+                double dt_advective = dt_viscosity * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + dv_mag))*All.cf_atime / L_visc);
+                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#else
+                if(dt_viscosity < dt) dt = dt_viscosity; // normal explicit time-step
+#endif
+            }
+#endif
+
+#if defined(GRAIN_BACKREACTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
+            if(6.*pp[p].Grain_AccelTimeMin < dt) {dt = 6.*pp[p].Grain_AccelTimeMin;}
+#endif
+
+
+#ifdef TURB_DIFFUSION
+            {
+#ifdef TURB_DIFF_METALS
+                int k_species; double L_tdiff = L_particle * All.cf_atime; // don't use gradient b/c ill-defined pre-enrichment
+                for(k_species=0;k_species<NUM_METAL_SPECIES;k_species++)
+                {
+                    double dt_tdiff = L_tdiff*L_tdiff / (1.0e-33 + cell[p].TD_DiffCoeff); // here, we use DIFFUSIVITIES, so there is no extra density power in the equation //
+                    if(dt_tdiff < dt) dt = dt_tdiff; // normal explicit time-step
+                }
+#endif
+            }
+#endif
+
+
+#if defined(DIVBCLEANING_DEDNER)
+            double fac_magnetic_pressure = 1. / All.cf_atime;
+            double phi_b_units = Get_Gas_PhiField_P(p, pp, cell) / ( All.cf_atime * cell[p].MaxSignalVel);
+            double vA2_for_vsig = 0; // as in the fast-wavespeed scan above: no density to divide by means no magnetic contribution here, not an infinite signal speed
+            if(cell[p].Density > 0) {vA2_for_vsig = fac_magnetic_pressure * (cell[p].Bfield().norm_sq() + phi_b_units*phi_b_units) / cell[p].Density;}
+            double vsig1 =  sqrt( cell[p].effective_soundspeed()*cell[p].effective_soundspeed() + vA2_for_vsig );
+
+            dt_courant = 0.8 * All.CourantFac * (All.cf_atime*L_particle) / vsig1; // 2.0 factor may be added (PFH) //
+            if(dt_courant < dt) {dt = dt_courant;}
+#endif
+
+            /* make sure that the velocity divergence does not imply a too large change of density or kernel length in the step */
+            double divVel = pp[p].Particle_DivVel;
+            if(divVel != 0)
+            {
+                dt_divv = 1.5 / fabs(All.cf_a2inv * divVel);
+                if(dt_divv < dt) {dt = dt_divv;}
+            }
+
+
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+                /* gas cannot step larger than major updates to turbulent driving routine */
+                double dt_turb_driving = 1.9 * st_return_dt_between_updates();
+                if (dt > dt_turb_driving) {dt = dt_turb_driving;}
+#endif
+
+
+#ifdef SUPER_TIMESTEP_DIFFUSION
+            /* now use the timestep information above to limit the super-stepping timestep */
+            {
+                int N_substeps = 5; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
+                double nu_substeps = 0.04; /*!< damping parameter (0<nu<1), optimal behavior around ~1/sqrt[N_substeps] */
+
+                /*!< pre-calculate the multipliers needed for the super-timestep sub-step */
+                if(cell[p].Super_Timestep_j == 0) {cell[p].Super_Timestep_Dt_Explicit = dt_superstep_explicit;} // reset dt_explicit //
+                double j_p_super = (double)(cell[p].Super_Timestep_j + 1);
+                double dt_superstep = cell[p].Super_Timestep_Dt_Explicit / ((nu_substeps+1) + (nu_substeps-1) * cos(M_PI * (2*j_p_super - 1) / (2*(double)N_substeps)));
+
+                double dt_touse = dt_superstep;
+                if((dt <= dt_superstep)||(cell[p].Super_Timestep_j > 0))
+                {
+                    /* if(dt <= dt_superstep): other constraints beat our super-step, so it doesn't matter: iterate */
+                    /* if(cell[p].Super_Timestep_j > 0): don't break mid-cycle, so iterate */
+                    cell[p].Super_Timestep_j++; if(cell[p].Super_Timestep_j>=N_substeps) {cell[p].Super_Timestep_j=0;} /*!< increment substep 'j' and loop if it cycles fully */
+                } else {
+                    /* ok, j=0 and dt > dt_superstep [the next super-step matters for starting a new cycle]: think about whether to start */
+                    double dt_pred = dt_superstep * All.cf_hubble_a;
+                    if(dt_pred > All.MaxSizeTimestep) {dt_pred = All.MaxSizeTimestep;}
+                    if(dt_pred < All.MinSizeTimestep) {dt_pred = All.MinSizeTimestep;}
+                    /* convert our physical timestep into the dimensionless units of the code */
+                    integertime ti_min=TIMEBASE, ti_step = (integertime) (dt_pred / All.Timebase_interval);
+                    /* check against valid limits */
+                    if(ti_step<=1) {ti_step=2;}
+                    if(ti_step>=TIMEBASE) {ti_step=TIMEBASE-1;}
+                    while(ti_min > ti_step) {ti_min >>= 1;}  /* make it a power 2 subdivision */
+                    ti_step = ti_min;
+                    /* now turn it into a timebin */
+                    int bin = get_timestep_bin(ti_step);
+                    int binold = pp[p].TimeBin;
+                    if(bin > binold)  /* timestep wants to increase: check whether it wants to move into a valid timebin */
+                    {
+                        while(TimeBinActive[bin] == 0 && bin > binold) {bin--;} /* make sure the new step is synchronized */
+                    }
+                    /* now convert this -back- to a physical timestep */
+                    double dt_allowed = GET_INTEGERTIME_FROM_TIMEBIN(bin) * unit_integertime_in_physical(-1, pp);
+                    if(dt_superstep > 1.5*dt_allowed)
+                    {
+                        /* the next allowed timestep [because of synchronization] is not big enough to fit the 'big step'
+                            part of the super-stepping cycle. rather than 'waste' our timestep which will knock us into a
+                            lower bin and defeat the super-stepping, we simply take the -safe- explicit timestep and
+                            wait until the desired time-bin synchs up, so we can super-step */
+                        dt_touse = dt_superstep_explicit; // use the safe [normal explicit] timestep and -do not- cycle j //
+                    } else {
+                        /* ok, we can jump up in bins to use our super-step; begin the cycle! */
+                        cell[p].Super_Timestep_j++; if(cell[p].Super_Timestep_j>=N_substeps) {cell[p].Super_Timestep_j=0;}
+                    }
+                }
+                if(dt < dt_touse) {dt = dt_touse;} // set the actual timestep [now that we've appropriately checked everything above] //
+            }
+#endif
+
+#ifdef NUCLEAR_NETWORK
+            /* nuclear burning timestep limiter: the ODE solver handles stiffness internally
+               via subcycling, and the energy cap in nuclear.cc prevents runaway injection.
+               only limit the hydro timestep if the actual energy deposited last step was a
+               significant fraction of the internal energy (> 10%), to improve operator-split accuracy. */
+            if(cell[p].NuclearEnergyGenerationRate != 0 && cell[p].InternalEnergy > 0) {
+                double de_last = fabs(cell[p].NuclearEnergyGenerationRate) * dt; /* approx energy change at current dt */
+                if(de_last > 0.5 * cell[p].InternalEnergy) { /* would change u by >50% */
+                    double dt_nuclear = 0.5 * cell[p].InternalEnergy / fabs(cell[p].NuclearEnergyGenerationRate);
+                    if(dt_nuclear > 0 && dt_nuclear < dt) dt = dt_nuclear;
+                }
+            }
+#endif
+
+        } // closes if(pp[p].Type == 0) [gas particle check] //
+
+
+#if defined(DM_SIDM)
+    /* Reduce time-step if this particle got interaction probabilities > 0.2 during the last time-step */
+    if((1 << pp[p].Type) & (DM_SIDM))
+    {
+        if(pp[p].dtime_sidm > 0) {if(pp[p].dtime_sidm < dt) {dt = pp[p].dtime_sidm;}}
+        if(dt > 0)
+        {
+            double p_target = 0.2; // desired maximum probability per timestep
+            double vsig_fac = pp[p].AGS_vsig*All.cf_atime/sqrt(3.);
+            Vec3<double> dV = {vsig_fac, vsig_fac, vsig_fac}; // convert signal vel to velocity dispersion for estimating rates
+#ifdef GRAIN_COLLISIONS
+            double p_dt = prob_of_grain_interaction(pp[p].Mass, pp[p].Grain_Size, 0., pp[p].AGS_KernelRadius, pp[p].AGS_KernelRadius, dV, dt, p, pp); // probability of interacting with another grain super-particle well within kernel, assuming same mass, H, and V~signalvel, for current timestep dt
+#else
+            double p_dt = prob_of_interaction(pp[p].Mass, pp[p].Mass, 0., pp[p].AGS_KernelRadius, pp[p].AGS_KernelRadius, dV, dt); // probability of interacting with another DM particle well within kernel, assuming same mass, H, and V~signalvel, for current timestep dt
+#endif
+            if(p_dt > p_target) {dt *= p_target / p_dt;}
+        }
+    }
+#endif
+
+
+    // add a 'stellar evolution timescale' criterion to the timestep, to prevent too-large jumps in feedback //
+#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) && defined(GIZMO_TIMESTEP_STELLAR_AGE)
+    if(is_galsf_stellar_candidate_type(pp[p].Type, All.ComovingIntegrationOn) && (pp[p].Mass>0))
+    {
+        double star_age = evaluate_stellar_age_Gyr(p);
+        double dt_stellar_evol;
+        dt_stellar_evol = DMAX(2.0e-4, star_age/250.); // restrict to small steps for young stars //
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+        double mcorr = 1.e-4 * (pp[p].Mass*UNIT_MASS_IN_SOLAR) / 0.1; // expectation of ()/X SNe per timestep -- here 0.1
+        if(star_age > 0.044) {mcorr *= 0.02;} // into Ia regime, lower SNR means we can substantially relax this mass-dependent criterion
+        if(mcorr > 1) {dt_stellar_evol /= DMIN(mcorr, 100.);} // don't use - ok to have multiple at low-res, but don't want too-big a jump or miss key stellar evolution
+#endif
+/* // below not necessary with newer code, can be safely skipped for optimization //
+        double mcorr = 1.e-4 * (pp[p].Mass*UNIT_MASS_IN_SOLAR) / 0.1; // expectation of ()/X SNe per timestep -- here 0.1
+        if(star_age > 0.044) {mcorr *= 0.02;} // into Ia regime, lower SNR means we can substantially relax this mass-dependent criterion
+        if(mcorr > 1) {dt_stellar_evol /= DMIN(mcorr, 10.);} // don't use - ok to have multiple at low-res, but don't want too-big a jump or miss key stellar evolution
+*/
+#else
+        double mcorr = 1.e-5 * (pp[p].Mass*UNIT_MASS_IN_SOLAR);
+        if(mcorr < 1 && mcorr > 0) {dt_stellar_evol /= mcorr;}
+#endif
+        if(dt_stellar_evol < 1.e-6) {dt_stellar_evol = 1.e-6;}
+        dt_stellar_evol /= (UNIT_TIME_IN_GYR); // convert to code units //
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        /* Stellar evolution and feedback run on the undilated physical clock. */
+        dt_stellar_evol *= timestep_dilation_factor(p, pp);
+#endif
+        if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
+    }
+#endif
+
+
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+    if(is_particle_a_special_zoom_target(p))
+    {
+        double dt_special_max = 1000./UNIT_TIME_IN_YR; // set a maximum physical timestep to prevent this centering from jumping
+        if(dt > dt_special_max) {dt = dt_special_max;}
+    }
+#endif
+
+
+#if defined(SINK_PARTICLES) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+    if(pp[p].Type == 5)
+    {
+#if !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GALSF)
+      double dt_accr = 4.2e5 / UNIT_TIME_IN_YR; // this is the 1% of Salpeter timescale; not relevant for low radiative efficiency
+#else
+      double dt_accr = All.MaxSizeTimestep;
+#endif
+        if(pp[p].Sink_Mdot > 0 && pp[p].Sink_Mass > 0 && All.Time > All.TimeBegin)
+        {
+#if (defined(SINK_GRAVCAPTURE_GAS) || defined(SINK_WIND_KICK)) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            /* really want prefactor to be ratio of median gas mass to sink mass */
+            dt_accr = 0.001 * DMAX(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
+#if defined(SINK_WIND_KICK)
+            dt_accr *= DMAX(0.1, All.Sink_accreted_fraction);
+#endif
+#else
+            dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
+#endif
+#ifdef SINGLE_STAR_FB_JETS
+            dt_accr = DMIN(dt_accr, target_mass_for_wind_spawning(p) / pp[p].Sink_Mdot);
+#endif
+        } // if(pp[p].Sink_Mdot > 0 && pp[p].Sink_Mass > 0)
+#if defined(FIRE_BHS)
+        double dt_evol = 4.2e5 / UNIT_TIME_IN_YR; // totally arbitrary hard-coding here //
+#ifdef TURB_DRIVING
+        if(dt_evol > 1.e-3*st_return_mode_correlation_time()) {dt_evol=1.e-3*st_return_mode_correlation_time();}
+#endif
+        if(dt_accr > dt_evol) {dt_accr=dt_evol;}
+#endif
+        if(dt_accr > 0 && dt_accr < dt) {dt = dt_accr;}
+
+        double dt_ngbs = 4.1 * get_physical_timestep_from_timebin(pp[p].Sink_TimeBinGasNeighbor, p, pp); /* standard wakeup-type threshold: use this by default here, unless dynamical interaction important (e.g. back-rx term from oscillation of sink c-o-m, which is important for single-sink sims */
+        if(dt_ngbs > 0) {dt_ngbs = DMAX(dt_ngbs, All.MinSizeTimestep);} /* neighbours on steps below the floor only exist while a snapshot restart ramps everything up from its smallest step (IO_GRADUAL_SNAPSHOT_RESTART); that ramp, not this limiter, holds the sink's step down then */
+        if(dt > dt_ngbs && dt_ngbs > 0) {dt = 1.01 * dt_ngbs; }
+
+#if defined(SINGLE_STAR_TIMESTEPPING)
+	    if(pp[p].DensityAroundParticle > 0)
+	    {
+            double eps = DMAX( KERNEL_CORE_SIZE*ForceSoftening_KernelRadius_P(p, pp), pp[p].Sink_dr_to_NearestGasNeighbor);
+#ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
+            eps = DMAX(eps, pp[p].SinkRadius);
+#endif
+            if(eps < MAX_REAL_NUMBER) {eps = DMAX(pp[p].Get_Particle_Size(), eps);} else {eps = pp[p].Get_Particle_Size();}
+#if (ADAPTIVE_GRAVSOFT_FORALL & 32)
+            eps = DMAX(eps, KERNEL_CORE_SIZE*pp[p].AGS_KernelRadius);
+#endif
+            double dt_ff = sqrt(2*All.ErrTolIntAccuracy * pow(eps*All.cf_atime,3) / (All.G * pp[p].Mass)); // fraction of the freefall time of the nearest gas particle from rest
+            if(dt > dt_ff && dt_ff > 0) {dt = 1.01 * dt_ff;}
+
+            double L_particle = pp[p].Get_Particle_Size();
+            double vsig = pp[p].Sink_SurroundingGasVel;
+#if defined(SINGLE_STAR_FB_TIMESTEPLIMIT) && !defined(SELFGRAVITY_OFF) /* as for the gas feedback limiter: the feedback velocity is zero there */
+            vsig += pp[p].MaxFeedbackVel;
+#endif
+            double dt_cour_sink = All.CourantFac * (L_particle*All.cf_atime) / vsig;
+            if(dt > dt_cour_sink && dt_cour_sink > 0 && isfinite(dt_cour_sink)) {dt = 1.01 * dt_cour_sink;}
+        }
+        double t_sink_born = pp[p].StellarAge;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+        t_sink_born = pp[p].ProtoStellarAge; /* formation time, not the start of the current protostellar stage */
+#endif
+        if(t_sink_born == All.Time)
+        {   // want a brand new sink to be on the lowest occupied timebin
+            double dt_min =  get_physical_timestep_from_timebin(LowestOccupiedTimeBinGlobal, p, pp); /* over all tasks: this task's own lowest bin would tie the step to the domain decomposition */
+            if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
+        }
+#endif // SINGLE_STAR_TIMESTEPPING
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+#ifdef SINGLE_STAR_FB_WINDS
+        if(pp[p].ProtoStellarStage == 5) {
+            double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
+            if((mdot_spawn > 0) && (pp[p].wind_mode == 1)) { // one wind cell per step at most; when the winds are injected continuously instead, there is no wind cell to pace
+                double dm_spawn = target_mass_for_wind_spawning(p), dt_spawn = dm_spawn / mdot_spawn;
+                if(dt > dt_spawn && dt_spawn > 0) {dt = 1.01 * dt_spawn;}
+            }}
+#endif
+#ifdef SINGLE_STAR_FB_SNE
+        if ( (pp[p].ProtoStellarStage == 6) && ( (pp[p].Sink_Mass > 0) || (pp[p].unspawned_wind_mass > 0) ) ) { //Star going supernova, still has mass to eject
+            double eps = DMIN(KERNEL_CORE_SIZE*ForceSoftening_KernelRadius_P(p, pp), pp[p].KernelRadius);
+#ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
+            eps = DMAX(eps, pp[p].SinkRadius);
+#endif
+            double t_clear=eps/single_star_SN_velocity(p);
+            if(t_clear > 0 && dt > 0) {dt=DMIN(dt, DMAX(0.5*t_clear, 1.01*All.MinSizeTimestep));}; // time needed spawned wind particles to clear the sink so that we don't spawn on top of them (leading to progressively smaller timesteps from each spawn until crashing the code)
+        }
+#endif
+#endif
+    } // if(pp[p].Type == 5)
+
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
+    if((pp[p].Type==5) || (pp[p].Type==0 && pp[p].ID==All.SpawnedWindCellID && cell[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
+#endif
+#endif // SINK_PARTICLES
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[p].Type))
+        dt = All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS_P(p, pp) * All.cf_atime
+             / (2.0 * C_LIGHT_CODE_REDUCED);
+#endif
+
+
+
+    /* convert the physical timestep to dloga if needed. Note: If comoving integration has not been selected, All.cf_hubble_a=1. */
+    dt *= All.cf_hubble_a;
+
+    if(dt >= All.MaxSizeTimestep) {dt = All.MaxSizeTimestep;}
+
+    if(dt >= dt_displacement) {dt = dt_displacement;}
+
+    double dt_min_policy = All.MinSizeTimestep;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    const double stellar_dilation = timestep_dilation_factor(p, pp);
+    if(pp[p].Type == 4 && stellar_dilation < 1.) {
+        /* dt is the local (dilated) interval (get_timestep converts dt / f to raw timeline ticks
+           before returning). Bound the raw interval used by the external-force add-back first. */
+        double external_accel = (pp[p].GravAccel - pp[p].acc_of_nearest_special).norm();
+#ifdef PMGRID
+        external_accel += pp[p].GravPM.norm(); /* conservative bound; the PM kick itself has its own clock */
+#endif
+        const double h = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp);
+        if(external_accel > 0. && h > 0.) {
+            const double dt_external = sqrt(2. * All.ErrTolIntAccuracy * All.cf_atime * h / (external_accel * All.cf_a2inv));
+            dt = DMIN(dt, dt_external * All.cf_hubble_a * stellar_dilation);
+        }
+        dt = DMIN(dt, stellar_dilation * DMIN(All.MaxSizeTimestep, dt_displacement));
+        dt_min_policy *= stellar_dilation;
+    }
+#endif
+
+    const double dilation_fac = timestep_dilation_factor(p, pp);
+    /* Physical MinSizeTimestep policy (on the local interval) and "below two ticks of the integer timeline"
+       (on the raw timeline interval dt / dilation_fac), compared in floating point before integer conversion. */
+    if((dt < dt_min_policy) || !((dt / dilation_fac) / All.Timebase_interval >= 2.0))
+    {
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        pp[p].TimestepDilationFactor = old_dilation;
+#endif
+        return -1;  /* replay this particle on the host for the diagnostic and stop policy */
+#else
+        PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
+        double agrav_pm=0, agrav = pp[p].GravAccel.norm() * All.cf_a2inv;
+#ifdef PMGRID
+        agrav_pm = pp[p].GravPM.norm() * All.cf_a2inv;
+#endif
+        if(pp[p].Type == 0)
+        {
+            double aturb=0, arad=0, ahydro = cell[p].HydroAccel.norm();
+#ifdef TURB_DRIVING
+            aturb = cell[p].TurbAccel.norm();
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+            arad = cell[p].Rad_Accel.norm();
+#endif
+            PRINT_WARNING("\n Cell-ID=%llu  dt_desired=%g dt_Courant=%g dt_Accel=%g\n accel_tot=%g accel_gravTree=%g accel_gravPM=%g accel_hydro=%g accel_rad=%g accel_turb=%g Pos_xyz=(%g|%g|%g) Vel_xyz=(%g|%g|%g)\n KernelRadius=%g Density=%g InternalEnergy=%g dtInternalEnergy=%g divV=%g Pressure=%g Cs_Eff=%g vAlfven=%g f_ion=%g\n csnd_for_signalspeed=%g eps_forcesoftening=%g mass=%g type=%d condition_number=%g Nngb=%g\n NVT=%.17g/%.17g/%.17g %.17g/%.17g/%.17g %.17g/%.17g/%.17g\n",
+                          (unsigned long long) pp[p].ID, dt, dt_courant*All.cf_hubble_a, sqrt(2*All.ErrTolIntAccuracy*All.cf_atime*ForceSoftening_KernelRadius_P(p, pp) / ac)*All.cf_hubble_a,
+                          ac, agrav, agrav_pm, ahydro, arad, aturb, pp[p].Pos[0], pp[p].Pos[1], pp[p].Pos[2], pp[p].Vel[0]/All.cf_atime, pp[p].Vel[1]/All.cf_atime, pp[p].Vel[2]/All.cf_atime,
+                          pp[p].KernelRadius*All.cf_atime, cell[p].Density*All.cf_a3inv, cell[p].InternalEnergy, cell[p].DtInternalEnergy, pp[p].Particle_DivVel*All.cf_a2inv,
+                          cell[p].Pressure*All.cf_a3inv, cell[p].effective_soundspeed(), cell[p].Alfven_speed(), Get_Gas_Ionized_Fraction(p, pp, cell),
+                          csnd, ForceSoftening_KernelRadius_P(p, pp)*All.cf_atime, pp[p].Mass, pp[p].Type, cell[p].ConditionNumber, pp[p].NumNgb,
+                          cell[p].NV_T[0][0],cell[p].NV_T[0][1],cell[p].NV_T[0][2],cell[p].NV_T[1][0],cell[p].NV_T[1][1],cell[p].NV_T[1][2],cell[p].NV_T[2][0],cell[p].NV_T[2][1],cell[p].NV_T[2][2]);
+        }
+        else // if(pp[p].Type == 0)
+        {
+            PRINT_WARNING("Part-ID=%llu  dt_desired=%g dt_Accel=%g\n accel_tot=%g accel_gravTree=%g accel_gravPM=%g  mass=%g pos_xyz=(%g|%g|%g) vel_xyz=(%g|%g|%g) soft=%g type=%d\n",
+                          (unsigned long long) pp[p].ID, dt, sqrt(2*All.ErrTolIntAccuracy*All.cf_atime*ForceSoftening_KernelRadius_P(p, pp) / ac)*All.cf_hubble_a,
+                          ac, agrav, agrav_pm, pp[p].Mass, pp[p].Pos[0], pp[p].Pos[1], pp[p].Pos[2], pp[p].Vel[0], pp[p].Vel[1], pp[p].Vel[2], ForceSoftening_KernelRadius_P(p, pp), pp[p].Type);
+        }
+        fflush(stdout); fprintf(stderr, "\n @ fflush \n");
+#ifdef STOP_WHEN_BELOW_MINTIMESTEP
+        /* Replaced endrun(888) with a CONTROLLED
+         * stop request. Routing dt-floor through MPI_Abort (what
+         * endrun(non-zero) does) bypasses Kokkos / CUDA-aware-MPI
+         * cleanup and has correlated with Vista jobs stuck in SLURM CG
+         * state. find_timesteps() collects the request at its end via
+         * MPI_Allreduce; run() handles the global stop after the
+         * find_timesteps call. NO MPI here -- this is inside a
+         * per-particle loop where rank counts will differ. */
+        if(pp[p].Mass > 0) {
+            gizmo_request_controlled_stop(888,
+                "STOP_WHEN_BELOW_MINTIMESTEP: timestep < MinSizeTimestep",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+#endif
+        dt = dt_min_policy;
+#endif
+    }
+
+    double dt_timeline = dt / dilation_fac;
+    if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
+    ti_step = (integertime) (dt_timeline / All.Timebase_interval);
+    /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
+       has asked for a controlled stop still has to reach the next phase boundary to take it, and a
+       zero-length step here would instead abort hard from inside a per-particle loop. */
+    if(ti_step<=1) ti_step=2;
+
+    if(!(ti_step > 0 && ti_step < TIMEBASE))
+    {
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        pp[p].TimestepDilationFactor = old_dilation;
+#endif
+        return -1;
+#else
+        printf("\nError: A timestep of size zero was assigned on the integer timeline. Code must stop.\n"
+               "Task=%d Part-ID=%llu dt=%g dtc=%g dtv=%g dtdis=%g tibase=%g ti_step=%lld ac=%g xyz=(%g|%g|%g) tree=(%g|%g|%g)\n\n",
+               ThisTask, (unsigned long long) pp[p].ID, dt, dt_courant, dt_divv, dt_displacement,
+               All.Timebase_interval, (long long) ti_step, ac, pp[p].Pos[0], pp[p].Pos[1], pp[p].Pos[2], pp[p].GravAccel[0], pp[p].GravAccel[1], pp[p].GravAccel[2]);
+#ifdef PMGRID
+        printf("pm_force=(%g|%g|%g)\n", pp[p].GravPM[0], pp[p].GravPM[1], pp[p].GravPM[2]);
+#endif
+        fflush(stdout); endrun(818);
+        /* Soft-stop drains at the find_timesteps poll; until then, hand back a minimal
+         * in-bounds integer-timeline step (matches the non-STOP_WHEN_BELOW_MINTIMESTEP
+         * floor below) so the caller's get_timestep_bin() stays in range. This is a
+         * continuation sentinel for a dying run, NOT a recovered/physical timestep. */
+        ti_step = 2;
+#endif
+    }
+
+    return ti_step;
+}
+
+#endif /* timestep assignment */

@@ -457,37 +457,7 @@ void drift_particle(int i, integertime time1)
     using boundary conditions that you should not) */
 double Get_DtB_FaceArea_Limiter(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#ifdef HYDRO_SPH
-    (void)i; (void)pp; (void)cell;
-    return 1;
-#else
-    /* define some variables */
-    double dt_entr = get_particle_timestep_in_physical(i, pp);
-    /* check the magnitude of the predicted change in B-fields, vs. B-magnitude */
-    Vec3<double> dB = cell[i].DtB * (dt_entr / All.cf_atime); /* converts to code units of Vol_code*B_code = Vol_phys*B_phys/a */
-    double dBmag = dB.norm(), Bmag = cell[i].BPred.norm();
-    /* also make sure to check the actual pressure, since if P>>B, we will need to allow larger changes in B per timestep */
-    double P_BV_units = sqrt(2.*cell[i].Pressure*All.cf_a3inv)*pp[i].Mass/cell[i].Density / All.cf_a2inv;
-    /* the above should be in CODE Bcode*Vol_code units! */
-    double Bmag_max = DMAX(Bmag, DMIN( P_BV_units, 10.*Bmag ));
-    /* now check how accurately the cell is 'closed': the face areas are ideally zero */
-    double area_sum = fabs(cell[i].Face_Area[0])+fabs(cell[i].Face_Area[1])+fabs(cell[i].Face_Area[2]);
-    /* but this needs to be normalized to the 'expected' area given KernelRadius */
-    double area_norm = Get_Particle_Expected_Area(pp[i].KernelRadius * All.cf_atime);
-    /* ok, with that in hand, define an error tolerance based on this */
-    if(area_norm>0)
-    {
-        double area_norm_min_threshold = 0.001;
-        double area_norm_weight = 200.0;
-        if(area_sum/area_norm > area_norm_min_threshold)
-        {
-            double tol = (All.CourantFac/0.2) * DMAX( 0.01, area_norm/(area_norm_weight * area_sum) );
-            tol *= Bmag_max; /* give the limiter dimensions */
-            if(dBmag > tol) {return tol/dBmag;} /* now actually check if we exceed this */
-        }
-    }
-    return 1;
-#endif
+    return Get_DtB_FaceArea_Limiter_impl(i, get_particle_timestep_in_physical(i, pp), pp, cell);
 }
 
 

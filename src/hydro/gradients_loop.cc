@@ -1410,31 +1410,92 @@ struct mhd_cg_iter_ghost_payload {
 #endif
 };
 
+KOKKOS_INLINE_FUNCTION
+static void mhd_cg_iter_pack_one(const struct particle_data *P_d, const struct gas_cell_data *C_d,
+                                 int ngas, int index, struct mhd_cg_iter_ghost_payload &p)
+{
+    if(P_d[index].Type != 0 || index >= ngas) {
+        p = {};
+    } else {
+        p.flag_cg = C_d[index].FlagForConstrainedGradients;
+        for(int k = 0; k < 3; k++) { p.grad_B[k] = C_d[index].Gradients.B[k]; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+        p.grad_Phi = C_d[index].Gradients.Phi;
+#endif
+    }
+}
+
+KOKKOS_INLINE_FUNCTION
+static void mhd_cg_iter_unpack_one(const struct particle_data *P_d, struct gas_cell_data *C_d,
+                                   int index, const struct mhd_cg_iter_ghost_payload &p)
+{
+    if(P_d[index].Type != 0) { return; }
+    C_d[index].FlagForConstrainedGradients = p.flag_cg;
+    for(int k = 0; k < 3; k++) { C_d[index].Gradients.B[k] = p.grad_B[k]; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+    C_d[index].Gradients.Phi = p.grad_Phi;
+#endif
+}
+
 static void mhd_cg_iter_ghost_pack(int index, char *dst)
 {
     struct mhd_cg_iter_ghost_payload p;
-    if(P[index].Type != 0 || index >= N_gas) {
-        memset(&p, 0, sizeof(p));
-    } else {
-        p.flag_cg = CellP[index].FlagForConstrainedGradients;
-        for(int k = 0; k < 3; k++) { p.grad_B[k] = CellP[index].Gradients.B[k]; }
-#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-        p.grad_Phi = CellP[index].Gradients.Phi;
-#endif
-    }
+    mhd_cg_iter_pack_one(P, CellP, N_gas, index, p);
     memcpy(dst, &p, sizeof(p));
 }
 
 static void mhd_cg_iter_ghost_unpack(int index, const char *src)
 {
-    if(P[index].Type != 0) { return; }
     struct mhd_cg_iter_ghost_payload p;
     memcpy(&p, src, sizeof(p));
-    CellP[index].FlagForConstrainedGradients = p.flag_cg;
-    for(int k = 0; k < 3; k++) { CellP[index].Gradients.B[k] = p.grad_B[k]; }
-#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-    CellP[index].Gradients.Phi = p.grad_Phi;
-#endif
+    mhd_cg_iter_unpack_one(P, CellP, index, p);
+}
+
+static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    const struct gas_cell_data *C_d = CellP;
+    const int ngas = N_gas;
+    auto *dst_arr = reinterpret_cast<struct mhd_cg_iter_ghost_payload *>(d_buf);
+    try {
+        Kokkos::parallel_for("mhd_cg_iter_pack_dev", Kokkos::RangePolicy<>(0, n),
+            KOKKOS_LAMBDA(const int k) {
+                struct mhd_cg_iter_ghost_payload rec;
+                mhd_cg_iter_pack_one(P_d, C_d, ngas, d_slots[k], rec);
+                dst_arr[k] = rec;
+            });
+        Kokkos::fence();
+    } catch(...) {
+        gizmo_request_controlled_stop(90009001, "mhd_cg_iter_ghost_pack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                           const int * /*h_slots*/, int /*class_id*/)
+{
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const auto *src_arr = reinterpret_cast<const struct mhd_cg_iter_ghost_payload *>(d_buf);
+    try {
+        Kokkos::parallel_for("mhd_cg_iter_unpack_dev", Kokkos::RangePolicy<>(0, n),
+            KOKKOS_LAMBDA(const int k) {
+                mhd_cg_iter_unpack_one(P_d, C_d, d_slots[k], src_arr[k]);
+            });
+        Kokkos::fence();
+    } catch(...) {
+        gizmo_request_controlled_stop(90009001, "mhd_cg_iter_ghost_unpack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 1;
 }
 #endif /* MHD_CONSTRAINED_GRADIENT */
 
@@ -1808,9 +1869,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             static const struct ghost_compact_record mhd_cg_rec = {
                 sizeof(struct mhd_cg_iter_ghost_payload),
                 mhd_cg_iter_ghost_pack,
-                mhd_cg_iter_ghost_unpack
+                mhd_cg_iter_ghost_unpack,
+                NULL, NULL,
+                mhd_cg_iter_ghost_pack_device,
+                mhd_cg_iter_ghost_unpack_device
             };
             gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", &mhd_cg_rec);
+            P_canon = P;
+            CellP_canon = CellP;
         }
 #endif /* MHD_CONSTRAINED_GRADIENT */
     } /* end grad_iter loop */
@@ -2179,9 +2245,58 @@ void hydro_gradient_calc(void)
             GradDevPoolLease lease;
             if(staging_ok && grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
                 std::vector<int> zero_mass_gas;
-                for(int idx = 0; idx < n_active_list; idx++) {
-                    const int i = ActiveParticleList[idx];
-                    if(P[i].Type == 0 && !(P[i].Mass > 0)) { zero_mass_gas.push_back(i); }
+                bool zm_done_gpu = false;
+                if(in_place && n_active_list > 0) {
+                    int *d_act = (int *) gizmo_gpu_alloc_device((size_t)n_active_list * sizeof(int), "grad_zm_act");
+                    int *d_zm  = d_act ? (int *) gizmo_gpu_alloc_device((size_t)n_active_list * sizeof(int), "grad_zm_out") : nullptr;
+                    int *d_cnt = d_zm  ? (int *) gizmo_gpu_alloc_device(sizeof(int), "grad_zm_cnt") : nullptr;
+                    if(d_cnt) {
+                        const Kokkos::DefaultExecutionSpace exec;
+                        using UmDevInt   = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        try {
+                            Kokkos::deep_copy(exec, UmDevInt(d_act, (size_t)n_active_list), UmHostCInt(ActiveParticleList.data(), (size_t)n_active_list));
+                            Kokkos::deep_copy(exec, UmDevInt(d_cnt, 1), 0);
+                            const struct particle_data *kp = P;
+                            Kokkos::parallel_for("grad_zero_mass_scan", Kokkos::RangePolicy<>(exec, 0, n_active_list), KOKKOS_LAMBDA(const int idx) {
+                                const int i = d_act[idx];
+                                if(kp[i].Type == 0 && !(kp[i].Mass > 0)) {
+                                    const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
+                                    d_zm[pos] = i;
+                                }
+                            });
+                            int zm_cnt = 0;
+                            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_cnt(&zm_cnt);
+                            Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_cnt_v(d_cnt);
+                            Kokkos::deep_copy(exec, h_cnt, d_cnt_v);
+                            exec.fence("grad_zero_mass_cnt");
+                            if(zm_cnt > 0) {
+                                zero_mass_gas.resize((size_t)zm_cnt);
+                                Kokkos::deep_copy(exec,
+                                                  Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(zero_mass_gas.data(), (size_t)zm_cnt),
+                                                  Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_zm, (size_t)zm_cnt));
+                                exec.fence("grad_zero_mass_d2h");
+                            }
+                            zm_done_gpu = true;
+                        } catch(const std::exception &) {
+                            try { exec.fence("grad_zero_mass_err"); }
+                            catch(const std::exception &) {}
+                            zero_mass_gas.clear();
+                            zm_done_gpu = false;
+                        }
+                        gizmo_gpu_free_device(d_cnt);
+                        gizmo_gpu_free_device(d_zm);
+                        gizmo_gpu_free_device(d_act);
+                    } else {
+                        if(d_zm)  { gizmo_gpu_free_device(d_zm); }
+                        if(d_act) { gizmo_gpu_free_device(d_act); }
+                    }
+                }
+                if(!zm_done_gpu) {
+                    for(int idx = 0; idx < n_active_list; idx++) {
+                        const int i = ActiveParticleList[idx];
+                        if(P[i].Type == 0 && !(P[i].Mass > 0)) { zero_mass_gas.push_back(i); }
+                    }
                 }
                 hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
                 double t1 = my_second();

@@ -105,6 +105,7 @@ struct GxDeviceTreeView {
     int                  node_capacity;
     int                  foreign_base;
     int                  pseudo_start;
+    int                  n_topleaves = 0;
 
     /* WIDEN-ON-OPEN (landing 4).  A device walk cannot take a lock, so it cannot
      * drift a node it reaches.  Instead it widens the node's own opening bound by

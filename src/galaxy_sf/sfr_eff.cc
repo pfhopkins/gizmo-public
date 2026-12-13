@@ -721,15 +721,27 @@ void star_formation_parent_routine(void)
         return res;
     };
 
+    int *gpu_sf_cands = NULL;
+    int gpu_sf_ncands = 0;
+    const int *sf_list_data = ActiveParticleList.data();
+    size_t sf_list_size = ActiveParticleList.size();
+#if !defined(GALSF_SUBGRID_WINDS)
+    if(gizmo_gpu_sfr_filter_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), &gpu_sf_cands, &gpu_sf_ncands))
+    {
+        sf_list_data = gpu_sf_cands;
+        sf_list_size = (size_t) gpu_sf_ncands;
+    }
+#endif
+
 #if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)
-    const long n_act_sf = (long) ActiveParticleList.size();
+    const long n_act_sf = (long) sf_list_size;
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_sf))
     {
         struct SfCandidate { long order; int i; int n_gen; double mass_of_star; };
         std::vector<SfCandidate> cands;
         int cand_oom = 0;
         const int sf_chunk = gizmo_omp_particle_chunk(n_act_sf);
-        const int *act_data = ActiveParticleList.data();
+        const int *act_data = sf_list_data;
 
         #pragma omp parallel
         {
@@ -789,10 +801,10 @@ void star_formation_parent_routine(void)
 #endif
     {
         double sm_carry = 0.0;
-        const size_t n_act_ser = ActiveParticleList.size();
+        const size_t n_act_ser = sf_list_size;
         for(size_t k_ser = 0; k_ser < n_act_ser; k_ser++)
         {
-            const int i = ActiveParticleList[k_ser];
+            const int i = sf_list_data[k_ser];
             if((P[i].Type == 0) && (P[i].Mass > 0))
             {
                 const SfEvalResult res = evaluate_sf_particle(i, sm_carry);
@@ -829,6 +841,7 @@ void star_formation_parent_routine(void)
             }
         }
     }
+    free(gpu_sf_cands);
     
     
     

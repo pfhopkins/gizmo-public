@@ -288,18 +288,59 @@ void rt_get_sigma(void)
 
 /* Unified rt_update_chemistry: single-freq and multi-freq paths are both handled
  * by rt_update_chemistry_for_particle(). GPU path uses gather-dispatch-scatter;
- * CPU path uses compact arrays with OpenMP. */
+ * discrete-HBM path works in place through the active particle indices. */
 void rt_update_chemistry(void)
 {
+    const int n_active = (int) ActiveParticleList.size();
+    const size_t index_bytes = (size_t) n_active * sizeof(int);
+    const bool in_place = gpu_domain_takes(n_active);
+    bool in_place_done = false;
+    if(in_place && gizmo_device_has_room(index_bytes, 0.5))
+    {
+        int *indices = static_cast<int *>(gizmo_gpu_alloc_device(index_bytes, "rt_chem_active_indices"));
+        if(indices)
+        {
+            if(gizmo_gpu_copy_to_device_staged(indices, ActiveParticleList.data(), index_bytes))
+            {
+                particle_data *pp = P;
+                gas_cell_data *cell = CellP;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    gizmo_gpu_kernel_launch("rt_chem_in_place", n_active, KOKKOS_LAMBDA(int j) {
+                        rt_update_chemistry_for_particle(indices[j], pp, cell);
+                    });
+                    in_place_done = true;
+                } catch(...) {
+                    try {Kokkos::fence("rt_chem_in_place_recover");}
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7719, "RT chemistry recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7719, "in-place RT chemistry failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_gpu_free_device(indices);
+                    return;
+                }
+                gizmo_gpu_free_device(indices);
+                if(in_place_done) {return;}
+            }
+            gizmo_gpu_free_device(indices);
+        }
+    }
+
     /* Build index of active gas particles */
     int N_active = 0;
     for(int i : ActiveParticleList) {if(P[i].Type == 0) N_active++;}
     int *chem_indices = (int *) malloc(N_active * sizeof(int));
+    if(N_active > 0 && !chem_indices)
+    {
+        for(int i : ActiveParticleList) {rt_update_chemistry_for_particle(i, P, CellP);}
+        return;
+    }
     {int j = 0; for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices[j++] = i;}}
 
-    if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))
+    if(!in_place_done && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))
     {
-        GIZMO_GPU_ENSURE_ALL_FRESH(); /* device RT chemistry kernel reads All mirrors; tiny-N CPU path reads host All directly */
         /* Gather into compact SharedSpace arrays */
         int batch_n = N_active;
         const size_t chem_stage_bytes = (size_t) batch_n * (sizeof(struct particle_data)
@@ -326,22 +367,39 @@ void rt_update_chemistry(void)
         }
 
         /* Dispatch batch to GPU */
+        bool compact_ok = (batch_n > 0);
+        if(batch_n > 0)
         {
             struct particle_data *kp = compact_P;
             struct gas_cell_data *kc = compact_Cell;
-            gizmo_gpu_kernel_launch("rt_chem_loop", batch_n, KOKKOS_LAMBDA(int j) {
-                rt_update_chemistry_for_particle(j, kp, kc);
-            });
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH(); /* device RT chemistry kernel reads All mirrors; tiny-N CPU path reads host All directly */
+                gizmo_gpu_kernel_launch("rt_chem_loop", batch_n, KOKKOS_LAMBDA(int j) {
+                    rt_update_chemistry_for_particle(j, kp, kc);
+                });
+            } catch(...) {
+                compact_ok = false;
+                try {Kokkos::fence("rt_chem_loop_recover");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7719, "RT chemistry compact recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7719, "compact RT chemistry kernel failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
         }
 
         /* Scatter batch back */
-        for(int j = 0; j < batch_n; j++)
+        if(compact_ok)
         {
-            int ii = chem_indices[j];
-            CellP[ii] = compact_Cell[j];
-            P[ii]     = compact_P[j];
+            for(int j = 0; j < batch_n; j++)
+            {
+                int ii = chem_indices[j];
+                CellP[ii] = compact_Cell[j];
+                P[ii]     = compact_P[j];
+            }
+            gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
         }
-        gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
 
         if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
         if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}

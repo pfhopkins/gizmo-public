@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <memory>
 #include <vector>
 #include <stdio.h>
 #include <stdlib.h>
@@ -325,7 +326,8 @@ static void pm_periodic_eval_tidal_from_smth_spectrum(int comp_begin, int comp_e
                                                       int *localfield_count,
                                                       int *localfield_offset,
                                                       int *localfield_recv,
-                                                      fftw_real *localfield_data)
+                                                      fftw_real *localfield_data,
+                                                      const GpuPmMesh *gpu_mesh = NULL)
 {
   MPI_Status status;
   const double kprefac = (2.0 * M_PI) * (2.0 * M_PI) / (All.BoxSize * All.BoxSize);
@@ -416,6 +418,11 @@ static void pm_periodic_eval_tidal_from_smth_spectrum(int comp_begin, int comp_e
             }
         }
 
+      if(gpu_mesh)
+        {
+          gpu_pm_mesh_readout(gpu_mesh, localfield_data, 1, 3 + cur_comp, fac_tidal);
+          continue;
+        }
       /* particle i's eight cells are entries 8i..8i+7 (cell list above), so every particle reads out independently */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(tidal_threaded)
@@ -556,7 +563,7 @@ void pm_init_periodic(void)
  *  workspace for the parallel FFT, and as buffer for the communication
  *  algorithm used in the force computation.
  */
-void pm_init_periodic_allocate(void)
+static void pm_init_periodic_allocate_impl(bool particle_list)
 {
   double bytes_tot = 0;
   size_t bytes;
@@ -570,12 +577,12 @@ void pm_init_periodic_allocate(void)
    * -- avoids 4 extra collectives in the PM path; can be split later under code-uniquification. */
   {
     size_t b_forcegrid  = maxfftsize * sizeof(d_fftw_real);
-    size_t b_part       = (size_t) 8 * NumPart * sizeof(struct part_slab_data);
-    size_t b_sortindex  = (size_t) 8 * NumPart * sizeof(int);
+    size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
+    size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
     size_t pm_arena_need = gizmo_mymalloc_rounded_size(b_forcegrid)
-                         + gizmo_mymalloc_rounded_size(b_part)
-                         + gizmo_mymalloc_rounded_size(b_sortindex);
-    int    pm_arena_blocks = 3;
+                         + (particle_list ? gizmo_mymalloc_rounded_size(b_part)
+                                          + gizmo_mymalloc_rounded_size(b_sortindex) : 0);
+    int    pm_arena_blocks = particle_list ? 3 : 1;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     size_t b_tidal      = maxfftsize * sizeof(d_fftw_real);
     pm_arena_need      += gizmo_mymalloc_rounded_size(b_tidal);
@@ -606,11 +613,16 @@ void pm_init_periodic_allocate(void)
   forcegrid = (fftw_real *) mymalloc("forcegrid", bytes = maxfftsize * sizeof(d_fftw_real));
   bytes_tot += bytes;
 
-  part = (struct part_slab_data *) mymalloc("part", bytes = 8 * NumPart * sizeof(struct part_slab_data));
-  bytes_tot += bytes;
+  part = NULL;
+  part_sortindex = NULL;
+  if(particle_list)
+    {
+      part = (struct part_slab_data *) mymalloc("part", bytes = 8 * NumPart * sizeof(struct part_slab_data));
+      bytes_tot += bytes;
 
-  part_sortindex = (int *) mymalloc("part_sortindex", bytes = 8 * NumPart * sizeof(int));
-  bytes_tot += bytes;
+      part_sortindex = (int *) mymalloc("part_sortindex", bytes = 8 * NumPart * sizeof(int));
+      bytes_tot += bytes;
+    }
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   tidal_workspace = (fftw_real *) mymalloc("tidal_workspace", bytes = maxfftsize * sizeof(d_fftw_real));
@@ -633,6 +645,8 @@ void pm_init_periodic_allocate(void)
 }
 
 
+void pm_init_periodic_allocate(void) {pm_init_periodic_allocate_impl(true);}
+
 
 /*! This routine frees the space allocated for the parallel FFT algorithm.
  */
@@ -642,8 +656,8 @@ void pm_init_periodic_free(void)
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   myfree(tidal_workspace);
 #endif
-  myfree(part_sortindex);
-  myfree(part);
+  if(part_sortindex) {myfree(part_sortindex);}
+  if(part) {myfree(part);}
   myfree(forcegrid);
 }
 
@@ -704,7 +718,11 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
   const double fac_pot = All.G / (M_PI * All.BoxSize);	/* to get potential */
   fac = fac_pot * (1 / (2 * All.BoxSize / PMGRID));	/* for finite differencing */
 
-  pm_init_periodic_allocate();
+  std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> gpu_mesh(NULL, gpu_pm_mesh_release);
+#ifndef DM_SCALARFIELD_SCREENING
+  if(mode == 0) {gpu_mesh.reset(gpu_pm_mesh_prepare(PMGRID, -1, to_slab_fac, 1));}
+#endif
+  pm_init_periodic_allocate_impl(!gpu_mesh);
 
 #ifdef DM_SCALARFIELD_SCREENING
   for(phase = 0; phase < 2; phase++)
@@ -714,7 +732,8 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
       /* determine the cells each particles accesses */
       /* the force pass puts every particle on the grid, so its cell list builds on all threads (identical list) */
 #ifndef DM_SCALARFIELD_SCREENING
-      if(mode == 0) {num_on_grid = pm_periodic_build_cell_list_all();} else
+      if(gpu_mesh) {num_on_grid = 0;}
+      else if(mode == 0) {num_on_grid = pm_periodic_build_cell_list_all();} else
 #endif
       {
       for(i = 0, num_on_grid = 0; i < NumPart; i++)
@@ -782,10 +801,10 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
          but num_field_points will generally be much smaller */
 
       /* bring the part-field into the order of the accessed cells. This allow the removal of duplicates */
-      mysort_pmperiodic(part_sortindex, num_on_grid, sizeof(int), pm_periodic_compare_sortindex);
+      if(!gpu_mesh) {mysort_pmperiodic(part_sortindex, num_on_grid, sizeof(int), pm_periodic_compare_sortindex);}
 
       /* determine the number of unique field points */
-      num_field_points = pm_periodic_count_field_points(num_on_grid);
+      num_field_points = gpu_mesh ? gpu_pm_mesh_count(gpu_mesh.get()) : pm_periodic_count_field_points(num_on_grid);
 
       /* allocate the local field */
       localfield_globalindex =
@@ -803,7 +822,12 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 
       /* establish the cross link between the part[] array and the local list of
          mesh points. Also, count on which CPU how many of the needed field points are stored */
-      num_field_points = pm_periodic_link_field_points(num_on_grid, localfield_globalindex, localfield_first, localfield_count);
+      if(gpu_mesh)
+        {
+          gpu_pm_mesh_export(gpu_mesh.get(), localfield_globalindex, sizeof(*localfield_globalindex),
+                             localfield_d_data, slab_to_task, localfield_first, localfield_count);
+        }
+      else {num_field_points = pm_periodic_link_field_points(num_on_grid, localfield_globalindex, localfield_first, localfield_count);}
 
       for(i = 1, localfield_offset[0] = 0; i < NTask; i++)
 	localfield_offset[i] = localfield_offset[i - 1] + localfield_count[i - 1];
@@ -818,7 +842,8 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 
       /* every particle is on the grid: bin all of them on all threads (atomic per-cell sums) */
 #ifndef DM_SCALARFIELD_SCREENING
-      if(mode == 0) {pm_periodic_cic_bin_all(localfield_d_data, num_field_points);} else
+      if(gpu_mesh) {/* density was deposited during mesh preparation */}
+      else if(mode == 0) {pm_periodic_cic_bin_all(localfield_d_data, num_field_points);} else
 #endif
       {
       for(i = 0; i < num_field_points; i++)
@@ -1047,40 +1072,47 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 
 	  /* read out the potential values, which all have been assembled in localfield_data */
 
-	  double pot;
-
-	  for(i = 0, j = 0; i < NumPart; i++)
-	    {
-	      while(j < num_on_grid && (part[j].partindex >> 3) != i)
-              j++;
-
-            /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
-            /* make sure that particles are properly box-wrapped */
-            for(xx = 0; xx < 3; xx++)
+          if(gpu_mesh)
             {
-                pp[xx] = P[i].Pos[xx];
-                pp[xx] = WRAP_POSITION_UNIFORM_BOX(pp[xx]);
+              gpu_pm_mesh_readout(gpu_mesh.get(), localfield_data, 1, -1, fac, 2 * All.BoxSize / PMGRID);
             }
-            slab_x = (int) (to_slab_fac * pp[0]);
-            slab_y = (int) (to_slab_fac * pp[1]);
-            slab_z = (int) (to_slab_fac * pp[2]);
-            dx = to_slab_fac * pp[0] - slab_x;
-            dy = to_slab_fac * pp[1] - slab_y;
-            dz = to_slab_fac * pp[2] - slab_z;
+          else
+            {
+          double pot;
 
-            pot =
-            +localfield_data[part[j + 0].localindex] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
-            + localfield_data[part[j + 1].localindex] * (1.0 - dx) * (1.0 - dy) * dz
-            + localfield_data[part[j + 2].localindex] * (1.0 - dx) * dy * (1.0 - dz)
-            + localfield_data[part[j + 3].localindex] * (1.0 - dx) * dy * dz
-            + localfield_data[part[j + 4].localindex] * (dx) * (1.0 - dy) * (1.0 - dz)
-            + localfield_data[part[j + 5].localindex] * (dx) * (1.0 - dy) * dz
-            + localfield_data[part[j + 6].localindex] * (dx) * dy * (1.0 - dz)
-            + localfield_data[part[j + 7].localindex] * (dx) * dy * dz;
+          for(i = 0, j = 0; i < NumPart; i++)
+            {
+              while(j < num_on_grid && (part[j].partindex >> 3) != i)
+                  j++;
 
-	      P[i].PM_Potential += pot * fac * (2 * All.BoxSize / PMGRID);
-	      /* compensate the finite differencing factor */ ;
-	    }
+                /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
+                /* make sure that particles are properly box-wrapped */
+                for(xx = 0; xx < 3; xx++)
+                {
+                    pp[xx] = P[i].Pos[xx];
+                    pp[xx] = WRAP_POSITION_UNIFORM_BOX(pp[xx]);
+                }
+                slab_x = (int) (to_slab_fac * pp[0]);
+                slab_y = (int) (to_slab_fac * pp[1]);
+                slab_z = (int) (to_slab_fac * pp[2]);
+                dx = to_slab_fac * pp[0] - slab_x;
+                dy = to_slab_fac * pp[1] - slab_y;
+                dz = to_slab_fac * pp[2] - slab_z;
+
+                pot =
+                +localfield_data[part[j + 0].localindex] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
+                + localfield_data[part[j + 1].localindex] * (1.0 - dx) * (1.0 - dy) * dz
+                + localfield_data[part[j + 2].localindex] * (1.0 - dx) * dy * (1.0 - dz)
+                + localfield_data[part[j + 3].localindex] * (1.0 - dx) * dy * dz
+                + localfield_data[part[j + 4].localindex] * (dx) * (1.0 - dy) * (1.0 - dz)
+                + localfield_data[part[j + 5].localindex] * (dx) * (1.0 - dy) * dz
+                + localfield_data[part[j + 6].localindex] * (dx) * dy * (1.0 - dz)
+                + localfield_data[part[j + 7].localindex] * (dx) * dy * dz;
+
+              P[i].PM_Potential += pot * fac * (2 * All.BoxSize / PMGRID);
+              /* compensate the finite differencing factor */ ;
+            }
+            }
 
 #endif
 
@@ -1218,7 +1250,8 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 
 	      /* every particle is on the grid in the force pass, so each reads out its own eight cells, on all threads */
 #ifndef DM_SCALARFIELD_SCREENING
-	      if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
+	      if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), localfield_data, 1, dim);}
+              else if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
 	        {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -1273,7 +1306,7 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 	      PRINT_STATUS("Starting periodic PM-Tidaltensor (fused with force) calculation.");
 	      pm_periodic_eval_tidal_from_smth_spectrum(0, 5, (const fftw_complex *) tidal_workspace, fac_pot,
 	                                                localfield_globalindex, localfield_count,
-	                                                localfield_offset, localfield_recv, localfield_data);
+	                                                localfield_offset, localfield_recv, localfield_data, gpu_mesh.get());
 	      PRINT_STATUS(" ..done PM-Tidaltensor (fused).");
 	    }
 #endif

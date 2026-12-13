@@ -778,6 +778,10 @@ void restart(int modus)
         if(ThisTask == 0) {printf("Doing an extra domain decomposition because a restart file could not supply its domain layout\n"); fflush(stdout);}
         domain_Decomposition(0, 0, 0, 0);
       }
+    else if(modus != 0)
+      {
+        gpu_particles_arena_prefetch_to_device();
+      }
   }
 }
 

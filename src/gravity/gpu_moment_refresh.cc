@@ -179,6 +179,8 @@ struct precomputed_t {
  * (gpu_moment_refresh_release).  Removes per-refresh allocator churn. */
 static precomputed_t pre_persist_ = {};
 static int           pre_cap_     = 0;   /* current capacity in particles */
+static int           pre_valid_npart_ = 0;
+static int           pre_valid_flag_  = 0;
 static void precompute_free_(precomputed_t& pre);   /* defined just below */
 
 /* Grow the persistent source-input pool to hold at least N particles (no shrink).
@@ -875,8 +877,12 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {printf("gpu_moment_refresh: SoA null\n"); return 1;}
 
-    if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
+    if(precompute_ensure_(N) != 0) {pre_valid_flag_ = 0; pre_valid_npart_ = 0; return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
+    pre_valid_flag_ = 0;
+    pre_valid_npart_ = 0;
     precompute_fill_(N);
+    pre_valid_npart_ = N;
+    pre_valid_flag_ = 1;
     /* Father[] is allocated in GIZMO_KOKKOS_SHARED_SPACE by gpu_father_alloc() and freshly
      * populated on device by topo_father_main / leaf_chain_fathers.  Read it directly only when
      * gpu_father_is_shared_ptr(Father) confirms it is that SharedSpace block (excluding host
@@ -1160,10 +1166,39 @@ extern "C" void gpu_moment_refresh_release(void)
 {
     precompute_free_(pre_persist_);
     pre_cap_ = 0;
+    pre_valid_npart_ = 0;
+    pre_valid_flag_ = 0;
     if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
     fmirror_cap_ = 0;
     mr_rawpool_free_();
     raw_cap_ = 0;
+}
+
+extern "C" struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_precomputed_view(void)
+{
+    struct gpu_moment_refresh_precomputed_view_t v = {};
+    if(!pre_valid_flag_) {return v;}
+    v.npart = pre_valid_npart_;
+    v.valid = 1;
+#ifdef RT_USE_GRAVTREE
+    v.src_lum = pre_persist_.src_lum;
+    if(v.npart > 0 && !v.src_lum) {v.valid = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+    v.src_lum_G0  = pre_persist_.src_lum_G0;
+    v.src_lum_ion = pre_persist_.src_lum_ion;
+    if(v.npart > 0 && (!v.src_lum_G0 || !v.src_lum_ion)) {v.valid = 0;}
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    v.bh_lum   = pre_persist_.bh_lum;
+    v.bh_angle = pre_persist_.bh_angle;
+    if(v.npart > 0 && (!v.bh_lum || !v.bh_angle)) {v.valid = 0;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    v.cr_inject = pre_persist_.cr_inject;
+    if(v.npart > 0 && !v.cr_inject) {v.valid = 0;}
+#endif
+    return v;
 }
 
 /* =================================================================== */

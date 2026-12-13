@@ -455,6 +455,7 @@ struct DensitySpec {
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics -> threaded eval bit-identical */
     static constexpr int  modeb_omp_work_per_active          = 4;      /* one-way gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
     static constexpr bool modeb_envelope_iter_cache          = true;   /* one-way KernelRadiusOnly read-only pair kernel: monotone superset cache valid across Newton-Raphson iterations */
+    static constexpr bool independent_local_epochs = true;   /* fixed pair inputs, per-slot bisection, and idempotent AGS defaults */
 
     /* Search policy: legacy density CSR builder uses NGB_SEARCH_ONEWAY
      * with j-bitmask = 1 (gas only) per density_gpu.cc:256. Pair predicate
@@ -516,17 +517,17 @@ struct DensitySpec {
      * consumes it for final P[]/CellP[] work. Host-only — std::vector OK. */
     struct Aux {
         /* Converged AccumData per active, copied at the post-iter-loop
-         * apply_active_writeback (FINAL-only). */
+         * apply_active_writeback (FINAL-only) when host finalize is needed. */
         std::vector<AccumData> per_active_final_accum;
-        /* Converged radius per active, copied in after_iter at the
-         * Converged return paths. Needed by density_finalize_post_runner
-         * to write P[i].KernelRadius; the runner does not surface
-         * radii_uvm to the caller, and after_iter can be invoked more than
-         * once per active so a converged value written there would not be
-         * single-valued. */
+        /* Converged radius per active, copied in apply_active_writeback_iterative
+         * when host finalize is needed. */
         std::vector<double>    per_active_final_h;
         /* Converged NV_T inverse + ConditionNumber + FaceClosureError cached from after_iter_body. */
         std::vector<DensityNvtCache> per_active_final_nvt;
+        int num_active_total         = 0;
+        int all_finalized_on_device  = 0;
+        int device_finalize_failed   = 0;
+        int host_buffers_ready       = 0;
     };
 
     /* J-side write invariant. */
@@ -535,11 +536,26 @@ struct DensitySpec {
         "write is added, register a ghost_writeback op explicitly");
 
     /* ====================================================================
-     * Host hooks. Bodies in hydro/density_loop.cc.
+     * Host & device hooks. Bodies in hydro/density_loop.cc.
      * ==================================================================== */
     static bool        is_active(int particle_index) { return density_isactive(particle_index) != 0; }
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
+    KOKKOS_INLINE_FUNCTION
+    static double      search_radius_device(const DeviceContext& ctx, int /*active_slot*/, int i, const CallScalars& /*cs*/) {
+        return (double)ctx.P[i].KernelRadius;
+    }
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
+
+    static bool prepare_host_writeback(const neighbor_loop_args& args, int num_active);
+    static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static int  apply_active_writeback_iterative_device(const neighbor_loop_args& args,
+                                                        const DeviceContext& ctx,
+                                                        const int *d_index,
+                                                        const AccumData *d_accum,
+                                                        const double *d_radius,
+                                                        const IterScratch *d_scratch,
+                                                        const int *d_still_iterating,
+                                                        int n_all);
 
     static void apply_active_writeback(const neighbor_loop_args& args,
                                        int active_slot, int i,

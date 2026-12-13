@@ -55,6 +55,21 @@ const int *gpu_topology_build_topleaf_count(void);   /* [NTopleaves]     */
 const int *gpu_topology_build_particle_topleaf(void);
 /* Zero-copy host pointer to particle_topleaf[0..npart) on CPU-only Kokkos builds; NULL on GPU builds. */
 const int *gpu_topology_build_particle_topleaf_host_ptr(int npart);
+/* Returns npart if the most recent full-tree (mp==NULL) GPU build populated particle_topleaf[0..npart)
+ * and BFS topology cleanly; returns -1 otherwise (subset builds, stale/failed builds). */
+int gpu_topology_build_particle_topleaf_full_npart(void);
+/* Returns 1 if the most recent GPU build used a subset slot->particle map (mp != NULL). */
+int gpu_topology_build_slot_map_active(void);
+
+/* One record per multi-particle tree leaf (TREE_LEAF_BUCKET_SIZE > 1), emitted by
+ * gpu_topology_emit_bfs() and kept alive through let_run_exchange() until released by
+ * gpu_topology_build_release_leaf_chain() or gpu_topology_build_release(). */
+struct LeafChainRecord {
+    int range_first;   /* first member, as an index into the build's sorted order */
+    int count;         /* members, always >= 2 */
+    int parent_abs;    /* the node they hang from, as an absolute tree index */
+    int successor;     /* where the walk goes after this leaf; filled in after threading */
+};
 
 /* BFS topology emission: take the Morton-sorted-per-topleaf
  * data laid out by gpu_topology_build_data_path and emit internal-node
@@ -146,6 +161,11 @@ int gpu_leaf_chain_assign_fathers(void);
 int gpu_leaf_chain_materialize(void);
 /* Returns 1 if the most recently completed GPU tree build emitted any multi-particle leaf records. */
 int gpu_topology_build_had_multi_particle_leaves(void);
+/* Read-only accessor for the retained multi-particle leaf chain records (full-tree builds with
+ * TREE_LEAF_BUCKET_SIZE > 1 only; returns NULL and *count_out = 0 otherwise). */
+const struct LeafChainRecord *gpu_topology_build_leaf_chain(int *count_out, int *sorted_npart_out);
+/* Release the retained multi-particle leaf chain records once let_run_exchange() finishes. Idempotent. */
+void gpu_topology_build_release_leaf_chain(void);
 
 void gpu_topology_build_release(void);
 

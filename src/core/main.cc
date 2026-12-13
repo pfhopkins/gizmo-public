@@ -91,7 +91,8 @@ int main(int argc, char **argv)
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_register_settings();  /* before Kokkos init, which asks a tool once whether it needs fences */
 #endif
-  gizmo_kokkos_initialize(argc, argv);  /* must come after MPI_Init; sets up CUDA device and thread pool */
+  gizmo_kokkos_initialize(argc, argv);  /* must come after MPI_Init; sets up CUDA/HIP device and thread pool */
+  gizmo_init_gpu_topology();            /* collective on GizmoNodeComm: detect ranks sharing one physical GPU/GCD */
   gizmo_kokkos_mem_register();  /* observe Kokkos allocations from here on (after Kokkos init, before GIZMO allocations) */
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_register();  /* time kernels, fences and OpenMP regions for cpu.txt from here on */

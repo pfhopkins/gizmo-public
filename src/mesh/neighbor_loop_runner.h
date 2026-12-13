@@ -933,6 +933,84 @@ struct nlr_spec_has_device_writeback<
 template <typename Spec>
 constexpr bool nlr_spec_has_device_writeback_v = nlr_spec_has_device_writeback<Spec>::value;
 
+/* Optional Spec device-direct iterative writeback hook for Mode D:
+ *
+ *   static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);
+ *   static int  apply_active_writeback_iterative_device(
+ *                   const neighbor_loop_args& args,
+ *                   const DeviceContext& ctx,
+ *                   const int *d_index,
+ *                   const AccumData *d_accum,
+ *                   const double *d_radius,
+ *                   const IterScratch *d_scratch,
+ *                   const int *d_still_iterating,
+ *                   int n_all);
+ *
+ * When supplied and enabled in nlr_mode_d_iteration_end() with in-place device-readable
+ * particle storage, finalized slots (d_still_iterating == nullptr || d_still_iterating[s] == 0)
+ * are written directly into canonical HBM particle/cell storage on device with zero D2H of
+ * accum/radius/scratch. Return codes:
+ *   > 0 : converged slots finalized on device (caller marks them written back and skips their D2H);
+ *     0 : declined before modifying particle state (caller falls back to standard D2H + host writeback);
+ *   < 0 : fatal finalize failure after device launch (controlled stop already requested). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_device_iterative_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_device_iterative_writeback<
+    Spec,
+    std::void_t<
+        decltype(Spec::device_iterative_writeback_enabled(
+            std::declval<const neighbor_loop_args&>(), 0)),
+        decltype(Spec::apply_active_writeback_iterative_device(
+            std::declval<const neighbor_loop_args&>(),
+            std::declval<const typename Spec::DeviceContext&>(),
+            std::declval<const int *>(),
+            std::declval<const typename Spec::AccumData *>(),
+            std::declval<const double *>(),
+            std::declval<const typename Spec::IterScratch *>(),
+            std::declval<const int *>(),
+            0))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_device_iterative_writeback_v =
+    nlr_spec_has_device_iterative_writeback<Spec>::value;
+
+/* Optional device-callable search_radius hook for Mode D:
+ *   KOKKOS_INLINE_FUNCTION static double search_radius_device(
+ *       const DeviceContext& ctx, int active_slot, int i, const CallScalars& cs);
+ * When present on a device-iterating Spec with in-place device-readable particle storage,
+ * NlrIterDriver skips the host search_radius pass and nlr_mode_d_iteration_begin seeds
+ * L.iter_slot_radius directly on the GPU. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_search_radius_device : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_search_radius_device<
+    Spec,
+    std::void_t<decltype(Spec::search_radius_device(
+        std::declval<const typename Spec::DeviceContext&>(),
+        0, 0,
+        std::declval<const typename Spec::CallScalars&>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_search_radius_device_v =
+    nlr_spec_has_search_radius_device<Spec>::value;
+
+/* Optional host writeback preparation hook invoked once on the host thread before any
+ * parallel apply_active_writeback[_iterative] loop, allowing Specs that normally finalize
+ * directly on device to lazily allocate host Aux buffers only when host writeback runs.
+ * Returns bool (true if host writeback buffers are ready, false on OOM with controlled stop). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_prepare_host_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_prepare_host_writeback<
+    Spec,
+    std::void_t<decltype(static_cast<bool>(Spec::prepare_host_writeback(
+        std::declval<const neighbor_loop_args&>(), 0)))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_prepare_host_writeback_v =
+    nlr_spec_has_prepare_host_writeback<Spec>::value;
+
 /* Optional Spec::after_iter_host_parallel_safe: Spec::after_iter writes nothing
  * outside this active's own per-active scratch / radius / slot / particle i fields
  * and performs no cross-active reads/writes. When true, the host-side iterative
@@ -2040,6 +2118,7 @@ struct NlrIterDriver {
     bool                              arena_acquired       = false;
     bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
     bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
+    bool                              host_radii_seeded    = true;      /* false when Mode D will seed L.iter_slot_radius directly on device */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
@@ -2062,7 +2141,8 @@ struct NlrIterDriver {
      * Definition in mesh/neighbor_loop_runner.cc. */
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
                            const typename Spec::CallScalars& s,
-                           bool device_radii_active = true);
+                           bool device_radii_active = true,
+                           bool skip_host_radii_seed = false);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */

@@ -36,6 +36,8 @@
 #include <limits.h>
 #include <string.h>
 #include <math.h>
+#include <memory>
+#include <vector>
 
 #include <Kokkos_Core.hpp>
 
@@ -700,16 +702,212 @@ finish_mpi:
  * The bands are maxima, so the result does not depend on the order the lanes run in; the changed-node list is a
  * set, and every reader of it (the pack, the exchange, the apply) is order-independent.
  * ========================================================================= */
+namespace {
+
+using DeviceBuffer = std::unique_ptr<void, decltype(&gizmo_gpu_free_device)>;
+
+/* Rank-local scratch failures may fall back. Drain the default execution space
+ * before unwinding allocations that a submitted kernel could still reference. */
+void scan_recover(const char *site)
+{
+    try {Kokkos::fence(site);}
+    catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009001, site, __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+/* Take a snapshot of the active index list for a rank-local device pass. Callers
+ * preflight the combined index and output allocation, and synchronize before releasing it. */
+DeviceBuffer scan_active_indices(int count, const char *label)
+{
+    const size_t bytes = (size_t) count * sizeof(int);
+    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gizmo_gpu_free_device);
+    if(active && !gizmo_gpu_copy_to_device_staged(active.get(), ActiveParticleList.data(), bytes)) {active.reset();}
+    return active;
+}
+
+KOKKOS_INLINE_FUNCTION GpuHmaxParticle hmax_particle(int i, const particle_data *pp, double max_kernel_radius)
+{
+    if(!(pp[i].Mass > 0)) {return {0., 0., 0., -1, 0};}
+    const int type = pp[i].Type;
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+    const int scalar_eligible = 1;
+    const double radius = type == 0 ? pp[i].KernelRadius : pp[i].AGS_KernelRadius;
+#else
+    const int scalar_eligible = type == 0;
+    const double radius = type == 0 ? pp[i].KernelRadius : 0.;
+#endif
+    return {force_hmax_per_type_radius(pp[i], max_kernel_radius),
+            scalar_eligible ? DMIN(radius, max_kernel_radius) : 0.,
+            particle_radius_growth_rate(i, pp), type,
+            particle_radius_drifts_with_divergence_P(i, pp)};
+}
+
+} // namespace
+
+#define GIZMO_TIMESTEP_ASSIGN_DEVICE
+#include "../core/timestep_functions.h"
+#undef GIZMO_TIMESTEP_ASSIGN_DEVICE
+
+bool gpu_timestep_assignment_takes(long count)
+{
+#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+#ifdef IO_GRADUAL_SNAPSHOT_RESTART
+    if(RestartFlag == 2 && All.Ti_Current == 0) {return false;}
+#endif
+    return gpu_domain_takes(count);
+#else
+    (void) count;
+    return false;
+#endif
+}
+
+bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement)
+{
+#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+    const size_t bytes = (size_t) count * sizeof(TimestepBinEntry);
+    if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto active = scan_active_indices(count, "timestep_active_indices");
+    if(!active) {return false;}
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gizmo_gpu_free_device);
+    if(!output) {return false;}
+    const int *indices = static_cast<const int *>(active.get());
+    auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
+    static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
+    struct ActiveBins {
+        uint64_t mask;
+        KOKKOS_INLINE_FUNCTION bool operator[](int bin) const {return (mask >> bin) & 1u;}
+    } active_bins{0};
+    for(int bin = 0; bin < TIMEBINS; ++bin) {
+        if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
+    }
+    particle_data *pp = P;
+    gas_cell_data *cell = CellP;
+    const integertime now = All.Ti_Current;
+    bool assigned = false;
+    try {
+        Kokkos::parallel_for("gpu_timestep_assign", count, KOKKOS_LAMBDA(int j) {
+            const int i = indices[j];
+            /* These particles need the host-only age, anchor or sink limits. */
+            bool uses_host_physics = false;
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+            uses_host_physics |= (pp[i].Type == 3);
+#endif
+#ifdef SINK_PARTICLES
+            uses_host_physics |= (pp[i].Type == 5);
+#endif
+#ifdef GIZMO_TIMESTEP_STELLAR_AGE
+            uses_host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
+#endif
+            if(uses_host_physics) {bins_out[j] = {-1, 0, 0}; return;}
+            double aphys;
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, pp, cell);
+            bins_out[j] = raw < 0 ? TimestepBinEntry{-1, 0, 0}
+                                  : timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
+        });
+        Kokkos::fence("gpu_timestep_assign");
+        assigned = !gizmo_gpu_check_last_error("gpu_timestep_assign", count)
+                   && gizmo_gpu_copy_from_device_staged(steps, bins_out, bytes);
+    } catch(...) {
+        scan_recover("gpu_timestep_assign");
+    }
+    if(!assigned) {
+        /* The kernel has already updated particle fields in place. Request a
+         * controlled stop and do not reassign successful particles on the host. */
+        gizmo_request_controlled_stop(90001005, "GPU timestep assignment result transfer failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        for(int j = 0; j < count; ++j) {
+            const particle_data &p = P[ActiveParticleList[j]];
+            steps[j] = {p.dt_step, p.TimeBin, 0};
+        }
+    }
+    return true;
+#else
+    (void) steps; (void) count; (void) dt_displacement;
+    return false;
+#endif
+}
+
+bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
+{
+    const size_t bytes = (size_t) count * sizeof(GpuHmaxParticle);
+    if(!gpu_domain_takes(count) || !gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto active = scan_active_indices(count, "hmax_active_indices");
+    if(!active) {return false;}
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "hmax_particle_inputs"), gizmo_gpu_free_device);
+    if(!output) {return false;}
+    const auto *indices = static_cast<const int *>(active.get());
+    auto *records = static_cast<GpuHmaxParticle *>(output.get());
+    const particle_data *pp = P;
+    const double radius = All.MaxKernelRadius;
+    try {
+        Kokkos::parallel_for("gpu_hmax_pack_inputs", count, KOKKOS_LAMBDA(int j) {
+            records[j] = hmax_particle(indices[j], pp, radius);
+        });
+        Kokkos::fence("gpu_hmax_pack_inputs");
+    } catch(...) {
+        scan_recover("gpu_hmax_pack_inputs");
+        return false;
+    }
+    return !gizmo_gpu_check_last_error("gpu_hmax_pack_inputs", count)
+           && gizmo_gpu_copy_from_device_staged(result, records, bytes);
+}
+
+#ifdef RT_SOURCE_INJECTION
+bool gpu_rt_source_candidates(std::vector<int> &candidates)
+{
+    const int count = (int) ActiveParticleList.size();
+    const size_t bytes = (size_t) count * sizeof(int);
+    if(!gpu_domain_takes(count) || !gizmo_device_has_room(2 * bytes, 0.5)) {return false;}
+    auto active = scan_active_indices(count, "rt_source_active_indices");
+    if(!active) {return false;}
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gizmo_gpu_free_device);
+    if(!output) {return false;}
+    const int *indices = static_cast<const int *>(active.get());
+    int *selected = static_cast<int *>(output.get());
+    const particle_data *pp = P;
+    int size = 0;
+    /* Stable compaction preserves the order of the host pack, including its stateful sink reinjection. */
+    try {
+        Kokkos::parallel_scan("gpu_rt_source_candidates", Kokkos::RangePolicy<>(0, count),
+            KOKKOS_LAMBDA(int j, int &offset, bool final) {
+                const int i = indices[j];
+                if(!((RT_SOURCES) & (1 << pp[i].Type))) {return;}
+                if(pp[i].NumNgb <= 0 || pp[i].KernelRadius <= 0 || pp[i].Mass <= 0 ||
+                   pp[i].KernelSum_Around_RT_Source <= 0 || !isfinite(pp[i].Mass)) {return;}
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+                if(pp[i].Type == 5 && !pp[i].do_gas_search_this_timestep) {return;}
+#endif
+                if(final) {selected[offset] = i;}
+                ++offset;
+            }, size);
+    } catch(...) {
+        scan_recover("gpu_rt_source_candidates");
+        return false;
+    }
+    if(gizmo_gpu_check_last_error("gpu_rt_source_candidates", count)) {return false;}
+    try {candidates.resize(size);}
+    catch(const std::bad_alloc &) {return false;}
+    return size == 0 || gizmo_gpu_copy_from_device_staged(candidates.data(), selected, (size_t) size * sizeof(int));
+}
+#endif
+
 static char  *g_hmax_update_scratch     = NULL;
 static size_t g_hmax_update_scratch_cap = 0;
 
-/* One of the tree passes GPU_TREE_PASSES_ON_DEVICE moves (a machine choice, set in a SYSTYPE block); never on a host backend. */
+/* Available on GPU backends when GPU_TREE_PASSES_ON_DEVICE is enabled OR when particle storage
+ * is device-resident in place (avoiding host Infinity Fabric reads of P[] during force_update_hmax).
+ * Both Nodes[]/Extnodes[]/Father (SharedSpace) and the tree SoA + Mode-B host mirror are kept
+ * coherent by gpu_force_update_hmax_local(). Never enabled on a host backend. */
 extern "C" int gpu_force_update_hmax_available(void)
 {
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+    return 1;
 #else
-    return 0;
+    return gizmo_particle_storage_device_reads_in_place();
 #endif
 }
 
@@ -739,6 +937,15 @@ extern "C" void gpu_force_update_hmax_release(void)
 
 extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records)
 {
+    if(!P || !Father || !Nodes || !Extnodes || !gpu_father_is_shared_ptr(Father)) {return 1;}
+    const integertime ti_now = gizmo_host_ti_current();
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+    /* Decoupled mode (GPU_TREE_PASSES_ON_DEVICE=0): only run on GPU when the tree is already
+     * certified current at ti_now; otherwise fall back cleanly to host before allocating scratch
+     * or mutating state (avoids gpu_force_drift_nodes -> endrun(929711) after host lazy drift). */
+    if(!gpu_gravity_tree_nodes_current_at(ti_now)) {return 1;}
+#endif
+
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* the device drift and the mirror it publishes need the walk's mirror of the tree */
@@ -747,7 +954,6 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     const int n_active = (int) ActiveParticleList.size();
     const int ntop = (NTopleaves > 0) ? NTopleaves : 1;
     const int n_alloc = (n_active > 0) ? n_active : 1;
-    const integertime ti_now = gizmo_host_ti_current();
     /* The claim list never needs more than the local node count; below it, the active count times a depth ordinary
        trees stay under.  A longer chain overflows it, and the update then takes the host form, before any node has
        changed. */
@@ -766,6 +972,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     if(need_bytes > g_hmax_update_scratch_cap || !g_hmax_update_scratch)
     {
         gpu_force_update_hmax_scratch_release();
+        if(!gizmo_gpu_memory_is_host_coherent() && !gizmo_device_has_room(need_bytes, 0.5)) {return 1;}
         g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
         if(!g_hmax_update_scratch) {return 1;}
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
@@ -793,6 +1000,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     int            *Fa = Father;
     struct NODE    *No = Nodes;
     struct extNODE *Ex = Extnodes;
+    if(!Pp) {return 1;}
 
     /* 1-2. claim and bring current any stale ancestor chains (skipped when the tree is already
      * certified current at ti_now, where every node's Ti_current == ti_now and mirror is fresh). */
@@ -850,25 +1058,20 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
                              KOKKOS_LAMBDA(const int idx) {
             const int i = act[idx];
-            if(!(Pp[i].Mass > 0)) {if(rec) {rec[idx].valid = 0;} return;}
-            const double divVel = particle_radius_growth_rate(i, Pp);
-            const int per_type_band = (int) Pp[i].Type;
-            const double per_type_htmp = force_hmax_per_type_radius(Pp[i], max_kernel_radius);
+            const GpuHmaxParticle p = hmax_particle(i, Pp, max_kernel_radius);
+            if(p.type < 0) {if(rec) {rec[idx].valid = 0;} return;}
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
-            volatile int scalar_eligible = 1;
-            const double kernrad_temp = (Pp[i].Type == 0) ? (double) Pp[i].KernelRadius : (double) Pp[i].AGS_KernelRadius;
-            const double htmp = DMIN(kernrad_temp, max_kernel_radius);
+            const int scalar_eligible = 1;
 #else
-            volatile int scalar_eligible = (Pp[i].Type == 0);
-            const double htmp = (Pp[i].Type == 0) ? DMIN((double) Pp[i].KernelRadius, max_kernel_radius) : 0.0;
+            const volatile int scalar_eligible = (p.type == 0);
 #endif
-            volatile int divv_eligible = particle_radius_drifts_with_divergence_P(i, Pp);
+            const volatile int divv_eligible = p.growth_eligible;
             int no = Fa[i];
             while(no >= 0) {
                 /* as the host form: climb only while something grows */
-                const int per_type_grew = gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[per_type_band], (MyFloat) per_type_htmp);
-                int scalar_grew = scalar_eligible ? gpu_atomic_raise_myfloat(&Ex[no].hmax, (MyFloat) htmp) : 0;
-                if(divv_eligible && gpu_atomic_raise_myfloat(&Ex[no].divVmax, (MyFloat) divVel)) {scalar_grew = 1;}
+                const int per_type_grew = gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[p.type], (MyFloat) p.radius);
+                int scalar_grew = scalar_eligible ? gpu_atomic_raise_myfloat(&Ex[no].hmax, (MyFloat) p.scalar_radius) : 0;
+                if(divv_eligible && gpu_atomic_raise_myfloat(&Ex[no].divVmax, (MyFloat) p.growth)) {scalar_grew = 1;}
                 if(!(scalar_grew || per_type_grew)) {break;}
                 {
                     const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
@@ -887,8 +1090,8 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
             if(rec) {
                 int leaf = Fa[i];
                 while(leaf >= 0 && !(No[leaf].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) {leaf = No[leaf].u.d.father;}
-                rec[idx].reach = per_type_htmp;
-                rec[idx].growth = divv_eligible ? divVel : 0.0;
+                rec[idx].reach = p.radius;
+                rec[idx].growth = divv_eligible ? p.growth : 0.0;
                 rec[idx].leaf_node = leaf;
                 rec[idx].valid = 1;
             }
@@ -946,7 +1149,9 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     gpu_particles_arena_set_site("gpu_refresh_hmax_per_type");
     gpu_particles_arena_acquire(NumPart, P, CellP);
     struct particle_data *Pp = gpu_particles_arena_P();
-    if(!Pp || !Father || !Nodes_base || !Extnodes_base) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int *father_soa = (soa && soa->father && gpu_gravity_tree_capacity() >= numnodestree) ? soa->father : NULL;
+    if(!Pp || !Father || !Extnodes_base || (!father_soa && !Nodes_base)) {return 1;}
     struct NODE    *No = Nodes;
     struct extNODE *Ex = Extnodes;
     struct extNODE *Ex_base = Extnodes_base;
@@ -967,10 +1172,698 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
         const MyFloat h = (MyFloat) force_hmax_per_type_radius(Pp[i], max_kernel_radius);
         while(no >= base && no < base + n_nodes) {
             if(!gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[t], h)) {break;}
-            no = No[no].u.d.father;
+            no = father_soa ? father_soa[no - base] : No[no].u.d.father;
         }
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("gpu_hmax_per_type_raise", nseed);
     return 0;
 }
+
+#ifdef PMGRID
+/* =========================================================================
+ * Compact GPU gather / scatter helpers for pm_nonperiodic when P[] lives in
+ * device HBM (gizmo_particle_storage_device_reads_in_place). Packs the 40 B
+ * (Pos, GravitatingMass, Type) payload in HBM for a single contiguous D2H
+ * (~29x less Infinity Fabric traffic than host-walking 1,152 B P[] AoS), and
+ * scatters the accumulated PM acceleration / potential / tidal deltas back
+ * into HBM P[] via one H2D + one GPU kernel.
+ * ========================================================================= */
+int gpu_pm_compact_gather_enabled(int n_part)
+{
+    return (n_part >= 8192)
+        && !gizmo_gpu_default_space_is_host()
+        && !gizmo_gpu_memory_is_host_coherent()
+        && gizmo_particle_storage_device_reads_in_place()
+        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_part);
+}
+
+int gpu_pm_gather_compact(int n_part, struct PMParticleCompact *h_out)
+{
+    if(n_part <= 0 || !h_out || !P) {return 0;}
+    if(!gpu_pm_compact_gather_enabled(n_part)) {return 0;}
+
+    struct PMParticleCompact *d_out = (struct PMParticleCompact *)
+        gizmo_gpu_alloc_device((size_t) n_part * sizeof(struct PMParticleCompact), "pm_compact_gather");
+    if(!d_out) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    bool ok = false;
+    try {
+        Kokkos::parallel_for("gpu_pm_gather_compact", Kokkos::RangePolicy<>(exec, 0, n_part),
+                             KOKKOS_LAMBDA(const int i) {
+            struct PMParticleCompact c;
+            c.Pos[0] = (double) kp[i].Pos[0];
+            c.Pos[1] = (double) kp[i].Pos[1];
+            c.Pos[2] = (double) kp[i].Pos[2];
+            c.Mass   = kp[i].GravitatingMass();
+            c.Type   = (int) kp[i].Type;
+            d_out[i] = c;
+        });
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<struct PMParticleCompact*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_out, (size_t) n_part),
+                          Kokkos::View<const struct PMParticleCompact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t) n_part));
+        exec.fence("gpu_pm_gather_compact");
+        if(!gizmo_gpu_check_last_error("gpu_pm_gather_compact", n_part, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_pm_gather_compact_err"); }
+        catch(const std::exception &) {}
+        ok = false;
+    }
+    gizmo_gpu_free_device(d_out);
+    return ok ? 1 : 0;
+}
+
+/* Returns:
+ *   1 : succeeded cleanly on device;
+ *   0 : declined before launching the scatter kernel (zero writes to P[]; caller may safely run host fallback);
+ *  -1 : post-launch GPU error (partial additive writes may have occurred; controlled stop requested, caller MUST NOT replay += on host). */
+int gpu_pm_scatter_nonperiodic(int n_part, const double *h_gravpm, const double *h_pot, const double *h_tidal)
+{
+    if(n_part <= 0 || !h_gravpm || !P) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent() || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+#ifndef EVALPOTENTIAL
+    (void)h_pot;
+#endif
+#ifndef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    (void)h_tidal;
+#endif
+
+    double *d_grav = (double *) gizmo_gpu_alloc_device((size_t) n_part * 3u * sizeof(double), "pm_scatter_grav");
+    if(!d_grav) {return 0;}
+    double *d_pot = NULL;
+    double *d_tid = NULL;
+#ifdef EVALPOTENTIAL
+    if(h_pot) {
+        d_pot = (double *) gizmo_gpu_alloc_device((size_t) n_part * sizeof(double), "pm_scatter_pot");
+        if(!d_pot) {gizmo_gpu_free_device(d_grav); return 0;}
+    }
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    if(h_tidal) {
+        d_tid = (double *) gizmo_gpu_alloc_device((size_t) n_part * 6u * sizeof(double), "pm_scatter_tid");
+        if(!d_tid) {
+            if(d_pot) {gizmo_gpu_free_device(d_pot);}
+            gizmo_gpu_free_device(d_grav);
+            return 0;
+        }
+    }
+#endif
+
+    const Kokkos::DefaultExecutionSpace exec;
+    struct particle_data *kp = P;
+    bool stage_ok = false;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_grav, (size_t) n_part * 3u),
+                          Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_gravpm, (size_t) n_part * 3u));
+#ifdef EVALPOTENTIAL
+        if(d_pot) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_pot, (size_t) n_part),
+                              Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_pot, (size_t) n_part));
+        }
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        if(d_tid) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_tid, (size_t) n_part * 6u),
+                              Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tidal, (size_t) n_part * 6u));
+        }
+#endif
+        stage_ok = true;
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_pm_scatter_stage_err"); }
+        catch(const std::exception &) {}
+        stage_ok = false;
+    }
+
+    if(!stage_ok) {
+        if(d_tid) {gizmo_gpu_free_device(d_tid);}
+        if(d_pot) {gizmo_gpu_free_device(d_pot);}
+        gizmo_gpu_free_device(d_grav);
+        return 0;
+    }
+
+    bool launch_ok = false;
+    try {
+        Kokkos::parallel_for("gpu_pm_scatter_nonperiodic", Kokkos::RangePolicy<>(exec, 0, n_part),
+                             KOKKOS_LAMBDA(const int i) {
+            const size_t gbase = (size_t) i * 3u;
+            const double g0 = d_grav[gbase + 0], g1 = d_grav[gbase + 1], g2 = d_grav[gbase + 2];
+            if(g0 != 0.0 || g1 != 0.0 || g2 != 0.0) {
+                kp[i].GravPM[0] = (MyFloat) ((double) kp[i].GravPM[0] + g0);
+                kp[i].GravPM[1] = (MyFloat) ((double) kp[i].GravPM[1] + g1);
+                kp[i].GravPM[2] = (MyFloat) ((double) kp[i].GravPM[2] + g2);
+            }
+#ifdef EVALPOTENTIAL
+            if(d_pot) {
+                const double dp = d_pot[i];
+                if(dp != 0.0) {kp[i].PM_Potential = (MyFloat) ((double) kp[i].PM_Potential + dp);}
+            }
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+            if(d_tid) {
+                const size_t tbase = (size_t) i * 6u;
+                const double t0 = d_tid[tbase + 0], t1 = d_tid[tbase + 1], t2 = d_tid[tbase + 2];
+                const double t3 = d_tid[tbase + 3], t4 = d_tid[tbase + 4], t5 = d_tid[tbase + 5];
+                if(t0 != 0.0 || t1 != 0.0 || t2 != 0.0 || t3 != 0.0 || t4 != 0.0 || t5 != 0.0) {
+                    kp[i].tidal_tensorpsPM[0][0] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[0][0] + t0);
+                    kp[i].tidal_tensorpsPM[0][1] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[0][1] + t1);
+                    kp[i].tidal_tensorpsPM[0][2] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[0][2] + t2);
+                    kp[i].tidal_tensorpsPM[1][1] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[1][1] + t3);
+                    kp[i].tidal_tensorpsPM[1][2] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[1][2] + t4);
+                    kp[i].tidal_tensorpsPM[2][2] = (MyFloat) ((double) kp[i].tidal_tensorpsPM[2][2] + t5);
+                }
+            }
+#endif
+        });
+        exec.fence("gpu_pm_scatter_nonperiodic");
+        if(!gizmo_gpu_check_last_error("gpu_pm_scatter_nonperiodic", n_part, 0)) {
+            launch_ok = true;
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_pm_scatter_nonperiodic_err"); }
+        catch(const std::exception &) {}
+        launch_ok = false;
+    }
+    if(d_tid) {gizmo_gpu_free_device(d_tid);}
+    if(d_pot) {gizmo_gpu_free_device(d_pot);}
+    gizmo_gpu_free_device(d_grav);
+    if(!launch_ok) {
+        gizmo_request_controlled_stop(90009007, "gpu_pm_scatter_nonperiodic: post-launch GPU error", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+#endif /* PMGRID */
+
+#if defined(PMGRID)
+/* Avoid pulling <fftw3-mpi.h> into device-compiled TUs (hipcc/nvcc lack FFTW_INCL);
+ * match gravity/myfftw3.h's fftw_real type definition directly. */
+#ifdef DOUBLEPRECISION_FFTW
+using pm_fftw_real = double;
+#else
+using pm_fftw_real = float;
+#endif
+#ifndef fftw_real
+#define fftw_real pm_fftw_real
+#endif
+#include "pm_highres_region.h"
+
+namespace {
+
+struct PmMeshGeometry {
+    int grid, grnr;
+    double scale, boxsize, lower[3], upper[3];
+    int low[3], width[3], wrap[3];
+
+    KOKKOS_INLINE_FUNCTION bool particle(const particle_data &p, int cell[3], double frac[3], bool deposit) const
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        for(int d = 0; d < 3; ++d) {
+            MyDouble x = p.Pos[d];
+            double scaled;
+            if(grnr < 0) {
+                /* WRAP_POSITION_UNIFORM_BOX with the same MyDouble assignment as periodic PM. */
+                double wrapped = x;
+                while(wrapped >= boxsize) {wrapped -= boxsize;}
+                while(wrapped < 0) {wrapped += boxsize;}
+                x = wrapped;
+                /* Periodic to_slab_fac is MyFloat, so preserve the original multiply's type. */
+                scaled = (MyFloat) scale * x;
+            } else {
+                if(x < lower[d] || x >= upper[d]) {return false;}
+                scaled = scale * (x - lower[d]);
+            }
+            if(!(scaled >= 0 && scaled <= grid)) {return false;}
+            const int raw = (int) scaled;
+            cell[d] = (grnr < 0 && raw == grid) ? 0 : raw;
+            /* The periodic deposit subtracts the wrapped index; readout subtracts the raw one. */
+            frac[d] = scaled - (deposit ? cell[d] : raw);
+        }
+        return true;
+    }
+
+    KOKKOS_INLINE_FUNCTION int corner(const int cell[3], int c) const
+    {
+        int offset = 0;
+        for(int d = 0; d < 3; ++d) {
+            const int x = cell[d] + ((c >> (2 - d)) & 1);
+            const int j = (wrap[d] && x == grid) ? 0 : x - low[d] + wrap[d];
+            offset = offset * width[d] + j;
+        }
+        return offset;
+    }
+};
+
+struct PmCellExtent {
+    using value_type = int[];
+    const unsigned int value_count = 8;
+    PmMeshGeometry geom;
+    const particle_data *pp;
+
+    KOKKOS_INLINE_FUNCTION void init(value_type v) const
+    {
+        for(int d = 0; d < 6; ++d) {v[d] = INT_MAX;}
+        v[6] = v[7] = 0;
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type a, const value_type b) const
+    {
+        for(int d = 0; d < 6; ++d) {if(b[d] < a[d]) {a[d] = b[d];}}
+        a[6] += b[6];
+        a[7] |= b[7];
+    }
+    KOKKOS_INLINE_FUNCTION void operator()(int i, value_type v) const
+    {
+        int cell[3];
+        double frac[3];
+        if(!geom.particle(pp[i], cell, frac, true)) {
+            if(geom.grnr < 0) {v[7] = 1;}
+            return;
+        }
+        for(int d = 0; d < 3; ++d) {
+            if(cell[d] < v[d]) {v[d] = cell[d];}
+            if(-cell[d] < v[d + 3]) {v[d + 3] = -cell[d];}
+        }
+        ++v[6];
+    }
+};
+
+struct PmRegionExtent {
+    using value_type = double[];
+    const unsigned int value_count = 12;
+    const particle_data *pp;
+
+    KOKKOS_INLINE_FUNCTION void init(value_type v) const
+    {
+        for(int j = 0; j < 12; ++j) {v[j] = 1.e36;}
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type a, const value_type b) const
+    {
+        for(int j = 0; j < 12; ++j) {if(b[j] < a[j]) {a[j] = b[j];}}
+    }
+    KOKKOS_INLINE_FUNCTION void operator()(int i, value_type v) const
+    {
+        int nreg = 1;
+#ifdef PM_PLACEHIGHRESREGION
+        if((1 << pp[i].Type) & PM_PLACEHIGHRESREGION) {nreg = 2;}
+#endif
+        for(int r = 0; r < nreg; ++r) {
+            for(int d = 0; d < 3; ++d) {
+                const double x = pp[i].Pos[d];
+                if(x < v[6*r + d]) {v[6*r + d] = x;}
+                if(-x < v[6*r + d + 3]) {v[6*r + d + 3] = -x;}
+            }
+        }
+    }
+};
+
+using PmExec = Kokkos::DefaultExecutionSpace;
+using PmSpace = PmExec::memory_space;
+
+template<class T>
+using PmDeviceView = Kokkos::View<T *, PmSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+template<class T>
+using PmHostView = Kokkos::View<T *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+template <class T>
+KOKKOS_INLINE_FUNCTION void pm_add_readout(T &particle_value, double field_value)
+{
+#if defined(__CUDA_ARCH__)
+    particle_value = __dadd_rn(particle_value, field_value);
+#else
+    particle_value += field_value;
+#endif
+}
+
+/* Note: CIC density deposit accumulates in double (native hardware FP64 atomicAdd on both
+ * AMD gfx90a and NVIDIA sm_100, eliminating software float CAS livelock on dense zoom cores)
+ * and narrows to fftw_real at compaction time. */
+
+} // namespace
+
+struct GpuPmMesh {
+    PmMeshGeometry geom{};
+    DeviceBuffer workspace{nullptr, gizmo_gpu_free_device};
+    DeviceBuffer field{nullptr, gizmo_gpu_free_device};
+    int *map = nullptr;
+    int count = 0;
+    std::vector<int> slots;
+    std::vector<fftw_real> density;
+};
+
+int gpu_pm_region_extent(double xmin[2][3], double xmax[2][3])
+{
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    double v[12];
+    try {
+        Kokkos::parallel_reduce("gpu_pm_region_extent", Kokkos::RangePolicy<PmExec>(0, NumPart),
+                                PmRegionExtent{12, P}, PmHostView<double>(v, 12));
+    } catch(...) {
+        scan_recover("gpu_pm_region_extent");
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_pm_region_extent", NumPart)) {return 0;}
+    for(int r = 0; r < 2; ++r) {
+        for(int d = 0; d < 3; ++d) {xmin[r][d] = v[6*r+d]; xmax[r][d] = -v[6*r+d+3];}
+    }
+    return 1;
+}
+
+int gpu_pm_check_bounds(int grnr, long *count, int *first)
+{
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    particle_data *pp = P;
+    try {
+        Kokkos::parallel_reduce("gpu_pm_bounds", Kokkos::RangePolicy<PmExec>(0, NumPart),
+            KOKKOS_LAMBDA(int i, long &bad, int &index) {
+#ifdef PM_PLACEHIGHRESREGION
+                if(grnr == 1 && !pmforce_is_particle_high_res(pp[i].Type, pp[i].Pos)) {return;}
+#endif
+                for(int d = 0; d < 3; ++d) {
+                    const double x = pp[i].Pos[d];
+                    if(x < All.Xmintot[grnr][d] || x > All.Xmaxtot[grnr][d]) {
+                        ++bad;
+                        if(i < index) {index = i;}
+                        break;
+                    }
+                }
+            }, Kokkos::Sum<long>(*count), Kokkos::Min<int>(*first));
+    } catch(...) {
+        scan_recover("gpu_pm_bounds");
+        return 0;
+    }
+    return !gizmo_gpu_check_last_error("gpu_pm_bounds", NumPart);
+}
+
+/* The mesh cell map stays in HBM. Only touched cell indices and their density cross to
+ * the host. Host FFTW/MPI returns the same compact cell order for each readout field. */
+GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
+{
+    if(!gpu_domain_takes(NumPart) || NumPart > INT_MAX / 8) {return nullptr;}
+    PmMeshGeometry geom{};
+    geom.grid = grid;
+    geom.grnr = grnr;
+    geom.scale = scale;
+    geom.boxsize = All.BoxSize;
+    if(grnr >= 0) {
+        for(int d = 0; d < 3; ++d) {
+            geom.lower[d] = All.Corner[grnr][d];
+            geom.upper[d] = All.UpperCorner[grnr][d];
+        }
+    }
+    std::unique_ptr<GpuPmMesh> mesh(new(std::nothrow) GpuPmMesh);
+    if(!mesh) {return nullptr;}
+    const particle_data *pp = P;
+    try {
+        int extent[8];
+        Kokkos::parallel_reduce("gpu_pm_cell_extent", Kokkos::RangePolicy<PmExec>(0, NumPart),
+                                PmCellExtent{8, geom, pp}, PmHostView<int>(extent, 8));
+        if(gizmo_gpu_check_last_error("gpu_pm_cell_extent", NumPart) || extent[7] || extent[6] == 0) {return nullptr;}
+        /* The host's serial CIC deposit has a fixed particle order. */
+        if(!gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, extent[6])) {return nullptr;}
+        constexpr long long max_cells = 8388608;
+        long long volume = 1;
+        for(int d = 0; d < 3; ++d) {
+            const int high = -extent[d + 3];
+            geom.low[d] = extent[d];
+            if(grnr >= 0 && high + 1 >= grid) {return nullptr;}
+            geom.wrap[d] = (grnr < 0 && high + 1 == grid);
+            /* On a wrap, put cell zero first so compact indices are in FFT slab order.
+             * If the interval already starts at zero, represent each cell only once. */
+            if(geom.wrap[d] && geom.low[d] == 0) {geom.low[d] = 1;}
+            geom.width[d] = high + 2 - geom.low[d];
+            if(volume > max_cells / geom.width[d]) {return nullptr;}
+            volume *= geom.width[d];
+        }
+        if(volume > 16LL * extent[6]) {return nullptr;}
+        const int nmesh = (int) volume;
+        const size_t work_bytes = (size_t) nmesh * (sizeof(double) + 2 * sizeof(int));
+        const size_t field_bound = (size_t) nmesh * components * sizeof(fftw_real);
+        if(!gizmo_device_has_room(work_bytes + field_bound, 0.5)) {return nullptr;}
+        mesh->workspace.reset(gizmo_gpu_alloc_device(work_bytes, "pm_cic_mesh"));
+        if(!mesh->workspace) {return nullptr;}
+        auto *rho = static_cast<double *>(mesh->workspace.get());
+        int *map = reinterpret_cast<int *>(rho + nmesh);
+        int *slots = map + nmesh;
+        Kokkos::parallel_for("gpu_pm_zero", nmesh, KOKKOS_LAMBDA(int j) {rho[j] = 0.0; map[j] = 0;});
+        /* Team-coalesced CIC deposit: Peano-ordered zoom particles cluster heavily into a few
+         * central PM cells. Combine matching-cell particles in team scratch (256x atomic reduction)
+         * and flush once per team via native FP64 atomic_add; straddling particles use direct FP64
+         * atomic_add without software CAS livelock. */
+        constexpr int kTeamSize = 256;
+        const int nteams = (NumPart + kTeamSize - 1) / kTeamSize;
+        using PmTeamPolicy = Kokkos::TeamPolicy<PmExec>;
+        using PmMember = PmTeamPolicy::member_type;
+        const size_t team_scratch_bytes =
+            Kokkos::View<double *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>::shmem_size(8)
+          + Kokkos::View<int *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>::shmem_size(10);
+        PmTeamPolicy team_pol(nteams, kTeamSize);
+        team_pol.set_scratch_size(0, Kokkos::PerTeam(team_scratch_bytes));
+        const int npart_local = NumPart;
+        Kokkos::parallel_for("gpu_pm_deposit", team_pol, KOKKOS_LAMBDA(const PmMember &team) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Kokkos::View<double *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                s_sum(team.team_scratch(0), 8);
+            Kokkos::View<int *, PmExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                s_meta(team.team_scratch(0), 10); /* [0]=base_slot, [1]=any_fast, [2..9]=corners */
+            const int r = team.team_rank();
+            const int i = team.league_rank() * kTeamSize + r;
+            if(r < 8) {s_sum(r) = 0.0;}
+            if(r == 0) {s_meta(0) = -1; s_meta(1) = 0;}
+            team.team_barrier();
+
+            int cell[3] = {0, 0, 0};
+            double f[3] = {0.0, 0.0, 0.0};
+            const bool valid = (i < npart_local) && geom.particle(pp[i], cell, f, true);
+            const int base_slot = valid ? geom.corner(cell, 0) : -1;
+            const double mass = valid ? pp[i].GravitatingMass() : 0.0;
+
+            if(r == 0 && valid) {
+                s_meta(0) = base_slot;
+                for(int c = 0; c < 8; ++c) {s_meta(2 + c) = geom.corner(cell, c);}
+            }
+            team.team_barrier();
+
+            const int team_base = s_meta(0);
+            if(valid) {
+                if(team_base >= 0 && base_slot == team_base) {
+                    if(r == 0) {s_meta(1) = 1;}
+                    if(mass > 0.0) {
+                        for(int c = 0; c < 8; ++c) {
+                            const double term = mass * ((c & 4) ? f[0] : 1.0 - f[0])
+                                                     * ((c & 2) ? f[1] : 1.0 - f[1])
+                                                     * ((c & 1) ? f[2] : 1.0 - f[2]);
+                            Kokkos::atomic_add(&s_sum(c), term);
+                        }
+                    }
+                } else {
+                    for(int c = 0; c < 8; ++c) {
+                        const int j = geom.corner(cell, c);
+                        if(!Kokkos::atomic_load(map + j)) {Kokkos::atomic_store(map + j, 1);}
+                        if(mass <= 0.0) {continue;}
+                        const double term = mass * ((c & 4) ? f[0] : 1.0 - f[0])
+                                                 * ((c & 2) ? f[1] : 1.0 - f[1])
+                                                 * ((c & 1) ? f[2] : 1.0 - f[2]);
+                        Kokkos::atomic_add(rho + j, term);
+                    }
+                }
+            }
+            team.team_barrier();
+
+            if(r < 8 && s_meta(1)) {
+                const int j = s_meta(2 + r);
+                if(!Kokkos::atomic_load(map + j)) {Kokkos::atomic_store(map + j, 1);}
+                const double val = s_sum(r);
+                if(val != 0.0) {Kokkos::atomic_add(rho + j, val);}
+            }
+        });
+        int count = 0;
+        Kokkos::parallel_scan("gpu_pm_compact_cells", Kokkos::RangePolicy<PmExec>(0, nmesh),
+            KOKKOS_LAMBDA(int j, int &sum, bool final) {
+                if(map[j]) {
+                    if(final) {map[j] = sum + 1; slots[sum] = j;}
+                    ++sum;
+                }
+            }, count);
+        if(gizmo_gpu_check_last_error("gpu_pm_deposit", NumPart)) {return nullptr;}
+        mesh->field.reset(gizmo_gpu_alloc_device((size_t) count * components * sizeof(fftw_real), "pm_cic_field"));
+        if(!mesh->field) {return nullptr;}
+        auto *compact = static_cast<fftw_real *>(mesh->field.get());
+        Kokkos::parallel_for("gpu_pm_compact_density", count, KOKKOS_LAMBDA(int j) {compact[j] = (fftw_real) rho[slots[j]];});
+        Kokkos::fence("gpu_pm_compact_density");
+        if(gizmo_gpu_check_last_error("gpu_pm_compact_density", count)) {return nullptr;}
+        mesh->slots.resize(count);
+        mesh->density.resize(count);
+        if(!gizmo_gpu_copy_from_device_staged(mesh->slots.data(), slots, (size_t) count * sizeof(int)) ||
+           !gizmo_gpu_copy_from_device_staged(mesh->density.data(), compact, (size_t) count * sizeof(fftw_real))) {return nullptr;}
+        mesh->geom = geom;
+        mesh->map = map;
+        mesh->count = count;
+    } catch(...) {
+        scan_recover("gpu_pm_prepare_fallback");
+        return nullptr;
+    }
+    return mesh.release();
+}
+
+int gpu_pm_mesh_count(const GpuPmMesh *mesh) {return mesh->count;}
+
+void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes, void *density,
+                        const int *slab_to_task, int *first, int *count)
+{
+    const PmMeshGeometry &g = mesh->geom;
+    const unsigned long long pitch = 2ULL * (g.grid / 2 + 1);
+    memset(first, 0, (size_t) NTask * sizeof(int));
+    memset(count, 0, (size_t) NTask * sizeof(int));
+    for(int j = 0; j < mesh->count; ++j) {
+        int slot = mesh->slots[j];
+        int axis[3];
+        for(int d = 2; d >= 0; --d) {
+            const int rel = slot % g.width[d];
+            slot /= g.width[d];
+            axis[d] = (g.wrap[d] && rel == 0) ? 0 : g.low[d] + rel - g.wrap[d];
+        }
+        const unsigned long long cell = pitch * ((unsigned long long) g.grid * axis[0] + axis[1]) + axis[2];
+        if(index_bytes == sizeof(unsigned int)) {static_cast<unsigned int *>(indices)[j] = (unsigned int) cell;}
+        else {static_cast<long long *>(indices)[j] = (long long) cell;}
+        const int task = slab_to_task[axis[0]];
+        if(count[task]++ == 0) {first[task] = j;}
+    }
+    memcpy(density, mesh->density.data(), (size_t) mesh->count * sizeof(fftw_real));
+}
+
+void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, int first_component,
+                         double factor, double periodic_potential_factor)
+{
+    auto *values = static_cast<fftw_real *>(mesh->field.get());
+    if(!gizmo_gpu_copy_to_device_staged(values, field, (size_t) mesh->count * ncomp * sizeof(fftw_real))) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const PmMeshGeometry geom = mesh->geom;
+    const int *map = mesh->map;
+    particle_data *pp = P;
+    try {
+        Kokkos::parallel_for("gpu_pm_readout", NumPart, KOKKOS_LAMBDA(int i) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            int cell[3];
+            double f[3];
+            if(!geom.particle(pp[i], cell, f, false)) {return;}
+#ifdef PM_PLACEHIGHRESREGION
+            if(geom.grnr == 1 && !pmforce_is_particle_high_res(pp[i].Type, pp[i].Pos)) {return;}
+#endif
+            for(int d = 0; d < ncomp; ++d) {
+                double v = 0;
+                for(int c = 0; c < 8; ++c) {
+                    const double term = values[(size_t) (map[geom.corner(cell, c)] - 1) * ncomp + d]
+                        * ((c & 4) ? f[0] : 1.0 - f[0])
+                        * ((c & 2) ? f[1] : 1.0 - f[1])
+                        * ((c & 1) ? f[2] : 1.0 - f[2]);
+#if defined(__CUDA_ARCH__)
+                    v = c == 0 ? term : __dadd_rn(v, term);
+#else
+                    v = c == 0 ? term : v + term;
+#endif
+                }
+                const int comp = first_component + d;
+#ifdef EVALPOTENTIAL
+                if(comp < 0) {
+                    double pot = v * factor;
+                    if(geom.grnr < 0) {pot *= periodic_potential_factor;}
+                    pm_add_readout(pp[i].PM_Potential, pot);
+                    continue;
+                }
+#endif
+                if(comp < 3) {
+                    pm_add_readout(pp[i].GravPM[comp], v);
+                }
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                else {
+                    const double tidal = geom.grnr < 0 ? factor * v : v;
+                    switch(comp) {
+                      case 3: pm_add_readout(pp[i].tidal_tensorpsPM[0][0], tidal); break;
+                      case 4: pm_add_readout(pp[i].tidal_tensorpsPM[0][1], tidal); break;
+                      case 5: pm_add_readout(pp[i].tidal_tensorpsPM[0][2], tidal); break;
+                      case 6: pm_add_readout(pp[i].tidal_tensorpsPM[1][1], tidal); break;
+                      case 7: pm_add_readout(pp[i].tidal_tensorpsPM[1][2], tidal); break;
+                      case 8: pm_add_readout(pp[i].tidal_tensorpsPM[2][2], tidal); break;
+                    }
+                }
+#endif
+            }
+        });
+        Kokkos::fence("gpu_pm_readout");
+        gizmo_gpu_check_last_error("gpu_pm_readout", NumPart);
+    } catch(...) {
+        scan_recover("gpu_pm_readout");
+        gizmo_request_controlled_stop(90009001, "GPU PM field readout failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+void gpu_pm_mesh_release(GpuPmMesh *mesh) {delete mesh;}
+
+int gpu_pm_reset_fields(void)
+{
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    particle_data *pp = P;
+    try {
+        Kokkos::parallel_for("gpu_pm_reset_fields", Kokkos::RangePolicy<PmExec>(0, NumPart),
+            KOKKOS_LAMBDA(int i) {
+                pp[i].GravPM = {};
+#ifdef EVALPOTENTIAL
+                pp[i].PM_Potential = 0;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                for(int k1 = 0; k1 < 3; ++k1) {
+                    for(int k2 = 0; k2 < 3; ++k2) {pp[i].tidal_tensorpsPM[k1][k2] = 0;}
+                }
+#endif
+            });
+        Kokkos::fence("gpu_pm_reset_fields");
+    } catch(...) {
+        scan_recover("gpu_pm_reset_fields");
+        return 0;
+    }
+    return !gizmo_gpu_check_last_error("gpu_pm_reset_fields", NumPart);
+}
+
+int gpu_pm_add_background_accel(double fac)
+{
+    if(fac == 0.0) {return 1;}
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    particle_data *pp = P;
+    try {
+        Kokkos::parallel_for("gpu_pm_bg_accel", Kokkos::RangePolicy<PmExec>(0, NumPart),
+            KOKKOS_LAMBDA(int i) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                for(int d = 0; d < 3; ++d) {
+                    const double add = fac * pp[i].Pos[d];
+#if defined(__CUDA_ARCH__)
+                    pp[i].GravPM[d] = __dadd_rn(pp[i].GravPM[d], add);
+#else
+                    pp[i].GravPM[d] = pp[i].GravPM[d] + add;
+#endif
+                }
+            });
+        Kokkos::fence("gpu_pm_bg_accel");
+    } catch(...) {
+        scan_recover("gpu_pm_bg_accel");
+        return 0;
+    }
+    return !gizmo_gpu_check_last_error("gpu_pm_bg_accel", NumPart);
+}
+#endif

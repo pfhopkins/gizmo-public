@@ -14,6 +14,9 @@
 #endif
 
 #define LET_WIRE_EXIT  (-2)
+#ifndef LET_WIRE_UNIT_BYTES
+#define LET_WIRE_UNIT_BYTES 64
+#endif
 
 /* What a single-particle leaf's own values determine.  The constants are written here by the pack for
  * every synthesized leaf; the full list is what a compact LEAF record leaves out and its receiver restores,
@@ -152,12 +155,21 @@ KOKKOS_INLINE_FUNCTION void let_leaf_rt_derived_fields(V &v, R &w, const Vec3<My
     v.apply(w.extnode.vs_dm, (w.leaf_type != 0) ? vs_val : Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
 #endif
 }
+/* Device-safe byte equality helper (replaces host-only memcmp so let_leaf_matches
+ * and let_wire_classify_leaf_ex compile cleanly on HIP and CUDA with zero warnings). */
+KOKKOS_INLINE_FUNCTION int let_bytes_equal(const void *a, const void *b, size_t n)
+{
+    const unsigned char *pa = (const unsigned char *) a;
+    const unsigned char *pb = (const unsigned char *) b;
+    for(size_t i = 0; i < n; i++) {if(pa[i] != pb[i]) {return 0;}}
+    return 1;
+}
 struct let_leaf_assign {
     template <class T> KOKKOS_INLINE_FUNCTION void apply(T &field, const T &value) {field = value;}
 };
 struct let_leaf_matches {
     int ok;
-    template <class T> KOKKOS_INLINE_FUNCTION void apply(const T &field, const T &value) {if(memcmp(&field, &value, sizeof(T)) != 0) {ok = 0;}}
+    template <class T> KOKKOS_INLINE_FUNCTION void apply(const T &field, const T &value) {if(!let_bytes_equal(&field, &value, sizeof(T))) {ok = 0;}}
 };
 
 enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2, LET_WIRE_KIND_LEAF_PLAIN = 3, LET_WIRE_KIND_LEAF_RT = 4, LET_WIRE_KIND_COUNT = 5};
@@ -297,6 +309,62 @@ KOKKOS_INLINE_FUNCTION void let_wire_kind_link_offsets(int kind, size_t *sib_off
     let_wire_fields(f, dummy, kind);
     *sib_off  = f.sib_off;
     *next_off = f.next_off;
+}
+
+struct let_wire_full_patch_offset_finder {
+    const void *sib_ptr, *next_ptr, *tag_ptr;
+    size_t n, sib_off, next_off, tag_off;
+    template <class T> KOKKOS_INLINE_FUNCTION void field(const T &x)
+    {
+        if((const void *) &x == sib_ptr)  {sib_off  = n;}
+        if((const void *) &x == next_ptr) {next_off = n;}
+        if((const void *) &x == tag_ptr)  {tag_off  = n;}
+        n += sizeof(T);
+    }
+};
+
+/* Exact byte offsets of sibling, nextnode, and leaf_tag inside a LET_WIRE_KIND_FULL wire
+ * record, derived from let_wire_fields() for closed-form non-recursive pop patching on GPU. */
+KOKKOS_INLINE_FUNCTION void let_wire_full_patch_offsets(size_t *sib_off, size_t *next_off, size_t *tag_off)
+{
+    struct LETNodeWire dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    let_wire_full_patch_offset_finder f = {&dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, &dummy.leaf_tag,
+                                           0, (size_t) -1, (size_t) -1, (size_t) -1};
+    let_wire_fields(f, dummy, LET_WIRE_KIND_FULL);
+    *sib_off  = f.sib_off;
+    *next_off = f.next_off;
+    *tag_off  = f.tag_off;
+}
+
+/* Classify a leaf record into its most compact exact wire kind (shared SSOT across host
+ * let_pack.cc and device gpu_let_pack.cc).  `has_raw_v` is nonzero iff `raw_v` holds the
+ * source particle's raw velocity (true for synthesized particle leaves with remote_id < 0,
+ * false for single-particle internal tree nodes with remote_id >= 0). */
+KOKKOS_INLINE_FUNCTION int let_wire_classify_leaf_ex(const struct LETNodeWire *w, integertime ti_build,
+                                                     const Vec3<MyFloat> &raw_v, int has_raw_v)
+{
+    (void) raw_v; (void) has_raw_v;
+    if(w->leaf_tag != LET_LEAF_TAG_REAL_LEAF) {return LET_WIRE_KIND_FULL;}
+    {
+        let_leaf_matches same = {1};
+        let_leaf_derived_fields(same, *w, ti_build);
+        if(!same.ok) {return LET_WIRE_KIND_FULL;}
+    }
+    {
+        let_leaf_matches same = {1};
+        let_leaf_plain_extra_fields(same, *w);
+        if(same.ok) {return LET_WIRE_KIND_LEAF_PLAIN;}
+    }
+#ifdef RT_USE_GRAVTREE
+    if(has_raw_v)
+    {
+        let_leaf_matches same = {1};
+        let_leaf_rt_derived_fields(same, *w, raw_v);
+        if(same.ok) {return LET_WIRE_KIND_LEAF_RT;}
+    }
+#endif
+    return LET_WIRE_KIND_LEAF;
 }
 
 /* Decode one record into the form it is installed in: the whole record zeroed, padding included,

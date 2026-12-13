@@ -286,7 +286,11 @@ static int resize_migrate_uvm(void **slot, size_t new_bytes, size_t copy_bytes, 
   const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
   void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc_zero_tail(new_bytes, prefix, label, particle_arena_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
-  if(fresh && *slot && prefix > 0) {parallel_copy_bytes(fresh, *slot, prefix);}
+  if(fresh && *slot && prefix > 0)
+    {
+      if(!gpu_particles_uvm_copy_bytes(fresh, *slot, prefix))
+        {parallel_copy_bytes(fresh, *slot, prefix);}
+    }
   if(*slot) {gpu_particles_uvm_free(*slot);}
   *slot = fresh;
   return 0;
@@ -569,5 +573,6 @@ int resize_particle_storage(int new_maxpart)
   All.MaxPartGas = new_maxpartgas;
   gizmo_gpu_sync_all();   /* All is mirrored per GPU translation unit; the capacity must reach
                              those copies before the next kernel reads it */
+  gpu_particles_arena_prefetch_to_device();
   return 0;
 }

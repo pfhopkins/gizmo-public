@@ -102,6 +102,9 @@ void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
 void force_finish_kick_nodes(void);
 void force_kick_top_shadow_on_treebuild(void);
+/* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node
+ * exchange + install, then the opening tests its host pack evaluated.  Zeros for a build that imported nothing. */
+void let_phase_report_local(long long out[4]);
 
 struct TopNodeKick
 {
@@ -144,6 +147,10 @@ void gravity_note_radius_growth_rates(const int *idx, int n);
 /* Widen every node box above each of idx[0..n), relocated discontinuously in the standing tree (inserted, or a
  * sink re-centred on its accreted mass or moved toward its potential minimum), to hold it; the top-level boxes widened ride the same flush. */
 void gravity_note_set_positions(const int *idx, int n);
+/* Particle i changed type in place in the standing tree (star formation, grain promotion, a FoF sink seed): the source-reach
+ * map's lists for its top leaf hold a reach per type, which need not cover its new type, so that leaf takes the node bound on
+ * every rank from the next flush, as for a placed particle.  Types change only at the end of a step, before that flush. */
+void gravity_note_retyped(int i);
 /* All ranks, once per step, after the kick and before the drift: every rank
  * learns the raised bounds (speed, kernel-length growth rate under dilation,
  * and box length for placed particles) of every top-level node any rank changed since the last flush, and

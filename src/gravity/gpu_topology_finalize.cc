@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>   /* hipMemPrefetchAsync, for the release path below */
 #endif
 #include <exception>
+#include <new>
 #include <string>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -452,11 +453,21 @@ static int shared_tracked_covers(const void *ptr, size_t bytes)
  * error left set would be handed to the next routine that checks, which would stop the run and
  * name a kernel that did nothing wrong.  An error that has broken the device is not hidden by
  * this -- it stays with the device and the next kernel's own check reports it. */
-static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
+static hipError_t shared_prefetch_async(void *ptr, size_t bytes, int destination, hipStream_t stream)
 {
-    const hipError_t rc = hipMemPrefetchAsync(ptr, bytes, destination, 0);
+    const hipError_t rc = hipMemPrefetchAsync(ptr, bytes, destination, stream);
     if(rc != hipSuccess) {(void) hipGetLastError();}
     return rc;
+}
+
+static void shared_prefetch_sync(hipStream_t stream, const char *what)
+{
+    const hipError_t rc = hipStreamSynchronize(stream);
+    if(rc != hipSuccess && !gizmo_gpu_check_last_error(what, 0)) {
+        char reason[512];
+        snprintf(reason, sizeof(reason), "%s: %s", what, hipGetErrorString(rc));
+        gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __func__);
+    }
 }
 #endif
 
@@ -471,7 +482,7 @@ extern "C" int gizmo_gpu_prepare_shared_for_free_async(void *ptr)
     size_t bytes = shared_tracked_take(ptr);
     if(bytes == 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP)
-    if(shared_prefetch(ptr, bytes, hipCpuDeviceId) != hipSuccess)
+    if(shared_prefetch_async(ptr, bytes, hipCpuDeviceId, Kokkos::DefaultExecutionSpace().hip_stream()) != hipSuccess)
     {
         /* Failing to migrate only costs speed: the block is released either way and the
          * answer does not change. */
@@ -498,16 +509,26 @@ extern "C" int gizmo_gpu_prepare_shared_for_free_async(void *ptr)
 extern "C" void gizmo_gpu_prepare_shared_for_free_sync(void)
 {
 #if defined(KOKKOS_ENABLE_HIP)
-    /* Waits for the queued migrations, and -- after a refused one too, whose error was cleared -- for any
-       device work still using the blocks, reporting an earlier asynchronous device error through the
-       check every kernel launch uses rather than dropping it. */
-    if(hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
+    /* Wait for the whole batch, including earlier work on the Kokkos stream when a migration was refused. */
+    shared_prefetch_sync(Kokkos::DefaultExecutionSpace().hip_stream(),
+                         "earlier asynchronous device work (reported while releasing a tree block)");
 #endif
 }
 
 extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
 {
     if(gizmo_gpu_prepare_shared_for_free_async(ptr)) {gizmo_gpu_prepare_shared_for_free_sync();}
+}
+
+extern "C" int gizmo_gpu_register_let_pool_cleanup(void (*release)())
+{
+    static bool registered = false;
+    if(!registered) {
+        try {Kokkos::push_finalize_hook(release);}
+        catch(const std::bad_alloc &) {return 0;}
+        registered = true;
+    }
+    return 1;
 }
 
 /*! Move `n` ranges of shared-space blocks to the device in one bulk migration each, and wait for
@@ -524,6 +545,7 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
 {
 #if defined(KOKKOS_ENABLE_HIP)
     int dev = 0;
+    const hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
     hipError_t refusal = hipGetDevice(&dev);
     int attempted = 0, outside_record = 0;
     if(refusal != hipSuccess) {(void) hipGetLastError();}
@@ -531,7 +553,7 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
         for(int i = 0; i < n; i++) {
             if(!ptrs[i] || bytes[i] == 0) {continue;}
             if(!shared_tracked_covers(ptrs[i], bytes[i])) {outside_record = 1; continue;}
-            const hipError_t rc = shared_prefetch(ptrs[i], bytes[i], dev);
+            const hipError_t rc = shared_prefetch_async(ptrs[i], bytes[i], dev, stream);
             attempted = 1;
             if(rc != hipSuccess) {refusal = rc;}
         }
@@ -549,7 +571,7 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
     /* Waits for the migration, and after any call at all -- a refused one included, whose error was
        cleared -- reports an earlier asynchronous device error through the check every kernel launch
        uses, rather than leaving it to surface later against an innocent kernel. */
-    if(attempted && hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0);}
+    if(attempted) {shared_prefetch_sync(stream, "earlier asynchronous device work (reported while moving shared memory to the device)");}
 #else
     (void) n; (void) ptrs; (void) bytes; (void) what;
 #endif

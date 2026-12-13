@@ -247,12 +247,21 @@ void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const c
  * the old and the new buffer at once and roll back cleanly. NULL is a no-op. */
 void gpu_particles_uvm_free(void *ptr);
 
+/* Copy `nbytes` between two live buffers from gpu_particles_uvm_alloc on the GPU when both are
+ * confirmed device-preferred on a discrete GPU (full HBM bandwidth instead of host XNACK copy).
+ * Returns 1 if the device completed the copy, 0 if the caller should run its host copy. */
+int gpu_particles_uvm_copy_bytes(void *dst, const void *src, size_t nbytes);
+
 /* Accessors. Return NULL / 0 when arena is not currently held. */
 struct particle_data *gpu_particles_arena_P(void);
 struct gas_cell_data *gpu_particles_arena_CellP(void);
 int gpu_particles_arena_capacity(void);
 int gpu_particles_arena_valid(void);
 int gizmo_gpu_memory_is_host_coherent(void);
+
+/* Live-range async prefetch to device HBM on discrete HIP after bulk host writes. */
+void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
+void gpu_particles_arena_prefetch_to_device(void);
 
 #ifdef __cplusplus
 }

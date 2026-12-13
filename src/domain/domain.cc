@@ -14,6 +14,7 @@
 #include "../core/transport_subcycle.h"
 #endif
 #include "domain_key_functions.h"
+#include "domain_cost_functions.h"
 #include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/wakeup_sidecar.h"
@@ -51,6 +52,7 @@ static void domain_particle_layout_changed(const char *reason, int particles_ord
     ghost_exchange_supply_identity_changed(reason);
     if(particles_ordered) {gpu_sidx_notify_owned_reordered();} else {gpu_sidx_notify_owned_changed();}
     gpu_leaf_mirror_note_slots_moved();
+    gpu_particles_arena_prefetch_to_device();
 }
 
 
@@ -201,11 +203,40 @@ static int domain_no_work_recorded = 0;
    history, its current one. */
 static int domain_prepay_armed = 0;
 void domain_arm_step_prepay(int on) {domain_prepay_armed = on;}
-static inline double domain_gravity_work(int i) {return domain_no_work_recorded ? (double) particle_total_cost[i] : 0.1 + (double) P[i].GravWork;}
+/* The costing inputs of the decomposition in progress, one record per particle (domain_cost_functions.h), gathered by
+   the device from the particle records where they live (gpu_domain_particle_records) so the costing and histogram
+   loops below read 32 host-local bytes per particle instead of crossing to device memory several times over.  NULL
+   when the device declined: the dp_* accessors then read P[]/CellP[] directly, as they always did.  Valid from
+   domain_compute_particle_costs to the export flagging (the flags change P[].Type); dropped there. */
+static struct domain_particle_record *g_dprec = NULL;       /* armed view of g_dprec_buf, or NULL */
+static struct domain_particle_record *g_dprec_buf = NULL;   /* host storage, kept between decompositions */
+static size_t g_dprec_cap = 0;
+static void domain_records_drop(void) {g_dprec = NULL;}
+static void domain_records_release(void) {free(g_dprec_buf); g_dprec_buf = NULL; g_dprec_cap = 0; g_dprec = NULL;}
+static inline int dp_type(int i) {return g_dprec ? (int) g_dprec[i].type : (int) P[i].Type;}
+static inline int dp_timebin(int i) {return g_dprec ? (int) g_dprec[i].timebin : (int) P[i].TimeBin;}
+static inline float dp_grav_work(int i) {return g_dprec ? g_dprec[i].grav_work : P[i].GravWork;}
+static inline signed char dp_min_grav_bin(int i) {return g_dprec ? g_dprec[i].min_grav_bin : P[i].MinGravWorkBin;}
+#if defined(GALSF) && !defined(CHIMES)
+static inline float dp_extra_work(int i) {return g_dprec ? g_dprec[i].extra_work : P[i].ExtraWorkEstimate;}
+static inline signed char dp_min_extra_bin(int i) {return g_dprec ? g_dprec[i].min_extra_bin : P[i].MinExtraWorkBin;}
+#endif
+/* gas cells only */
+static inline float dp_hydro_work(int i) {return g_dprec ? g_dprec[i].hydro_work : CellP[i].HydroWorkEstimate;}
+static inline signed char dp_min_hydro_bin(int i) {return g_dprec ? g_dprec[i].min_hydro_bin : CellP[i].MinHydroWorkBin;}
+static inline double dp_gas_work_weight(int i) {return g_dprec ? g_dprec[i].gas_weight : domain_gas_work_weight_core(i, P, CellP);}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+static inline int dp_subcycle_need(int i) {return g_dprec ? g_dprec[i].subcycle_need : domain_transport_subcycle_need_core(i, P, CellP);}
+#endif
+#ifdef SUBFIND
+/* left out of a SUBFIND group decomposition */
+static inline int dp_skip(int i) {return g_dprec ? (int) g_dprec[i].skip : (GrNr >= 0 && P[i].GrNr != GrNr);}
+#endif
+static inline double domain_gravity_work(int i) {return domain_no_work_recorded ? (double) particle_total_cost[i] : 0.1 + (double) dp_grav_work(i);}
 static inline double domain_stellar_work(int i)
 {
 #if defined(GALSF) && !defined(CHIMES)
-    return domain_no_work_recorded ? 0 : domain_stellar_prior_scale * (double) P[i].ExtraWorkEstimate;
+    return domain_no_work_recorded ? 0 : domain_stellar_prior_scale * (double) dp_extra_work(i);
 #else
     return 0;
 #endif
@@ -214,9 +245,9 @@ static inline double domain_hydro_bin_work(int i) {return domain_no_work_recorde
 static inline int domain_stellar_work_bin(int i)
 {
 #if defined(GALSF) && !defined(CHIMES)
-    return domain_work_bin(P[i].MinExtraWorkBin, P[i].TimeBin);
+    return domain_work_bin(dp_min_extra_bin(i), dp_timebin(i));
 #else
-    return P[i].TimeBin;
+    return dp_timebin(i);
 #endif
 }
 static long long totpartcount;
@@ -514,10 +545,10 @@ void domain_init_timebin_costs(void)
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}   /* the same particles domain_compute_particle_costs costed */
+            if(dp_skip(i)) {continue;}   /* the same particles domain_compute_particle_costs costed */
 #endif
             const double grav_work = domain_gravity_work(i), stellar_work = domain_stellar_work(i);
-            const int grav_bin = domain_work_bin(P[i].MinGravWorkBin, P[i].TimeBin);
+            const int grav_bin = domain_work_bin(dp_min_grav_bin(i), dp_timebin(i));
             const int lg = domain_timebin_last_k_lookup(last_k_for_bin, grav_bin, ntb);
             if(lg >= 0) {my_grav[lg] += grav_work;}
             if(stellar_work > 0)
@@ -526,9 +557,9 @@ void domain_init_timebin_costs(void)
                 const int ls = domain_timebin_last_k_lookup(last_k_for_bin, stellar_bin, ntb);
                 if(ls >= 0) {my_grav[ls] += stellar_work;}
             }
-            if(P[i].Type == 0)
+            if(dp_type(i) == 0)
             {
-                const int hydro_bin = domain_work_bin(CellP[i].MinHydroWorkBin, P[i].TimeBin);
+                const int hydro_bin = domain_work_bin(dp_min_hydro_bin(i), dp_timebin(i));
                 const int lh = domain_timebin_last_k_lookup(last_k_for_bin, hydro_bin, ntb);
                 if(lh >= 0) {my_hydro[lh] += domain_hydro_bin_work(i);}
             }
@@ -604,9 +635,8 @@ static size_t g_subcycle_cost_cap = 0;
 /* Single eligibility predicate for s>0 transport subcycle work across total, top-tree refinement, and leaf sums. */
 static inline double domain_subcycle_work(int i)
 {
-    if(P[i].Type != 0) {return 0.0;}
-    const double dt_i = get_particle_timestep_in_physical(i, P);
-    const int n_need = transport_subcycle_need(dt_i, CellP[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
+    if(dp_type(i) != 0) {return 0.0;}
+    const int n_need = dp_subcycle_need(i);
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
@@ -619,7 +649,7 @@ static void domain_init_subcycle_work_total(void)
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+        if(dp_skip(i)) {continue;}
 #endif
         local_sub += domain_subcycle_work(i);
     }
@@ -659,6 +689,7 @@ static void domain_free_aux_cost_arrays(void)
     domainWorkSubcycle = NULL;
 #endif
     domain_trim_sumcost_retained(/*allow_leaf_free=*/!g_domain_particle_leaf_valid);
+    domain_records_drop();
 }
 
 static inline int domain_particle_leaf_cached(int k)
@@ -669,6 +700,56 @@ static inline int domain_particle_leaf_cached(int k)
         if(leaf >= 0) {return leaf;}
     }
     return domain_toptree_leaf(Key[k], topNodes);
+}
+
+/* Hand the device each particle's destination task, DomainTask[domain_particle_leaf_cached(k)], built on the host from
+ * host-local leaves and keys.  Only while the leaf cache is current (the first exchange round of a decomposition);
+ * later rounds, and anything the device declines, run on the host. */
+static int g_domain_dest_on_device = 0;   /* the device holds the destinations of the current slots (until domain_exchange moves them) */
+static void domain_dest_forget(void) {g_domain_dest_on_device = 0; gpu_domain_dest_invalidate();}
+static int domain_dest_to_device(int reuse)
+{
+    if(reuse && g_domain_dest_on_device) {return 1;}
+    domain_dest_forget();
+    if(!gpu_domain_takes(NumPart)) {return 0;}
+    if(!g_domain_particle_leaf_valid || !g_domain_particle_leaf || g_domain_particle_leaf_n != NumPart) {return 0;}
+    std::vector<int> dest;
+    try {dest.resize((size_t) NumPart);} catch(const std::bad_alloc &) {return 0;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
+#endif
+    for(int k = 0; k < NumPart; k++) {dest[(size_t) k] = DomainTask[domain_particle_leaf_cached(k)];}
+    g_domain_dest_on_device = gpu_domain_set_dest(dest.data(), NumPart);
+    return g_domain_dest_on_device;
+}
+
+/* Flag every particle whose top leaf another task owns (Type |= 32) and return the bytes they will take to send, for
+ * domain_countToGo.  grnr: the SUBFIND group being decomposed, -1 for all particles.  The flags change P[].Type, so
+ * the costing records stop describing the particles here. */
+static uint64_t domain_flag_exports(int grnr)
+{
+    domain_records_drop();
+    const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+    const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+    uint64_t flagged_bytes = 0;
+    if(domain_dest_to_device(/*reuse=*/0) && gpu_domain_flag_exports(NumPart, ThisTask, grnr, p_bytes, g_bytes, &flagged_bytes)) {return flagged_bytes;}
+    flagged_bytes = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: flagged_bytes) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
+    for(int k = 0; k < NumPart; k++)
+    {
+#ifdef SUBFIND
+        if(grnr >= 0 && P[k].GrNr != grnr) {continue;}
+#endif
+        if(DomainTask[domain_particle_leaf_cached(k)] != ThisTask)
+        {
+            P[k].Type |= 32;
+            flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
+        }
+    }
+    (void) grnr;
+    return flagged_bytes;
 }
 
 /* top-tree leaves asked for per domain segment; below 1 a top tree could hold fewer leaves than segments */
@@ -976,6 +1057,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     t1 = my_second();
 
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
+    domain_records_drop();
+    domain_dest_forget();
+    gpu_domain_release();   /* the device scratch of this decomposition */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
@@ -983,10 +1067,11 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * bad-stop on the first offender and poll AFTER the loop -- all ranks call
      * the poll (one domain-phase Allreduce on the clean path). */
     int first_bad_type = NumPart;
+    const int type_check_on_device = gpu_domain_first_bad_type(NumPart, &first_bad_type);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(min:first_bad_type) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-    for(i = 0; i < NumPart; i++) {
+    for(i = 0; i < (type_check_on_device ? 0 : NumPart); i++) {
         if(P[i].Type > 5 || P[i].Type < 0) {
             if(i < first_bad_type) {first_bad_type = i;}
         }
@@ -1117,7 +1202,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
        and before anything has been freed or rebuilt.  The test is the exact validity condition
        rather than a padded one, so it fires only when a key would actually be wrong. */
     int extent_outgrown_local = 0;
-    if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
+    if(gpu_domain_extent_outgrown(NumPart, &extent_outgrown_local)) {}   /* on the device, where the positions live */
+    else if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
     {   /* on all threads: only whether any particle fails the test matters, so there is no early exit to keep */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:extent_outgrown_local)
@@ -1170,12 +1256,15 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     /* recompute keys for particles that may have drifted across cell boundaries */
     Key = PersistentKey; /* reuse persistent key storage directly */
+    if(!gpu_domain_peano_keys(Key, NumPart))
+    {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-    for(int k = 0; k < NumPart; k++)
-    {
-        Key[k] = domain_peano_key(k);
+        for(int k = 0; k < NumPart; k++)
+        {
+            Key[k] = domain_peano_key(k);
+        }
     }
 
     /* Lightweight repartition keeps the existing global TopNodes untouched: domain_toptree_leaf()
@@ -1389,24 +1478,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
 
     /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
-    {
-        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
-        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
-        uint64_t flagged_bytes = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+: flagged_bytes) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
-#endif
-        for(int k = 0; k < NumPart; k++)
-        {
-            if(DomainTask[domain_particle_leaf_cached(k)] != ThisTask)
-            {
-                P[k].Type |= 32;
-                flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
-            }
-        }
-        domain_flagged_export_bytes = flagged_bytes;
-        domain_flagged_bytes_valid = 1;
-    }
+    domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1);
+    domain_flagged_bytes_valid = 1;
 
     /* exchange particles */
     int ret; size_t exchange_limit;
@@ -1445,6 +1518,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_particle_leaf_valid = 0;
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
+    domain_dest_forget();
+    gpu_domain_release();   /* the device scratch of this repartition */
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
@@ -3140,6 +3215,7 @@ static void domain_light_free_work_arrays(void)
     myfree(toGetGas); myfree(toGet); myfree(toGoGas); myfree(toGo);
     myfree(domainCountGas); myfree(domainCount); myfree(domainWorkGas); myfree(domainWork);
     myfree(particle_hydro_cost); myfree(particle_total_cost);
+    domain_records_drop();
 }
 
 /* The largest share of any balanced quantity (work, particles, gas work, gas cells, and with DOMAIN_TIMEBINS=1 the work of
@@ -3277,34 +3353,8 @@ void domain_allocate_trick(void)
     they may end up all bunched onto the same processor */
 /* Hydro work weight of one active step of a gas cell: cells with more neighbours cost more, and the
    physics modules whose cost is dominated by dense gas weight it further. An estimate, summed over the
-   cell's active steps into CellP[].HydroWorkEstimate. */
-static double domain_gas_work_weight(int i)
-{
-    double nngb_reduced = P[i].NumNgb; /* stored as the cube root (density.cc), so cube it back */
-#if (NUMDIMS==3)
-    double weight = nngb_reduced*nngb_reduced*nngb_reduced / All.DesNumNgb;
-#elif (NUMDIMS==2)
-    double weight = nngb_reduced*nngb_reduced / All.DesNumNgb;
-#else
-    double weight = nngb_reduced / All.DesNumNgb;
-#endif
-    if(weight < 0.5) {weight = 0.5;} // floor //
-#ifdef CHIMES
-    /* With CHIMES, cost is dominated by the chemistry, particularly in dense gas. We therefore boost the cost factor of gas particles with nH >~ 1 cm^-3. */
-    {double nH_cgs = CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; if(nH_cgs > 1) {weight = 10.0;}}
-#endif
-#ifdef CRFLUID_EVOLVE_SPECTRUM // again, cost totally dominated by dense gas here, this helps significantly
-    {double nH_cgs = CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; if(nH_cgs > 1) {weight *= 100.;} else {weight *= 10.;}}
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    {
-        double dt_i = get_particle_timestep_in_physical(i, P);
-        int n_need = transport_subcycle_need(dt_i, CellP[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
-        if(n_need > 1) {weight *= (1.0 + 0.5 * (double)(n_need - 1));}
-    }
-#endif
-    return weight;
-}
+   cell's active steps into CellP[].HydroWorkEstimate.  One definition for host and device: domain_cost_functions.h. */
+static double domain_gas_work_weight(int i) {return domain_gas_work_weight_core(i, P, CellP);}
 
 #if defined(GALSF) && !defined(CHIMES)
 /* Provisional prior for the feedback work of a star particle, per active step: every star-particle type
@@ -3397,12 +3447,35 @@ void domain_merge_work_history(int i, int j)
    a gas cell's per-step hydro weight, a star particle's age weight, nothing for anything else. */
 static double domain_a_priori_cost_multiplier(int i)
 {
-    if(P[i].Type == 0) {return domain_gas_work_weight(i);}
+    const int type = dp_type(i);
+    if(type == 0) {return dp_gas_work_weight(i);}
 #if defined(GALSF) && !defined(CHIMES)
-    return domain_star_age_work_weight(i);
+    /* the age weight is read from the particle (its cosmological age is evaluated on the host only), so only candidates are */
+    return is_galsf_stellar_candidate_type(type, All.ComovingIntegrationOn) ? domain_star_age_work_weight(i) : 0;
 #else
     return 0;
 #endif
+}
+
+/* Gather the costing records of the decomposition in progress on the device (g_dprec), or leave the accessors on
+   P[]/CellP[] where it declines.  Either way the loops that read them compute the same bits. */
+static void domain_records_gather(void)
+{
+    domain_records_drop();
+    if(!gpu_domain_takes(NumPart)) {return;}
+    if((size_t) NumPart > g_dprec_cap)
+    {
+        domain_records_release();
+        g_dprec_buf = (struct domain_particle_record *) malloc((size_t) NumPart * sizeof(struct domain_particle_record));
+        if(!g_dprec_buf) {return;}
+        g_dprec_cap = (size_t) NumPart;
+    }
+#ifdef SUBFIND
+    const int grnr = GrNr;
+#else
+    const int grnr = -1;
+#endif
+    if(gpu_domain_particle_records(g_dprec_buf, NumPart, grnr)) {g_dprec = g_dprec_buf;}   /* armed only once complete */
 }
 
 static void domain_compute_particle_costs(void)
@@ -3410,6 +3483,7 @@ static void domain_compute_particle_costs(void)
     /* global sums: [0] sum(w * GravWork) over stars, [1] sum(ExtraWorkEstimate), [2] sum(0.1 + GravWork), [3] sum(hydro),
        [4] all recorded work. Per-thread partials are merged in ascending thread ID order
        so float sums remain deterministic for a given thread count. */
+    domain_records_gather();
     double sums[5] = {0, 0, 0, 0, 0};
     domain_no_work_recorded = 0;
     const int prepay = domain_prepay_armed && !UseAllParticles;   /* step-loop decompositions only */
@@ -3434,18 +3508,18 @@ static void domain_compute_particle_costs(void)
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+            if(dp_skip(i)) {continue;}
 #endif
             s2 += domain_gravity_work(i);
-            s4 += (double) P[i].GravWork;
+            s4 += (double) dp_grav_work(i);
 #if defined(GALSF) && !defined(CHIMES)
-            s4 += (double) P[i].ExtraWorkEstimate;
+            s4 += (double) dp_extra_work(i);
 #endif
-            if(P[i].Type == 0) {s4 += (double) CellP[i].HydroWorkEstimate;}
-            if(P[i].Type == 0) {s3 += (double) CellP[i].HydroWorkEstimate;}
-            if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {s3 += domain_gas_work_weight(i);}
+            if(dp_type(i) == 0) {s4 += (double) dp_hydro_work(i);}
+            if(dp_type(i) == 0) {s3 += (double) dp_hydro_work(i);}
+            if(prepay && dp_type(i) == 0 && TimeBinActive[dp_timebin(i)]) {s3 += dp_gas_work_weight(i);}
 #if defined(GALSF) && !defined(CHIMES)
-            if(P[i].ExtraWorkEstimate > 0) {s0 += domain_star_age_work_weight(i) * (double) P[i].GravWork; s1 += (double) P[i].ExtraWorkEstimate;}
+            if(dp_extra_work(i) > 0) {s0 += domain_star_age_work_weight(i) * (double) dp_grav_work(i); s1 += (double) dp_extra_work(i);}
 #endif
         }
         if(nth > 1)
@@ -3462,18 +3536,18 @@ static void domain_compute_particle_costs(void)
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+        if(dp_skip(i)) {continue;}
 #endif
         sums[2] += domain_gravity_work(i);
-        sums[4] += (double) P[i].GravWork;
+        sums[4] += (double) dp_grav_work(i);
 #if defined(GALSF) && !defined(CHIMES)
-        sums[4] += (double) P[i].ExtraWorkEstimate;
+        sums[4] += (double) dp_extra_work(i);
 #endif
-        if(P[i].Type == 0) {sums[4] += (double) CellP[i].HydroWorkEstimate;}
-        if(P[i].Type == 0) {sums[3] += (double) CellP[i].HydroWorkEstimate;}
-        if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {sums[3] += domain_gas_work_weight(i);}
+        if(dp_type(i) == 0) {sums[4] += (double) dp_hydro_work(i);}
+        if(dp_type(i) == 0) {sums[3] += (double) dp_hydro_work(i);}
+        if(prepay && dp_type(i) == 0 && TimeBinActive[dp_timebin(i)]) {sums[3] += dp_gas_work_weight(i);}
 #if defined(GALSF) && !defined(CHIMES)
-        if(P[i].ExtraWorkEstimate > 0) {sums[0] += domain_star_age_work_weight(i) * (double) P[i].GravWork; sums[1] += (double) P[i].ExtraWorkEstimate;}
+        if(dp_extra_work(i) > 0) {sums[0] += domain_star_age_work_weight(i) * (double) dp_grav_work(i); sums[1] += (double) dp_extra_work(i);}
 #endif
     }
 #endif
@@ -3507,11 +3581,11 @@ static void domain_compute_particle_costs(void)
             for(int i = 0; i < NumPart; i++)
             {
 #ifdef SUBFIND
-                if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+                if(dp_skip(i)) {continue;}
 #endif
-                nt[P[i].Type]++;
+                nt[dp_type(i)]++;
                 const double total = (1 + domain_a_priori_cost_multiplier(i)) * 0.1;
-                const double hydro = (P[i].Type == 0 && (TimeBinActive[P[i].TimeBin] || UseAllParticles)) ? 0.1 : 0;
+                const double hydro = (dp_type(i) == 0 && (TimeBinActive[dp_timebin(i)] || UseAllParticles)) ? 0.1 : 0;
                 particle_total_cost[i] = (float) total;
                 particle_hydro_cost[i] = (float) hydro;
                 gc += total;
@@ -3532,11 +3606,11 @@ static void domain_compute_particle_costs(void)
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+            if(dp_skip(i)) {continue;}
 #endif
-            NtypeLocal[P[i].Type]++;
+            NtypeLocal[dp_type(i)]++;
             const double total = (1 + domain_a_priori_cost_multiplier(i)) * 0.1;
-            const double hydro = (P[i].Type == 0 && (TimeBinActive[P[i].TimeBin] || UseAllParticles)) ? 0.1 : 0;
+            const double hydro = (dp_type(i) == 0 && (TimeBinActive[dp_timebin(i)] || UseAllParticles)) ? 0.1 : 0;
             particle_total_cost[i] = (float) total;
             particle_hydro_cost[i] = (float) hydro;
             gravcost += total;
@@ -3573,12 +3647,12 @@ static void domain_compute_particle_costs(void)
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+            if(dp_skip(i)) {continue;}
 #endif
-            nt[P[i].Type]++;
+            nt[dp_type(i)]++;
             const double grav = domain_gravity_work(i) + domain_stellar_work(i);
-            double hydro = (P[i].Type == 0) ? (double) CellP[i].HydroWorkEstimate : 0;
-            if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {hydro += domain_gas_work_weight(i);}
+            double hydro = (dp_type(i) == 0) ? (double) dp_hydro_work(i) : 0;
+            if(prepay && dp_type(i) == 0 && TimeBinActive[dp_timebin(i)]) {hydro += dp_gas_work_weight(i);}
             const double total = grav * inv_grav_total + hydro * inv_hydro_total;
             particle_total_cost[i] = (float) total;
             particle_hydro_cost[i] = (float) hydro;
@@ -3600,12 +3674,12 @@ static void domain_compute_particle_costs(void)
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+        if(dp_skip(i)) {continue;}
 #endif
-        NtypeLocal[P[i].Type]++;
+        NtypeLocal[dp_type(i)]++;
         const double grav = domain_gravity_work(i) + domain_stellar_work(i);
-        double hydro = (P[i].Type == 0) ? (double) CellP[i].HydroWorkEstimate : 0;
-        if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {hydro += domain_gas_work_weight(i);}
+        double hydro = (dp_type(i) == 0) ? (double) dp_hydro_work(i) : 0;
+        if(prepay && dp_type(i) == 0 && TimeBinActive[dp_timebin(i)]) {hydro += dp_gas_work_weight(i);}
         const double total = grav * inv_grav_total + hydro * inv_hydro_total;
         particle_total_cost[i] = (float) total;
         particle_hydro_cost[i] = (float) hydro;
@@ -3744,12 +3818,12 @@ int domain_decompose(void)
         for(int n = 0; n < NumPart; n++)
         {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
+            if(dp_skip(n)) {continue;}
 #endif
             double c = 0.0;
 #if (DOMAIN_TIMEBINS == 1)
             const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n);
-            const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin);
+            const int grav_bin_ = domain_work_bin(dp_min_grav_bin(n), dp_timebin(n));
             const double gn = (grav_bin_ >= 0 && grav_bin_ < TIMEBINS) ? grav_norm_sum[grav_bin_] : ((grav_bin_ < 0) ? grav_norm_all : 0.0);
             c += gn * grav_work_;
             if(stellar_work_ > 0.0) {
@@ -3757,8 +3831,8 @@ int domain_decompose(void)
                 const double sn = (stellar_bin_ >= 0 && stellar_bin_ < TIMEBINS) ? grav_norm_sum[stellar_bin_] : ((stellar_bin_ < 0) ? grav_norm_all : 0.0);
                 c += sn * stellar_work_;
             }
-            if(P[n].Type == 0) {
-                const int hydro_bin_ = domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin);
+            if(dp_type(n) == 0) {
+                const int hydro_bin_ = domain_work_bin(dp_min_hydro_bin(n), dp_timebin(n));
                 const double hn = (hydro_bin_ >= 0 && hydro_bin_ < TIMEBINS) ? hydro_norm_sum[hydro_bin_] : ((hydro_bin_ < 0) ? hydro_norm_all : 0.0);
                 c += hn * domain_hydro_bin_work(n);
             }
@@ -3933,28 +4007,12 @@ int domain_decompose(void)
     MPI_Bcast(&All.DomainFacWorkGas, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     /* flag the particles that need to be exported and accumulate exact export bytes */
-    {
-        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
-        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
-        uint64_t flagged_bytes = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+: flagged_bytes) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
-#endif
-        for(int k = 0; k < NumPart; k++)
-        {
 #ifdef SUBFIND
-            if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+    domain_flagged_export_bytes = domain_flag_exports(GrNr);
+#else
+    domain_flagged_export_bytes = domain_flag_exports(-1);
 #endif
-            const int leaf = domain_particle_leaf_cached(k);
-            if(DomainTask[leaf] != ThisTask)
-            {
-                P[k].Type |= 32;
-                flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
-            }
-        }
-        domain_flagged_export_bytes = flagged_bytes;
-        domain_flagged_bytes_valid = 1;
-    }
+    domain_flagged_bytes_valid = 1;
 
     int iter = 0, ret;
     size_t exchange_limit;
@@ -4110,6 +4168,7 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
       copy_src = src_start + n_move - shift;
       copy_n   = shift;
     }
+  const int p_on_device = gpu_domain_move_range(copy_dst, copy_src, copy_n);   /* the records move where they live */
 #ifdef _OPENMP
   if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, copy_n))
     {
@@ -4123,7 +4182,7 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
             const int hi = (int)(((long long) copy_n * (tid + 1)) / nt);
             if(hi > lo)
               {
-                memcpy(P + copy_dst + lo, P + copy_src + lo, (size_t)(hi - lo) * psz);
+                if(!p_on_device) {memcpy(P + copy_dst + lo, P + copy_src + lo, (size_t)(hi - lo) * psz);}
                 memcpy(Key + copy_dst + lo, Key + copy_src + lo, (size_t)(hi - lo) * ksz);
               }
           }
@@ -4131,14 +4190,64 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
         }
     }
 #endif
-  memcpy(P + copy_dst, P + copy_src, (size_t) copy_n * psz);
+  if(!p_on_device) {memcpy(P + copy_dst, P + copy_src, (size_t) copy_n * psz);}
   memcpy(Key + copy_dst, Key + copy_src, (size_t) copy_n * ksz);
+}
+
+/* Move the particles in slots src[s] to slots dst[s] (with their gas cells if with_cells), the two sets disjoint:
+ * the records on the device where it takes the move, the keys on the host where they live. */
+static void domain_move_particle_slots(const std::vector<int> &dst, const std::vector<int> &src, int with_cells)
+{
+  const int n_moves = (int) dst.size();
+  if(n_moves <= 0) {return;}
+  const int on_device = gpu_domain_move_records(dst.data(), src.data(), n_moves, with_cells);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_moves))
+#endif
+  for(int s = 0; s < n_moves; s++)
+    {
+      const int d = dst[s], sr = src[s];
+      if(!on_device) {P[d] = P[sr]; if(with_cells) {CellP[d] = CellP[sr];}}
+      Key[d] = Key[sr];
+    }
+}
+
+/* Passes 1 and 2 of domain_exchange on the device: the flagged particles are classified, packed into the send
+ * buffers in the host's order (gas first, by destination, by slot), and unflagged.  Fills count[]/count_gas[],
+ * dst_rank[] and keyBuf[] as the host passes do.  The records land in partBuf/gasBuf, or with `direct` in device
+ * buffers MPI sends from (*part_dev, *gas_dev; gpu_domain_free_send_buffers after the sends).  Returns 0, with
+ * nothing changed, where the device declines -- including when the leaf cache the destinations come from is stale. */
+static int domain_exchange_pack_on_device(long count_togo, long count_togo_gas, long *count, long *count_gas, int *dst_rank,
+                                          peanokey *keyBuf, struct particle_data *partBuf, struct gas_cell_data *gasBuf,
+                                          int direct, struct particle_data **part_dev, struct gas_cell_data **gas_dev)
+{
+  *part_dev = NULL; *gas_dev = NULL;
+  if(count_togo <= 0 || !gpu_domain_takes(NumPart) || !domain_dest_to_device(/*reuse=*/1)) {return 0;}
+  std::vector<unsigned long long> order;
+  try {order.resize((size_t) count_togo);} catch(const std::bad_alloc &) {return 0;}
+  if(!gpu_domain_pack_exports(NumPart, NTask, toGo, toGoGas, count_togo, count_togo_gas, direct, order.data(),
+                              partBuf, gasBuf, part_dev, gas_dev)) {return 0;}
+  for(int r = 0; r < NTask; r++) {count_gas[r] = toGoGas[r]; count[r] = toGo[r] - toGoGas[r];}
+  /* order[] holds distinct local slot indices k, so each j writes unique keyBuf[j] and dst_rank[k]. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, count_togo))
+#endif
+  for(long j = 0; j < count_togo; j++)
+    {
+      const unsigned long long b = order[(size_t) j] >> 32;
+      const int k = (int) (order[(size_t) j] & 0xFFFFFFFFull);
+      const int r = (b < (unsigned long long) NTask) ? (int) b : (int) (b - (unsigned long long) NTask);
+      dst_rank[k] = r;
+      keyBuf[j] = Key[k];
+    }
+  return 1;
 }
 
 void domain_exchange(void)
 {
     gravity_last_ninter_invalidate();
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
+  domain_records_drop();   /* the slots are about to move */
   long count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
   long *count, *count_gas, *offset, *offset_gas;
   long *count_recv, *count_recv_gas, *offset_recv, *offset_recv_gas;
@@ -4209,6 +4318,31 @@ void domain_exchange(void)
 
 
 #ifndef CHIMES
+  /* Agree collectively once (and if All.CommChunkSize ever changes) on whether every rank can
+   * receive directly into P/CellP and on a common per-message byte cap so every rank enters the
+   * exact same MPI exchange schedule without two redundant Allreduces per exchange. */
+  static int s_exch_cap_ready = 0;
+  static double s_exch_chunk_mb = -1.0;
+  static int s_exch_any_staged = 0;
+  static unsigned long long s_exch_cap_min = 0;
+  if(!s_exch_cap_ready || All.CommChunkSize != s_exch_chunk_mb)
+    {
+      int local_staged = gizmo_particle_storage_needs_staged_mpi_receive() ? 1 : 0;
+      size_t local_cap = comm_chunk_bytes();
+      if(local_cap > (size_t) INT_MAX) {local_cap = (size_t) INT_MAX;}
+      unsigned long long cap_local = (unsigned long long) local_cap;
+      MPI_Allreduce(&local_staged, &s_exch_any_staged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      MPI_Allreduce(&cap_local, &s_exch_cap_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+      s_exch_chunk_mb = All.CommChunkSize;
+      s_exch_cap_ready = 1;
+    }
+  const int any_staged = s_exch_any_staged;
+  /* What the sends read: the host pack buffers, or -- when the device packed them and MPI reads device memory on
+   * the non-blocking path below -- device buffers, so the records never cross to the host.  Receivers are unaffected. */
+  struct particle_data *sendPart = partBuf;
+  struct gas_cell_data *sendGas = gasBuf;
+  struct particle_data *sendPartDev = NULL;
+  struct gas_cell_data *sendGasDev = NULL;
   if(count_togo > 0)
     {
       const int old_N_gas = N_gas;
@@ -4250,6 +4384,17 @@ void domain_exchange(void)
 
       if(parallel_pack_ok)
         {
+          /* Pass 1 + 2 on the device where it takes them (the same packing order, buffers, counts and flags).
+           * Keep domain_exchange MPI sends host-staged (partBuf/gasBuf) and receives direct into P/CellP:
+           * GPU pack + single D2H copy avoids both multi-GB parked raw hipMalloc wire buffers and Cray GTL
+           * hipIpcOpenMemHandle faults under MPICH_GPU_IPC_ENABLED=1 while letting MPI write received particles
+           * directly into P/CellP with zero extra host receive buffer or chunked H2D staging overhead. */
+          const int direct_send = 0;
+          const int device_packed = domain_exchange_pack_on_device(count_togo, count_togo_gas, count, count_gas, dst_rank.data(), keyBuf,
+                                                                   partBuf, gasBuf, direct_send, &sendPartDev, &sendGasDev);
+          if(sendPartDev) {sendPart = sendPartDev; if(sendGasDev) {sendGas = sendGasDev;}}
+          if(!device_packed)
+          {
           /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
            * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
 #ifdef _OPENMP
@@ -4320,6 +4465,7 @@ void domain_exchange(void)
                   }
               }
           }
+          }
 
 #ifdef GALSF_RESOLVEDISM_RECORDS
           /* records travel with their stars, in the packed (= receive) order of each destination */
@@ -4340,17 +4486,7 @@ void domain_exchange(void)
                   swap_src.push_back(hi);
                   lo++; hi--;
                 }
-              const int n_swaps = (int) swap_dst.size();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
-#endif
-              for(int s = 0; s < n_swaps; s++)
-                {
-                  const int d = swap_dst[s], src = swap_src[s];
-                  P[d]     = P[src];
-                  CellP[d] = CellP[src];
-                  Key[d]   = Key[src];
-                }
+              domain_move_particle_slots(swap_dst, swap_src, /*with_cells=*/1);
             }
           if((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
             {
@@ -4366,16 +4502,7 @@ void domain_exchange(void)
                   swap_src.push_back(hi);
                   lo++; hi--;
                 }
-              const int n_swaps = (int) swap_dst.size();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
-#endif
-              for(int s = 0; s < n_swaps; s++)
-                {
-                  const int d = swap_dst[s], src = swap_src[s];
-                  P[d]   = P[src];
-                  Key[d] = Key[src];
-                }
+              domain_move_particle_slots(swap_dst, swap_src, /*with_cells=*/0);
             }
           /* Place surviving non-gas directly at its final post-receive offset (single shift). */
           const int final_other_start = new_N_gas + (int) count_get_gas;
@@ -4542,25 +4669,6 @@ void domain_exchange(void)
 
 
 #if !defined(CHIMES)
-  /* Agree collectively once (and if All.CommChunkSize ever changes) on whether every rank can
-   * receive directly into P/CellP and on a common per-message byte cap so every rank enters the
-   * exact same MPI exchange schedule without two redundant Allreduces per exchange. */
-  static int s_exch_cap_ready = 0;
-  static double s_exch_chunk_mb = -1.0;
-  static int s_exch_any_staged = 0;
-  static unsigned long long s_exch_cap_min = 0;
-  if(!s_exch_cap_ready || All.CommChunkSize != s_exch_chunk_mb)
-    {
-      int local_staged = gizmo_particle_storage_needs_staged_mpi_receive() ? 1 : 0;
-      size_t local_cap = comm_chunk_bytes();
-      if(local_cap > (size_t) INT_MAX) {local_cap = (size_t) INT_MAX;}
-      unsigned long long cap_local = (unsigned long long) local_cap;
-      MPI_Allreduce(&local_staged, &s_exch_any_staged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-      MPI_Allreduce(&cap_local, &s_exch_cap_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-      s_exch_chunk_mb = All.CommChunkSize;
-      s_exch_cap_ready = 1;
-    }
-  const int any_staged = s_exch_any_staged;
   const unsigned long long cap_min = s_exch_cap_min;
   if(!any_staged)
     {
@@ -4623,10 +4731,10 @@ void domain_exchange(void)
           for(int sh = s0; sh < s1; sh++)
             {
               const int dst = (ThisTask + sh) % NTask;
-              post_isend(partBuf + offset_gas[dst], (size_t) count_gas[dst] * sizeof(struct particle_data), dst, TAG_PDATA_GAS);
-              post_isend(gasBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(struct gas_cell_data), dst, TAG_GASDATA);
+              post_isend(sendPart + offset_gas[dst], (size_t) count_gas[dst] * sizeof(struct particle_data), dst, TAG_PDATA_GAS);
+              post_isend(sendGas + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(struct gas_cell_data), dst, TAG_GASDATA);
               post_isend(keyBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(peanokey),             dst, TAG_KEY_GAS);
-              post_isend(partBuf + offset[dst],     (size_t) count[dst]     * sizeof(struct particle_data), dst, TAG_PDATA);
+              post_isend(sendPart + offset[dst],     (size_t) count[dst]     * sizeof(struct particle_data), dst, TAG_PDATA);
               post_isend(keyBuf + offset[dst],      (size_t) count[dst]     * sizeof(peanokey),             dst, TAG_KEY);
             }
           if(use_vec_reqs) {
@@ -4646,13 +4754,13 @@ void domain_exchange(void)
                   const size_t sg_p = (size_t) count_gas[target] * sizeof(struct particle_data);
                   const size_t rg_p = (size_t) count_recv_gas[target] * sizeof(struct particle_data);
                   if(sg_p > max_nb_bytes || rg_p > max_nb_bytes)
-                    {MPI_Sizelimited_Sendrecv(partBuf + offset_gas[target], sg_p > max_nb_bytes ? sg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS,
-                                              P + offset_recv_gas[target],  rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                    {MPI_Sizelimited_Sendrecv(sendPart + offset_gas[target], sg_p > max_nb_bytes ? sg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS,
+                                              P + offset_recv_gas[target],   rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t sg_c = (size_t) count_gas[target] * sizeof(struct gas_cell_data);
                   const size_t rg_c = (size_t) count_recv_gas[target] * sizeof(struct gas_cell_data);
                   if(sg_c > max_nb_bytes || rg_c > max_nb_bytes)
-                    {MPI_Sizelimited_Sendrecv(gasBuf + offset_gas[target],      sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
-                                              CellP + offset_recv_gas[target],  rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                    {MPI_Sizelimited_Sendrecv(sendGas + offset_gas[target],   sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
+                                              CellP + offset_recv_gas[target], rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t sg_k = (size_t) count_gas[target] * sizeof(peanokey);
                   const size_t rg_k = (size_t) count_recv_gas[target] * sizeof(peanokey);
                   if(sg_k > max_nb_bytes || rg_k > max_nb_bytes)
@@ -4661,8 +4769,8 @@ void domain_exchange(void)
                   const size_t so_p = (size_t) count[target] * sizeof(struct particle_data);
                   const size_t ro_p = (size_t) count_recv[target] * sizeof(struct particle_data);
                   if(so_p > max_nb_bytes || ro_p > max_nb_bytes)
-                    {MPI_Sizelimited_Sendrecv(partBuf + offset[target], so_p > max_nb_bytes ? so_p : 0, MPI_BYTE, target, TAG_PDATA,
-                                              P + offset_recv[target],  ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                    {MPI_Sizelimited_Sendrecv(sendPart + offset[target], so_p > max_nb_bytes ? so_p : 0, MPI_BYTE, target, TAG_PDATA,
+                                              P + offset_recv[target],   ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t so_k = (size_t) count[target] * sizeof(peanokey);
                   const size_t ro_k = (size_t) count_recv[target] * sizeof(peanokey);
                   if(so_k > max_nb_bytes || ro_k > max_nb_bytes)
@@ -4682,12 +4790,12 @@ void domain_exchange(void)
 	{
 	  if(count_gas[target] > 0 || count_recv_gas[target] > 0)
 	    {
-            MPI_Sendrecv_into_particle_storage(partBuf + offset_gas[target], count_gas[target] * sizeof(struct particle_data),
+            MPI_Sendrecv_into_particle_storage(sendPart + offset_gas[target], count_gas[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA_GAS,
 			   P + offset_recv_gas[target], count_recv_gas[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 1);
 
-            MPI_Sendrecv_into_particle_storage(gasBuf + offset_gas[target], count_gas[target] * sizeof(struct gas_cell_data),
+            MPI_Sendrecv_into_particle_storage(sendGas + offset_gas[target], count_gas[target] * sizeof(struct gas_cell_data),
 			   MPI_BYTE, target, TAG_GASDATA,
 			   CellP + offset_recv_gas[target],
 			   count_recv_gas[target] * sizeof(struct gas_cell_data), MPI_BYTE, target,
@@ -4726,7 +4834,7 @@ void domain_exchange(void)
 	       * × sizeof(struct particle_data)~400 B exceeds int_max for the
 	       * MPI_Sendrecv byte count. The gas branch above already uses this
 	       * wrapper for the same reason. */
-	      MPI_Sendrecv_into_particle_storage(partBuf + offset[target], count[target] * sizeof(struct particle_data),
+	      MPI_Sendrecv_into_particle_storage(sendPart + offset[target], count[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA,
 			   P + offset_recv[target], count_recv[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 1);
@@ -4761,6 +4869,10 @@ void domain_exchange(void)
   NumPart += count_get;
   N_gas += count_get_gas;
   g_domain_particle_leaf_valid = 0;
+#ifndef CHIMES
+  gpu_domain_free_send_buffers(sendPartDev, sendGasDev);   /* every send has completed */
+#endif
+  domain_dest_forget();   /* the particle slots moved */
 
 
   /* Defensive post-exchange occupancy checks. The predictive caller guard
@@ -5666,8 +5778,17 @@ int domain_countToGo(size_t nlimit)
     if(package >= nlimit) {endrun(90000017);}
 
     int parallel_done = 0;
+    if(package < nlimit && domain_flagged_bytes_valid && domain_flagged_export_bytes < (uint64_t)(nlimit - package))
+    {   /* everything flagged fits: count and flag on the device where it holds the destinations (integer counts, exact) */
+#ifdef SUBFIND
+        const int grnr = GrNr;
+#else
+        const int grnr = -1;
+#endif
+        parallel_done = gpu_domain_count_togo(NumPart, ThisTask, NTask, grnr, toGo, toGoGas);
+    }
 #ifdef _OPENMP
-    if(package < nlimit && domain_flagged_bytes_valid
+    if(!parallel_done && package < nlimit && domain_flagged_bytes_valid
        && domain_flagged_export_bytes < (uint64_t)(nlimit - package)
        && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
     {
@@ -6264,28 +6385,32 @@ int domain_determineTopTree(void)
   /* Compute Peano-Hilbert keys for all particles */
 #ifdef SUBFIND
   /* With SUBFIND, some particles may be skipped, so compute keys in parallel then compact */
+  if(!gpu_domain_peano_keys(Key, NumPart))
+    {
   #ifdef _OPENMP
   #pragma omp parallel for schedule(static)
   #endif
-  for(i = 0; i < NumPart; i++)
-    {
-      Key[i] = domain_peano_key(i);
+      for(i = 0; i < NumPart; i++)
+        {
+          Key[i] = domain_peano_key(i);
+        }
     }
   for(i = 0, count = 0; i < NumPart; i++)
     {
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+      if(dp_skip(i)) {continue;}
       mp[count].key = Key[i];
       mp[count].index = i;
       count++;
     }
 #else
   /* Without SUBFIND, count == i always, so the loop is embarrassingly parallel */
+  const int keys_on_device = gpu_domain_peano_keys(Key, NumPart);   /* from the positions where they live */
   #ifdef _OPENMP
   #pragma omp parallel for schedule(static)
   #endif
   for(i = 0; i < NumPart; i++)
     {
-      mp[i].key = Key[i] = domain_peano_key(i);
+      mp[i].key = keys_on_device ? Key[i] : (Key[i] = domain_peano_key(i));
       mp[i].index = i;
     }
   count = NumPart;
@@ -6655,14 +6780,14 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
   #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
-      const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin); \
+      const int grav_bin_ = domain_work_bin(dp_min_grav_bin(n), dp_timebin(n)); \
       const int lg_ = domain_timebin_last_k_lookup(last_k_for_bin, grav_bin_, ntb); \
       if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) (stride) + (size_t) (no)] += (float) grav_work_;} \
       if(stellar_work_ > 0.0) { \
           const int ls_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_stellar_work_bin(n), ntb); \
           if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) (stride) + (size_t) (no)] += (float) stellar_work_;} } \
-      if(P[n].Type == 0) { \
-          const int lh_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin), ntb); \
+      if(dp_type(n) == 0) { \
+          const int lh_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_work_bin(dp_min_hydro_bin(n), dp_timebin(n)), ntb); \
           if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) (stride) + (size_t) (no)] += (float) domain_hydro_bin_work(n);} \
           wkg[no] += particle_hydro_cost[n]; cntg[no] += 1; } \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
@@ -6672,7 +6797,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
     { wk[no] += particle_total_cost[n]; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; \
-      if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
+      if(dp_type(n) == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
 
   int parallel_ran = 0;
@@ -6713,7 +6838,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
       for(int p = 0; p < NumPart; p++)
       {
 #ifdef SUBFIND
-        if(GrNr >= 0 && P[p].GrNr != GrNr) {pleaf_out[p] = -1; continue;}
+        if(dp_skip(p)) {pleaf_out[p] = -1; continue;}
 #endif
         const int leaf = domain_toptree_leaf(Key[p], topNodes);
         pleaf_out[p] = leaf;
@@ -6983,7 +7108,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
     for(n = 0; n < NumPart; n++)
     {
 #ifdef SUBFIND
-      if(GrNr >= 0 && P[n].GrNr != GrNr) {if(pleaf_out) {pleaf_out[n] = -1;} continue;}
+      if(dp_skip(n)) {if(pleaf_out) {pleaf_out[n] = -1;} continue;}
 #endif
       int leaf = domain_toptree_leaf(Key[n], topNodes);
       if(pleaf_out) {pleaf_out[n] = leaf;}
@@ -7143,10 +7268,21 @@ void domain_findExtent(void)
   /* determine local extension */
   double xmin0 = MAX_REAL_NUMBER, xmin1 = MAX_REAL_NUMBER, xmin2 = MAX_REAL_NUMBER;
   double xmax0 = -MAX_REAL_NUMBER, xmax1 = -MAX_REAL_NUMBER, xmax2 = -MAX_REAL_NUMBER;
+  double dev_min[3], dev_max[3];
+#ifdef SUBFIND
+  const int extent_on_device = gpu_domain_local_extent(NumPart, GrNr, dev_min, dev_max);
+#else
+  const int extent_on_device = gpu_domain_local_extent(NumPart, -1, dev_min, dev_max);
+#endif
+  if(extent_on_device)   /* minima and maxima: the same values whichever side, in whatever order, takes them */
+    {
+      xmin0 = dev_min[0]; xmin1 = dev_min[1]; xmin2 = dev_min[2];
+      xmax0 = dev_max[0]; xmax1 = dev_max[1]; xmax2 = dev_max[2];
+    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(min:xmin0,xmin1,xmin2) reduction(max:xmax0,xmax1,xmax2) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-  for(i = 0; i < NumPart; i++)
+  for(i = 0; i < (extent_on_device ? 0 : NumPart); i++)
     {
 #ifdef SUBFIND
       if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}

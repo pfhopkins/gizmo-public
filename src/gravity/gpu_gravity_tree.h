@@ -363,6 +363,29 @@ int gpu_moment_refresh(int active_root_node);
  * refresh. */
 void gpu_moment_refresh_release(void);
 
+/* Read-only view of the per-particle precomputed RT/sink/CR source inputs populated by
+ * gpu_moment_refresh() for the current build, reused directly by GPU LET packing without
+ * re-evaluating host physics callbacks or invalidating the GPU particles arena. */
+struct gpu_moment_refresh_precomputed_view_t {
+    int npart;
+    int valid;
+#ifdef RT_USE_GRAVTREE
+    const MyFloat *src_lum;             /* [npart * N_RT_FREQ_BINS] */
+#ifdef CHIMES_STELLAR_FLUXES
+    const double  *src_lum_G0;          /* [npart * CHIMES_LOCAL_UV_NBINS] */
+    const double  *src_lum_ion;         /* [npart * CHIMES_LOCAL_UV_NBINS] */
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    const MyFloat       *bh_lum;        /* [npart] */
+    const Vec3<MyFloat> *bh_angle;      /* [npart] */
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    const MyFloat *cr_inject;           /* [npart] */
+#endif
+};
+struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_precomputed_view(void);
+
 /* Bulk write SoA[k=0..n) back into Nodes[TreeNodeIndexBase+k] / Extnodes[TreeNodeIndexBase+k].
  * Invokes from gpu_moment_refresh(); declared here so unit-test scaffolding
  * could call it directly. Caller must have a valid SoA acquired. */

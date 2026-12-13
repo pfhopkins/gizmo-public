@@ -173,7 +173,9 @@ void rt_source_injection(void)
     std::vector<int>          active_src;
     std::vector<RtSrcLocalIn> host_locals;
     int any_local_sink = 0;
-    for (int i : ActiveParticleList) {
+    std::vector<int> candidates;
+    const auto &source_candidates = gpu_rt_source_candidates(candidates) ? candidates : ActiveParticleList;
+    for (int i : source_candidates) {
         if (!rt_sourceinjection_active_check(i)) continue;
         RtSrcLocalIn loc;
         rt_source_injection_fill_local(i, P, CellP, &loc);

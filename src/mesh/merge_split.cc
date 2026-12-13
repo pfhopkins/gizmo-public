@@ -2530,6 +2530,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
     wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
+    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {gpu_particles_arena_prefetch_to_device();}
 }
 
 

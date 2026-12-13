@@ -57,14 +57,45 @@ static double *drift_kick_table_dev_ = NULL;
 static int    *g_drift_inplace_idx   = NULL;
 static size_t  g_drift_inplace_cap   = 0;
 static const size_t DRIFT_INPLACE_IDX_RETAIN_CAP = 1024ULL * 1024ULL; /* 4 MiB retention cap */
+static const size_t DRIFT_DEV_IDX_RETAIN_CAP     = 2ULL * 1024ULL * 1024ULL; /* 8 MiB retention cap */
+static int    *g_drift_in_idx_dev    = NULL;
+static size_t  g_drift_in_idx_cap    = 0;
+static int    *g_drift_need_idx_dev  = NULL;
+static size_t  g_drift_need_idx_cap  = 0;
+
+static void gpu_drift_trim_oversized_scratch_(void)
+{
+    if(g_drift_in_idx_dev && g_drift_in_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
+        gizmo_gpu_free_device(g_drift_in_idx_dev);
+        g_drift_in_idx_dev = NULL;
+        g_drift_in_idx_cap = 0;
+    }
+    if(g_drift_need_idx_dev && g_drift_need_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
+        gizmo_gpu_free_device(g_drift_need_idx_dev);
+        g_drift_need_idx_dev = NULL;
+        g_drift_need_idx_cap = 0;
+    }
+}
 
 void gpu_drift_workspace_release(void)
 {
-    if(g_drift_inplace_idx) {
+    if(g_drift_inplace_idx || g_drift_in_idx_dev || g_drift_need_idx_dev) {
         Kokkos::fence();
+    }
+    if(g_drift_inplace_idx) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_drift_inplace_idx);
         g_drift_inplace_idx = NULL;
         g_drift_inplace_cap = 0;
+    }
+    if(g_drift_in_idx_dev) {
+        gizmo_gpu_free_device(g_drift_in_idx_dev);
+        g_drift_in_idx_dev = NULL;
+        g_drift_in_idx_cap = 0;
+    }
+    if(g_drift_need_idx_dev) {
+        gizmo_gpu_free_device(g_drift_need_idx_dev);
+        g_drift_need_idx_dev = NULL;
+        g_drift_need_idx_cap = 0;
     }
 }
 
@@ -339,6 +370,137 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(out_n_drifted) {*out_n_drifted = 0;}
     if(n_idx <= 0) {return drift_batch_status_();}
 
+#if !GIZMO_DRIFT_USE_HBM_SLABS
+    /* Fast GPU stable compaction + in-place drift path for device-resident particle storage:
+     * eliminates host reads of P[i].Ti_current (which would cross Infinity Fabric / trigger
+     * XNACK faults on discrete HIP) while preserving exact input order for out_drifted and
+     * routing tiny survivor sets back to host OpenMP. */
+    if(gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_default_space_is_host()
+       && Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx))
+    {
+        const size_t want = (size_t)n_idx;
+        if(idx != NULL && (g_drift_in_idx_cap < want || !g_drift_in_idx_dev)) {
+            int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_in_idx_dev");
+            if(nb) {
+                if(g_drift_in_idx_dev) {gizmo_gpu_free_device(g_drift_in_idx_dev);}
+                g_drift_in_idx_dev = nb;
+                g_drift_in_idx_cap = want;
+            }
+        }
+        if(g_drift_need_idx_cap < want || !g_drift_need_idx_dev) {
+            int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_need_idx_dev");
+            if(nb) {
+                if(g_drift_need_idx_dev) {gizmo_gpu_free_device(g_drift_need_idx_dev);}
+                g_drift_need_idx_dev = nb;
+                g_drift_need_idx_cap = want;
+            }
+        }
+        const int in_ok = (idx == NULL) || (g_drift_in_idx_dev && g_drift_in_idx_cap >= want);
+        if(in_ok && g_drift_need_idx_dev && g_drift_need_idx_cap >= want) {
+            const Kokkos::DefaultExecutionSpace exec;
+            using UmDevInt   = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            int n_need = 0;
+            int scan_ok = 0;
+            struct particle_data *kp = P;
+            try {
+                if(idx != NULL) {
+                    Kokkos::deep_copy(exec, UmDevInt(g_drift_in_idx_dev, want), UmHostCInt(idx, want));
+                }
+                const int *d_in = idx ? g_drift_in_idx_dev : NULL;
+                int *d_need     = g_drift_need_idx_dev;
+                Kokkos::parallel_scan("drift_compact_scan_gpu", Kokkos::RangePolicy<>(exec, 0, n_idx),
+                    KOKKOS_LAMBDA(const int k, int &running_pos, const bool final_pass) {
+                        const int i = d_in ? d_in[k] : k;
+                        const int take = (kp[i].Ti_current != time1) ? 1 : 0;
+                        if(final_pass && take) {
+                            d_need[running_pos] = i;
+                        }
+                        running_pos += take;
+                    }, n_need);
+                exec.fence("drift_compact_scan");
+                if(out_drifted && n_need > 0) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(out_drifted, (size_t)n_need),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_drift_need_idx_dev, (size_t)n_need));
+                    exec.fence("drift_compact_out");
+                }
+                scan_ok = 1;
+            } catch(const std::exception &) {
+                try { exec.fence("drift_compact_err"); }
+                catch(const std::exception &) {}
+                gpu_drift_trim_oversized_scratch_();
+                scan_ok = 0;
+            }
+
+            if(scan_ok) {
+                if(out_n_drifted) {*out_n_drifted = n_need;}
+                if(n_need <= 0) {
+                    gpu_drift_trim_oversized_scratch_();
+                    return drift_batch_status_();
+                }
+
+                auto fallback_host_drifted = [&]() -> int {
+                    if(out_drifted) {
+                        drift_particles_host_(out_drifted, n_need, time1);
+                        return 1;
+                    }
+                    std::vector<int> host_need;
+                    try {
+                        host_need.resize((size_t)n_need);
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_need.data(), (size_t)n_need),
+                                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_drift_need_idx_dev, (size_t)n_need));
+                        exec.fence("drift_compact_fb");
+                    } catch(const std::exception &) {
+                        try { exec.fence("drift_compact_fb_err"); }
+                        catch(const std::exception &) {}
+                        return 0;
+                    }
+                    drift_particles_host_(host_need.data(), n_need, time1);
+                    return 1;
+                };
+
+                /* Tiny survivor set: run host OpenMP instead of launching a tiny GPU drift kernel. */
+                if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)) {
+                    if(fallback_host_drifted()) {
+                        gpu_drift_trim_oversized_scratch_();
+                        return drift_batch_status_();
+                    }
+                }
+
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                struct EosTableView eos_tables = eos_tables_view();
+                struct DriftKickTableView tables;
+                if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {
+                    if(!fallback_host_drifted()) {
+                        gizmo_request_controlled_stop(7739, "drift_particles_batch: host fallback allocation failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gpu_drift_trim_oversized_scratch_();
+                    return drift_batch_status_();
+                }
+
+                struct gas_cell_data *kc = CellP;
+                const int *kidx = g_drift_need_idx_dev;
+                const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+                const int n_outside_extent = gizmo_gpu_kernel_launch_count("drift_particles_inplace", n_need, KOKKOS_LAMBDA(int k, int &n_outside) {
+                    const int i = kidx[k];
+                    drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                    if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
+                });
+                if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
+                gpu_drift_trim_oversized_scratch_();
+                gpu_particles_arena_invalidate();
+                return drift_batch_status_();
+            }
+        }
+        gpu_drift_trim_oversized_scratch_();
+    }
+#endif
+
     /* Compact to the particles that are not already at time1. The drift body returns
        immediately for the rest, so staging them would be copying a whole struct each
        way to do nothing. At the full-drift site this pass is O(NumPart) at a site that
@@ -569,7 +731,8 @@ void gpu_kicks_release(void)
     g_kick_active_cap = 0;
 }
 
-static int gpu_kicks_stage_indices_(const int *active_list, int n_active)
+static int gpu_kicks_stage_indices_(const Kokkos::DefaultExecutionSpace &exec,
+                                    const int *active_list, int n_active)
 {
     if(n_active <= 0 || !active_list) {return 0;}
     if(n_active > g_kick_active_cap) {
@@ -580,7 +743,7 @@ static int gpu_kicks_stage_indices_(const int *active_list, int n_active)
     }
     Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(active_list, (size_t)n_active);
     Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_active_dev, (size_t)n_active);
-    Kokkos::deep_copy(d_v, h_v);
+    Kokkos::deep_copy(exec, d_v, h_v);
     return 1;
 }
 
@@ -612,9 +775,10 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     KickTimeBinActiveCopy ktb = {};
     for(int b = 0; b < TIMEBINS; b++) {ktb.active[b] = TimeBinActive[b];}
 
+    const Kokkos::DefaultExecutionSpace exec;
     const int *kidx = NULL;
     if(active_list != NULL) {
-        if(!gpu_kicks_stage_indices_(active_list, n_active)) {return 0;}
+        if(!gpu_kicks_stage_indices_(exec, active_list, n_active)) {return 0;}
         kidx = g_kick_active_dev;
     }
 
@@ -625,7 +789,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 
     Kokkos::parallel_for(
         (kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half",
-        Kokkos::RangePolicy<int>(0, n_active),
+        Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(int k) {
             const int i = kidx ? kidx[k] : k;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -640,7 +804,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
         });
-    Kokkos::fence("gpu_kicks_done");
+    exec.fence("gpu_kicks_done");
     gizmo_gpu_check_last_error((kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half", n_active, 0);
     return 1;
 #endif
@@ -683,3 +847,122 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
     return 0;
 }
 #endif
+
+/* =========================================================================
+ * gizmo_gpu_sfr_filter_active — GPU fast-filter for star_formation_parent_routine().
+ *
+ * When P[]/CellP[] live in device HBM, evaluates the exact early-exit density
+ * thresholds of evaluate_sf_particle() on the GPU, clears CellP[idx].Sfr = 0
+ * for every active gas cell with Mass > 0, and stably compacts ONLY the tiny
+ * subset of cells that can pass the threshold (or require DelayTimeCoolingSNe
+ * decay under GALSF_FB_TURNOFF_COOLING) into *candidates_out (caller frees
+ * with free()). Preserves 100% bitwise parity across all GALSF_* configs while
+ * eliminating ~99% of host Infinity Fabric reads.
+ *
+ * Excluded under GALSF_SUBGRID_WINDS because non-comoving runs call
+ * assign_wind_kick_from_sf_routine() even when flag == 1.
+ * ========================================================================= */
+int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **candidates_out, int *n_candidates_out)
+{
+    if(candidates_out) {*candidates_out = NULL;}
+    if(n_candidates_out) {*n_candidates_out = 0;}
+#if defined(GALSF) && !defined(GALSF_SUBGRID_WINDS)
+    if(!active_list || n_active <= 0 || !candidates_out || !n_candidates_out || !P || !CellP) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+
+    int *d_in = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_in");
+    int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_out") : NULL;
+    unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sfr_filt_flags") : NULL;
+    int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
+    if(!d_count) {
+        if(d_flags) {gizmo_gpu_free_device(d_flags);}
+        if(d_out)   {gizmo_gpu_free_device(d_out);}
+        if(d_in)    {gizmo_gpu_free_device(d_in);}
+        return 0;
+    }
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    const double k_cf_a3inv = All.cf_a3inv;
+    const double k_phys_dens_thresh = All.PhysDensThresh;
+    const int k_comoving = All.ComovingIntegrationOn;
+    const double k_over_dens_thresh = All.OverDensThresh;
+    int *h_cands = NULL;
+    int h_count = 0;
+    bool ok = false;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t) n_active),
+                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+        Kokkos::parallel_for("gpu_sfr_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_active),
+                             KOKKOS_LAMBDA(const int k) {
+            const int idx = d_in[k];
+            unsigned char keep = 0;
+            if((kp[idx].Type == 0) && (kp[idx].Mass > 0)) {
+                if(kc[idx].Sfr != 0) {kc[idx].Sfr = 0;}
+                int flag = 1;
+                if(kc[idx].Density * k_cf_a3inv >= k_phys_dens_thresh) {flag = 0;}
+                if(k_comoving && (kc[idx].Density < k_over_dens_thresh)) {flag = 1;}
+                if(flag == 0) {keep = 1;}
+#ifdef GALSF_FB_TURNOFF_COOLING
+                if(kc[idx].DelayTimeCoolingSNe > 0) {keep = 1;}
+#endif
+            }
+            d_flags[k] = keep;
+        });
+        Kokkos::parallel_scan("gpu_sfr_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_active),
+                              KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+            const int f = (int) d_flags[k];
+            if(final_pass) {
+                if(f) {d_out[before] = d_in[k];}
+                if(k == n_active - 1) {d_count[0] = before + f;}
+            }
+            before += f;
+        });
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
+                          Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+        exec.fence("gpu_sfr_filter_count");
+        if(h_count >= 0 && h_count <= n_active) {
+            if(h_count > 0) {
+                h_cands = (int *) malloc((size_t) h_count * sizeof(int));
+                if(h_cands) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cands, (size_t) h_count),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t) h_count));
+                    exec.fence("gpu_sfr_filter_d2h");
+                    if(!gizmo_gpu_check_last_error("gpu_sfr_filter", n_active, 0)) {
+                        ok = true;
+                    }
+                }
+            } else if(!gizmo_gpu_check_last_error("gpu_sfr_filter", n_active, 0)) {
+                ok = true;
+            }
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_sfr_filter_err"); }
+        catch(const std::exception &) {}
+        ok = false;
+    }
+
+    gizmo_gpu_free_device(d_count);
+    gizmo_gpu_free_device(d_flags);
+    gizmo_gpu_free_device(d_out);
+    gizmo_gpu_free_device(d_in);
+
+    if(!ok) {
+        free(h_cands);
+        return 0;
+    }
+    *candidates_out = h_cands;
+    *n_candidates_out = h_count;
+    return 1;
+#else
+    (void)active_list; (void)n_active;
+    return 0;
+#endif
+}

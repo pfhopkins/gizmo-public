@@ -72,6 +72,37 @@ double Get_Particle_Expected_Area(double h)
 }
 
 
+#ifdef MAGNETIC
+KOKKOS_INLINE_FUNCTION
+double Get_DtB_FaceArea_Limiter_impl(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#ifdef HYDRO_SPH
+    (void)i; (void)dt_entr; (void)pp; (void)cell;
+    return 1;
+#else
+    Vec3<double> dB = cell[i].DtB * (dt_entr / All.cf_atime); /* converts to code units of Vol_code*B_code = Vol_phys*B_phys/a */
+    double dBmag = dB.norm(), Bmag = cell[i].BPred.norm();
+    double P_BV_units = sqrt(2.*cell[i].Pressure*All.cf_a3inv)*pp[i].Mass/cell[i].Density / All.cf_a2inv;
+    double Bmag_max = DMAX(Bmag, DMIN( P_BV_units, 10.*Bmag ));
+    double area_sum = fabs(cell[i].Face_Area[0])+fabs(cell[i].Face_Area[1])+fabs(cell[i].Face_Area[2]);
+    double area_norm = Get_Particle_Expected_Area(pp[i].KernelRadius * All.cf_atime);
+    if(area_norm>0)
+    {
+        double area_norm_min_threshold = 0.001;
+        double area_norm_weight = 200.0;
+        if(area_sum/area_norm > area_norm_min_threshold)
+        {
+            double tol = (All.CourantFac/0.2) * DMAX( 0.01, area_norm/(area_norm_weight * area_sum) );
+            tol *= Bmag_max;
+            if(dBmag > tol) {return tol/dBmag;}
+        }
+    }
+    return 1;
+#endif
+}
+#endif /* MAGNETIC */
+
+
 #ifdef DIVBCLEANING_DEDNER
 KOKKOS_INLINE_FUNCTION
 double Get_Gas_PhiField_P(int i_particle_id, struct particle_data *pp, struct gas_cell_data *cell)

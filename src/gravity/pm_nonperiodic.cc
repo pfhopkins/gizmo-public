@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <memory>
 #include <vector>
 #include <stdint.h>
 #include <limits.h>
@@ -246,26 +247,31 @@ static int pm_nonperiodic_check_bounds(int grnr)
 
   long flag = 0;
   int first_bad = INT_MAX;
-  const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
+  if(!gpu_pm_check_bounds(grnr, &flag, &first_bad))
+    {
+      flag = 0;
+      first_bad = INT_MAX;
+      const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:flag) reduction(min:first_bad) if(threaded)
 #endif
-  for(int i = 0; i < NumPart; i++)
-    {
+      for(int i = 0; i < NumPart; i++)
+        {
 #ifdef PM_PLACEHIGHRESREGION
-      if(grnr == 0 || (grnr == 1 && pmforce_is_particle_high_res(P[i].Type, P[i].Pos)))
+          if(grnr == 0 || (grnr == 1 && pmforce_is_particle_high_res(P[i].Type, P[i].Pos)))
 #endif
-	{
-	  for(int j = 0; j < 3; j++)
-	    {
-	      if(P[i].Pos[j] < All.Xmintot[grnr][j] || P[i].Pos[j] > All.Xmaxtot[grnr][j])
-		{
-		  if(i < first_bad) {first_bad = i;}
-		  flag++;
-		  break;
-		}
-	    }
-	}
+          {
+            for(int j = 0; j < 3; j++)
+              {
+                if(P[i].Pos[j] < All.Xmintot[grnr][j] || P[i].Pos[j] > All.Xmaxtot[grnr][j])
+                  {
+                    if(i < first_bad) {first_bad = i;}
+                    flag++;
+                    break;
+                  }
+              }
+          }
+        }
     }
   if(flag > 0 && first_bad < NumPart)
     {
@@ -300,7 +306,8 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
                                                 large_array_offset **localfield_globalindex_out,
                                                 d_fftw_real **localfield_d_data_out,
                                                 int **localfield_first_out, int **localfield_count_out,
-                                                int **localfield_offset_out, int **localfield_recv_out)
+                                                int **localfield_offset_out, int **localfield_recv_out,
+                                                const GpuPmMesh *gpu_mesh = NULL)
 {
   const double c0 = All.Corner[grnr][0], c1 = All.Corner[grnr][1], c2 = All.Corner[grnr][2];
   const double u0 = All.UpperCorner[grnr][0], u1 = All.UpperCorner[grnr][1], u2 = All.UpperCorner[grnr][2];
@@ -318,9 +325,9 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
 
   /* Fixed logical block partitioning [0..nblk): immune to OpenMP dynamic team-size changes between passes. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static, 1) num_threads(nblk) reduction(min:ix_min,iy_min,iz_min) reduction(max:ix_max,iy_max,iz_max) if(threaded && nblk > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) reduction(min:ix_min,iy_min,iz_min) reduction(max:ix_max,iy_max,iz_max) if(!gpu_mesh && threaded && nblk > 1)
 #endif
-  for(int blk = 0; blk < nblk; blk++)
+  for(int blk = 0; blk < (gpu_mesh ? 0 : nblk); blk++)
     {
       const int lo = (int)((long long) NumPart * blk / nblk);
       const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
@@ -371,8 +378,8 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
 
   /* Collective arena preflight for mysort_pmnonperiodic's scratch buffer on non-bbox ranks. */
   {
-    const size_t sort_need = use_bbox ? 0 : gizmo_mymalloc_rounded_size((size_t) num_on_grid * sizeof(int));
-    const int sort_blocks = use_bbox ? 0 : 1;
+    const size_t sort_need = (gpu_mesh || use_bbox) ? 0 : gizmo_mymalloc_rounded_size((size_t) num_on_grid * sizeof(int));
+    const int sort_blocks = (gpu_mesh || use_bbox) ? 0 : 1;
     if(!gizmo_alloc_fits_all_ranks(sort_need, sort_blocks))
       {
         free(cell_id);
@@ -392,7 +399,11 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   int box_threaded = 0, bblk = 1;
   long box_off[PM_NONPERIODIC_MAX_BLOCKS + 1] = {0};
 
-  if(use_bbox)
+  if(gpu_mesh)
+    {
+      num_field_points = gpu_pm_mesh_count(gpu_mesh);
+    }
+  else if(use_bbox)
     {
       const int use_atomics = (threaded && nblk > 1) ? 1 : 0;
 #ifdef _OPENMP
@@ -534,7 +545,11 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   int *lf_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
   int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
 
-  if(use_bbox)
+  if(gpu_mesh)
+    {
+      gpu_pm_mesh_export(gpu_mesh, lf_gidx, sizeof(*lf_gidx), lf_data, slab_to_task, lf_first, lf_count);
+    }
+  else if(use_bbox)
     {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
@@ -1755,7 +1770,8 @@ void pm_init_regionsize(void)
       xmax[0][j] = xmax[1][j] = -1.0e36;
     }
 
-  for(i = 0; i < NumPart; i++)
+  if(!gpu_pm_region_extent(xmin, xmax))
+    for(i = 0; i < NumPart; i++)
     for(j = 0; j < 3; j++)
       {
 	if(P[i].Pos[j] > xmax[0][j])
@@ -2037,7 +2053,7 @@ void pm_init_nonperiodic(void)
  *  an additional workspace which is used both in the parallel FFT itself, and
  *  as a buffer for the communication algorithm.
  */
-void pm_init_nonperiodic_allocate(void)
+static void pm_init_nonperiodic_allocate_impl(bool particle_list)
 {
   double bytes_tot = 0;
   size_t bytes;
@@ -2049,12 +2065,12 @@ void pm_init_nonperiodic_allocate(void)
    * local if(!ptr) backstops below stay as belt-and-suspenders. */
   {
     size_t b_forcegrid  = maxfftsize * sizeof(d_fftw_real);
-    size_t b_part       = (size_t) 8 * NumPart * sizeof(struct part_slab_data);
-    size_t b_sortindex  = (size_t) 8 * NumPart * sizeof(int);
+    size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
+    size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
     size_t pm_arena_need = gizmo_mymalloc_rounded_size(b_forcegrid)
-                         + gizmo_mymalloc_rounded_size(b_part)
-                         + gizmo_mymalloc_rounded_size(b_sortindex);
-    int    pm_arena_blocks = 3;
+                         + (particle_list ? gizmo_mymalloc_rounded_size(b_part)
+                                          + gizmo_mymalloc_rounded_size(b_sortindex) : 0);
+    int    pm_arena_blocks = particle_list ? 3 : 1;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     size_t b_tidal      = maxfftsize * sizeof(d_fftw_real);
     pm_arena_need      += gizmo_mymalloc_rounded_size(b_tidal);
@@ -2088,20 +2104,25 @@ void pm_init_nonperiodic_allocate(void)
     }
   bytes_tot += bytes;
 
-  if(!
-     (part = (struct part_slab_data *) mymalloc("part", bytes = 8 * NumPart * sizeof(struct part_slab_data))))
+  part = NULL;
+  part_sortindex = NULL;
+  if(particle_list)
     {
-      printf("failed to allocate memory for `part' (%g MB).\n", bytes / (1024.0 * 1024.0));
-      endrun(1);
-    }
-  bytes_tot += bytes;
+      if(!
+         (part = (struct part_slab_data *) mymalloc("part", bytes = 8 * NumPart * sizeof(struct part_slab_data))))
+        {
+          printf("failed to allocate memory for `part' (%g MB).\n", bytes / (1024.0 * 1024.0));
+          endrun(1);
+        }
+      bytes_tot += bytes;
 
-  if(!(part_sortindex = (int *) mymalloc("part_sortindex", bytes = 8 * NumPart * sizeof(int))))
-    {
-      printf("failed to allocate memory for `part_sortindex' (%g MB).\n", bytes / (1024.0 * 1024.0));
-      endrun(1);
+      if(!(part_sortindex = (int *) mymalloc("part_sortindex", bytes = 8 * NumPart * sizeof(int))))
+        {
+          printf("failed to allocate memory for `part_sortindex' (%g MB).\n", bytes / (1024.0 * 1024.0));
+          endrun(1);
+        }
+      bytes_tot += bytes;
     }
-  bytes_tot += bytes;
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   if(!(tidal_workspace = (fftw_real *) mymalloc("tidal_workspace", bytes = maxfftsize * sizeof(d_fftw_real))))
@@ -2126,6 +2147,8 @@ void pm_init_nonperiodic_allocate(void)
 }
 
 
+void pm_init_nonperiodic_allocate(void) {pm_init_nonperiodic_allocate_impl(true);}
+
 /*! This function frees the memory allocated for the non-periodic FFT
  *  computation. (With the exception of the Greens function(s), which are kept
  *  statically in memory for the next force computation.)
@@ -2136,8 +2159,8 @@ void pm_init_nonperiodic_free(void)
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   myfree(tidal_workspace);
 #endif
-  myfree(part_sortindex);
-  myfree(part);
+  if(part_sortindex) {myfree(part_sortindex);}
+  if(part) {myfree(part);}
   myfree(forcegrid);
 }
 
@@ -2369,7 +2392,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   /* first, check whether all particles lie in the allowed region */
   if(pm_nonperiodic_check_bounds(grnr)) {return 1;}
 
-  pm_init_nonperiodic_allocate();
+  std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> gpu_mesh(NULL, gpu_pm_mesh_release);
+#ifndef DM_SCALARFIELD_SCREENING
+  gpu_mesh.reset(gpu_pm_mesh_prepare(GRID, grnr, to_slab_fac, with_tidal ? 9 : 3));
+#endif
+  pm_init_nonperiodic_allocate_impl(!gpu_mesh);
 
 #ifdef DM_SCALARFIELD_SCREENING
   for(phase = 0; phase < 2; phase++)
@@ -2382,11 +2409,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
                                           &num_on_grid, &num_field_points,
                                           &localfield_globalindex, &localfield_d_data,
                                           &localfield_first, &localfield_count,
-                                          &localfield_offset, &localfield_recv);
+                                          &localfield_offset, &localfield_recv, gpu_mesh.get());
       localfield_data = (fftw_real *) localfield_d_data;
 
       /* now bin the local particle data onto the mesh list (OpenMP atomic when large) */
-      pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);
+      if(!gpu_mesh) {pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);}
 
       /* clear local FFT-mesh density field */
       pm_nonperiodic_zero(d_rhogrid, fftsize);
@@ -2452,9 +2479,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
                                   localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
       /* read out the potential values which all have been assembled in localfield_data */
+      const double pot_fac = fac * (2.0 * All.TotalMeshSize[grnr] / GRID);
+      if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), localfield_data, 1, -1, pot_fac);}
+      else
       {
 	const long npart_grid = num_on_grid / 8;
-	const double pot_fac = fac * (2.0 * All.TotalMeshSize[grnr] / GRID);
 	const int pot_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) npart_grid);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(pot_threaded)
@@ -2514,6 +2543,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	              pm_nonperiodic_pack_interleaved(fused9, 9, slot, localfield_data, num_field_points);
 	              return;
 	            }
+                  if(gpu_mesh)
+                    {
+                      gpu_pm_mesh_readout(gpu_mesh.get(), localfield_data, 1, slot);
+                      return;
+                    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
@@ -2597,6 +2631,9 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    /* Single fused interleaved CIC readout for all 3 force + 6 tidal components */
 	    if(fused9)
 	      {
+                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused9, 9, 0);}
+                else
+                  {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
@@ -2619,6 +2656,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	            P[pid].tidal_tensorpsPM[1][2] += v[7];
 	            P[pid].tidal_tensorpsPM[2][2] += v[8];
 	          }
+                  }
 	        free(fused9);
 	      }
 	    if(ThisTask == 0)
@@ -2672,6 +2710,10 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	              {
 	                pm_nonperiodic_pack_interleaved(fused3, 3, dim, localfield_data, num_field_points);
 	              }
+                    else if(gpu_mesh)
+                      {
+                        gpu_pm_mesh_readout(gpu_mesh.get(), localfield_data, 1, dim);
+                      }
 	            else
 	              {
 #ifdef _OPENMP
@@ -2695,6 +2737,9 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
 	    if(fused3)
 	      {
+                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused3, 3, 0);}
+                else
+                  {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
@@ -2712,6 +2757,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	            pm_nonperiodic_cic_readout_interleaved<3>(k, pid, grnr, to_slab_fac, fused3, v);
 	            for(int d = 0; d < 3; d++) {P[pid].GravPM[d] += v[d];}
 	          }
+                  }
 	        free(fused3);
 	      }
 	  }

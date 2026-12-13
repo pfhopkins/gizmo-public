@@ -828,10 +828,7 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
-    /* Free the subcycle topology built by transport_subcycle_prepare_topology()
-       above (active list + shared CSR + gas ghost pool). */
-    gizmo_sym_neighbor_list_free();
-    ghost_exchange_cleanup();
+    transport_subcycle_finish_topology();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");

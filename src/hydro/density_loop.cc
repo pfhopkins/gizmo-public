@@ -19,7 +19,15 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#if defined(GALSF) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
+#define GRAVTREE_SOURCE_DEVICE_TU
+#include "../galaxy_sf/stellar_evolution_functions.h"
+#undef GRAVTREE_SOURCE_DEVICE_TU
+#endif
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../mesh/kernel.h"               /* MUST precede density_loop.h */
+#include "../eos/eos_functions.h"
+#include "../solids/elastic_physics_functions.h"
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_ghost_safety_factor + hydro_density_redo (post-finalize downstream refresh) */
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
 #include "density_loop.h"
@@ -160,6 +168,139 @@ std::vector<int> density_build_active_list(void)
 {
     const long n_act = (long) ActiveParticleList.size();
     std::vector<int> active_list_concat;
+    if (n_act <= 0) { return active_list_concat; }
+
+#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+    if (gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_default_space_is_host()
+        && !gizmo_gpu_memory_is_host_coherent()
+        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
+    {
+        const struct global_data_all_processes *host_all = nlr_host_all_ptr();
+        int *d_in = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_in");
+        int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_out") : nullptr;
+        unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(unsigned char), "density_act_flags") : nullptr;
+        int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "density_act_cnt") : nullptr;
+        if (d_count) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace exec;
+            struct particle_data *kp = P;
+            const struct gas_cell_data *kc = CellP;
+            const integertime k_ti_current = host_all->Ti_Current;
+            const int k_comoving = host_all->ComovingIntegrationOn;
+            const int k_flag_fullstep = Flag_FullStep;
+            const int n_i = (int) n_act;
+            (void)k_ti_current; (void)k_comoving; (void)k_flag_fullstep;
+            bool gpu_ok = false;
+            try {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t)n_i),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_i));
+                Kokkos::parallel_for("density_active_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_i),
+                                     KOKKOS_LAMBDA(const int k) {
+                    const int n = d_in[k];
+                    unsigned char act = 0;
+                    do {
+                        if (kp[n].TimeBin < 0) { break; }
+                        if (kp[n].Type == 0) { if (kc && kc[n].recent_refinement_flag == 1) { act = 1; break; } }
+#if defined(GRAIN_FLUID)
+                        if ((1 << kp[n].Type) & (GRAIN_PTYPES)) { act = 1; break; }
+#endif
+#if defined(SINK_INTERACT_ON_GAS_TIMESTEP)
+                        if (kp[n].Type == 5) {
+                            if (!kp[n].do_gas_search_this_timestep && k_ti_current > 0) { break; }
+                        }
+#endif
+#if defined(RT_SOURCE_INJECTION)
+                        if ((1 << kp[n].Type) & (RT_SOURCES)) {
+  #if defined(GALSF)
+                            if (is_galsf_stellar_candidate_type(kp[n].Type, k_comoving) && (kp[n].Mass > 0)) {
+                                double star_age = evaluate_stellar_age_Gyr_core(n, kp);
+                                if ((star_age < 0.1) && (star_age > 0) && (!isnan(star_age))) { act = 1; break; }
+                            }
+  #else
+                            if (k_flag_fullstep) { act = 1; break; }
+  #endif
+                        }
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+                        if (is_galsf_stellar_candidate_type(kp[n].Type, k_comoving) && (kp[n].Mass > 0)) {
+  #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
+                            if (kp[n].SNe_ThisTimeStep > 0) { act = 1; break; }
+    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+                            if (kp[n].MassReturn_ThisTimeStep > 0) { act = 1; break; }
+      #ifdef GALSF_FB_FIRE_RPROCESS
+                            if (kp[n].RProcessEvent_ThisTimeStep > 0) { act = 1; break; }
+      #endif
+      #if defined(GALSF_FB_FIRE_AGE_TRACERS)
+                            if (kp[n].AgeDeposition_ThisTimeStep > 0) { act = 1; break; }
+      #endif
+    #endif
+  #endif
+  #if defined(GALSF)
+                            if (kp[n].DensityAroundParticle <= 0) { act = 1; break; }
+                            if (k_comoving == 0) {
+                                double star_age = evaluate_stellar_age_Gyr_core(n, kp);
+                                if (star_age < 0.035) { act = 1; break; }
+                            }
+  #endif
+  #if (defined(GRAIN_FLUID) || defined(RADTRANSFER)) && (!defined(GALSF) && !(defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)))
+                            act = 1; break;
+  #endif
+                        }
+#endif
+#ifdef SINK_PARTICLES
+                        if (kp[n].Type == 5) { act = 1; break; }
+#endif
+                        if (kp[n].Type == 0 && kp[n].Mass > 0) { act = 1; break; }
+                    } while (0);
+                    d_flags[k] = act;
+                });
+                Kokkos::parallel_scan("density_active_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_i),
+                                      KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+                    const int f = (int) d_flags[k];
+                    if (final_pass) {
+                        if (f) { d_out[before] = d_in[k]; }
+                        if (k == n_i - 1) { d_count[0] = before + f; }
+                    }
+                    before += f;
+                });
+                int h_count = 0;
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
+                                  Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+                exec.fence("density_active_filter_count");
+                if (h_count >= 0 && h_count <= n_i) {
+                    active_list_concat.resize((size_t) h_count);
+                    if (h_count > 0) {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)h_count),
+                                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t)h_count));
+                        exec.fence("density_active_filter_d2h");
+                    }
+                    if (!gizmo_gpu_check_last_error("density_active_filter", n_i, 0)) {
+                        gpu_ok = true;
+                    }
+                }
+            } catch (const std::exception &) {
+                try { exec.fence("density_active_filter_err"); }
+                catch (const std::exception &) {}
+                gpu_ok = false;
+            }
+            gizmo_gpu_free_device(d_count);
+            gizmo_gpu_free_device(d_flags);
+            gizmo_gpu_free_device(d_out);
+            gizmo_gpu_free_device(d_in);
+            if (gpu_ok) { return active_list_concat; }
+            active_list_concat.clear();
+        } else {
+            if (d_flags) { gizmo_gpu_free_device(d_flags); }
+            if (d_out)   { gizmo_gpu_free_device(d_out); }
+            if (d_in)    { gizmo_gpu_free_device(d_in); }
+        }
+    }
+#endif
+
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
         active_list_concat.reserve((size_t) n_act);
         for (int i : ActiveParticleList) {
@@ -218,13 +359,44 @@ std::vector<NlrSubgroup> density_build_subgroups(int *active_indices, int num_ac
  * only the iterative variant supplies. Keeping the non-iterative form
  * accum-only is consistent with the runner's documented contract.
  * ==================================================================== */
+bool DensitySpec::prepare_host_writeback(const neighbor_loop_args& args, int num_active)
+{
+    auto* aux = static_cast<Aux*>(args.aux);
+    if (!aux) { return false; }
+    const int n_req = (num_active > aux->num_active_total) ? num_active : aux->num_active_total;
+    if (n_req <= 0) { return true; }
+    const size_t n = (size_t) n_req;
+    if (!aux->host_buffers_ready || aux->per_active_final_accum.size() < n || aux->per_active_final_h.size() < n) {
+        try {
+            aux->per_active_final_accum.resize(n);
+            aux->per_active_final_h.resize(n);
+        } catch(const std::bad_alloc &) {
+            std::vector<AccumData>().swap(aux->per_active_final_accum);
+            std::vector<double>().swap(aux->per_active_final_h);
+            std::vector<DensityNvtCache>().swap(aux->per_active_final_nvt);
+            aux->host_buffers_ready = 0;
+            aux->device_finalize_failed = 1;
+            gizmo_request_controlled_stop(90009006, "DensitySpec::prepare_host_writeback: host Aux OOM", __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
+        try {
+            aux->per_active_final_nvt.assign(n, DensityNvtCache{});
+        } catch(const std::bad_alloc &) {
+            std::vector<DensityNvtCache>().swap(aux->per_active_final_nvt);
+        }
+        aux->host_buffers_ready = 1;
+    }
+    return true;
+}
+
 void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
                                           int active_slot, int /*i*/,
                                           const AccumData& accum) {
     auto* aux = static_cast<Aux*>(args.aux);
-    aux->per_active_final_accum[active_slot] = accum;
-    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
-        aux->per_active_final_nvt[active_slot].valid = 0;
+    if (!aux || active_slot < 0 || (size_t)active_slot >= aux->per_active_final_accum.size()) { return; }
+    aux->per_active_final_accum[(size_t)active_slot] = accum;
+    if ((size_t)active_slot < aux->per_active_final_nvt.size()) {
+        aux->per_active_final_nvt[(size_t)active_slot].valid = 0;
     }
 }
 
@@ -253,10 +425,13 @@ void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& arg
                                                     double final_h,
                                                     const IterScratch& scratch) {
     auto* aux = static_cast<Aux*>(args.aux);
-    aux->per_active_final_accum[active_slot] = accum;
-    aux->per_active_final_h[active_slot]     = final_h;
-    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
-        aux->per_active_final_nvt[active_slot] = scratch.nvt_cache;
+    if (!aux || active_slot < 0
+        || (size_t)active_slot >= aux->per_active_final_accum.size()
+        || (size_t)active_slot >= aux->per_active_final_h.size()) { return; }
+    aux->per_active_final_accum[(size_t)active_slot] = accum;
+    aux->per_active_final_h[(size_t)active_slot]     = final_h;
+    if ((size_t)active_slot < aux->per_active_final_nvt.size()) {
+        aux->per_active_final_nvt[(size_t)active_slot] = scratch.nvt_cache;
     }
 }
 
@@ -460,12 +635,688 @@ IterResult DensitySpec::after_iter(const AfterIterContext<DensitySpec>& ctx,
  * ==================================================================== */
 /* density_pow_* helpers now live in hydro/density_loop.h (KOKKOS_INLINE_FUNCTION SSOT). */
 
-void density_finalize_post_runner(const std::vector<int>& active_list_concat,
-                                  DensitySpec::Aux& aux,
-                                  const struct global_data_all_processes* host_all)
+struct DensityNvtFailRecord {
+    int    failed;
+    int    particle_idx;
+    double trace_initial;
+};
+
+#if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+/* Single-source-of-truth per-slot device finalize body shared by:
+ *   (1) DensitySpec::apply_active_writeback_iterative_device (zero-round-trip Mode D)
+ *   (2) density_finalize_post_runner (Mode A / single-rank / fallback GPU finalize)
+ * Writes canonical HBM P[i] / CellP[i] directly; on NV_T conditioning failure records
+ * the first failing particle via atomic_compare_exchange and returns immediately without
+ * writing derived fields. */
+KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
+    int i,
+    const DensitySpec::AccumData &accum,
+    double h,
+    const DensityNvtCache *nvt_cache_opt,
+    struct particle_data *kp,
+    struct gas_cell_data *kc,
+    const struct EosTableView &eos_tables,
+    double k_cf_a2inv,
+    double k_cf_atime,
+    double k_time,
+    double k_time_begin,
+    int k_restart_flag,
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    double k_timestep,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    MyIDType k_spawn_id,
+    double k_unit_b_gauss,
+#endif
+    DensityNvtFailRecord *d_fail)
+{
+    (void)k_cf_a2inv; (void)k_cf_atime; (void)k_time; (void)k_time_begin; (void)k_restart_flag;
+    const double h_ndims = density_pow_ndims(h);
+
+    kp[i].KernelRadius = (MyFloat)h;
+    double NumNgb_eff = (double)accum.Ngb;
+    double DrkernNgbFactor_eff = (double)accum.DrkernNgb;
+    double Particle_DivVel_eff = (double)accum.Particle_DivVel;
+    if (NumNgb_eff > 0) {
+        DrkernNgbFactor_eff *= h / (NUMDIMS * NumNgb_eff);
+        Particle_DivVel_eff /= NumNgb_eff;
+        NumNgb_eff *= VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims;
+    } else {
+        NumNgb_eff = DrkernNgbFactor_eff = Particle_DivVel_eff = 0;
+    }
+#if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+    if (ags_density_isactive_P(i, kp) && (kp[i].Type > 0)) {
+        Particle_DivVel_eff = 0;
+    }
+#endif
+    if (DrkernNgbFactor_eff > -0.9) {
+        DrkernNgbFactor_eff = 1.0 / (1.0 + DrkernNgbFactor_eff);
+    } else {
+        DrkernNgbFactor_eff = 1.0;
+    }
+    Particle_DivVel_eff *= DrkernNgbFactor_eff;
+
+    kp[i].NumNgb          = (MyFloat)NumNgb_eff;
+    kp[i].DrkernNgbFactor = (MyFloat)DrkernNgbFactor_eff;
+    kp[i].Particle_DivVel = (MyFloat)Particle_DivVel_eff;
+
+    if (kp[i].Type == 0) {
+        kc[i].Density = (MyFloat)accum.Rho;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+        kc[i].ParticleVel[0] = (MyFloat)accum.ParticleVel[0];
+        kc[i].ParticleVel[1] = (MyFloat)accum.ParticleVel[1];
+        kc[i].ParticleVel[2] = (MyFloat)accum.ParticleVel[2];
+#endif
+        for (int k = 0; k < 6; ++k) {
+            kc[i].NV_T.data[k] = (MyFloat)accum.NV_T.data[k];
+        }
+        kc[i].NV_T_face_weights[0] = (MyFloat)accum.NV_T_face_weights[0];
+        kc[i].NV_T_face_weights[1] = (MyFloat)accum.NV_T_face_weights[1];
+        kc[i].NV_T_face_weights[2] = (MyFloat)accum.NV_T_face_weights[2];
+#ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
+        kc[i].GradH_numer[0] = (MyFloat)accum.GradH_numer[0];
+        kc[i].GradH_numer[1] = (MyFloat)accum.GradH_numer[1];
+        kc[i].GradH_numer[2] = (MyFloat)accum.GradH_numer[2];
+        kc[i].GradH_denom    = (MyFloat)accum.GradH_denom;
+#endif
+#ifdef HYDRO_SPH
+        kc[i].DrkernHydroSumFactor = (MyFloat)accum.DrkernHydroSumFactor;
+#endif
+#ifdef HYDRO_PRESSURE_SPH
+        kc[i].EgyWtDensity = (MyFloat)accum.EgyRho;
+#endif
+#if defined(TURB_DRIVING)
+        kc[i].SmoothedVel[0] = (MyFloat)accum.GasVel[0];
+        kc[i].SmoothedVel[1] = (MyFloat)accum.GasVel[1];
+        kc[i].SmoothedVel[2] = (MyFloat)accum.GasVel[2];
+#endif
+#if defined(SPHAV_CD10_VISCOSITY_SWITCH)
+        for (int k1 = 0; k1 < 3; ++k1) {
+            for (int k2 = 0; k2 < 3; ++k2) {
+                kc[i].NV_D[k1][k2] = (MyFloat)accum.NV_D[k1][k2];
+                kc[i].NV_A[k1][k2] = (MyFloat)accum.NV_A[k1][k2];
+            }
+        }
+#endif
+    }
+
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
+    if (IS_PARTICLE_DRAGVALID(kp[i].Type, kp[i].FluidType)) {
+        kp[i].Gas_Density     = (MyFloat)accum.AmbientGasRho;
+        kp[i].Gas_Temperature = (MyFloat)accum.Gas_Temperature;
+        kp[i].Gas_fion        = (MyFloat)accum.Gas_fion;
+        kp[i].Gas_Velocity[0] = (MyFloat)accum.GasVel[0];
+        kp[i].Gas_Velocity[1] = (MyFloat)accum.GasVel[1];
+        kp[i].Gas_Velocity[2] = (MyFloat)accum.GasVel[2];
+  #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
+        double bnorm = 1;
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+        if (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[i].Type) && IS_DUST_GRAIN(kp[i].Type)) {
+            bnorm = (accum.Gas_BWeight > 0) ? 1 / accum.Gas_BWeight : 0;
+        }
+    #endif
+        for (int k = 0; k < 3; k++) kp[i].Gas_B[k] = (MyFloat)(bnorm * accum.Gas_B[k]);
+  #endif
+  #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+        for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
+            kp[i].Gas_VolatileSpecies[kv] = (MyFloat)accum.Gas_VolatileSpecies[kv];
+        }
+  #endif
+    }
+#endif
+
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    kp[i].DensityAroundParticle = (MyFloat)accum.Rho;
+    kp[i].GradRho[0] = (MyFloat)accum.GradRho[0];
+    kp[i].GradRho[1] = (MyFloat)accum.GradRho[1];
+    kp[i].GradRho[2] = (MyFloat)accum.GradRho[2];
+#endif
+
+#if defined(RT_SOURCE_INJECTION)
+  #if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    if (k_timestep == 0 || kp[i].Type != 5)
+  #endif
+    if ((1 << kp[i].Type) & (RT_SOURCES)) {
+        kp[i].KernelSum_Around_RT_Source = (MyFloat)accum.KernelSum_Around_RT_Source;
+    }
+#endif
+
+#if defined(SINK_PARTICLES)
+    if (kp[i].Type == 5) {
+        kp[i].Sink_TimeBinGasNeighbor = (short int)accum.Sink_TimeBinGasNeighbor;
+  #if defined(SINGLE_STAR_TIMESTEPPING)
+        kp[i].Sink_dr_to_NearestGasNeighbor = (MyFloat)accum.Sink_dr_to_NearestGasNeighbor;
+  #endif
+    }
+#endif
+
+    if (kp[i].Type == 0) {
+        const bool has_nvt_cache = (nvt_cache_opt != nullptr) && (nvt_cache_opt->valid != 0);
+        if (has_nvt_cache) {
+            const DensityNvtCache &nc = *nvt_cache_opt;
+            kc[i].NV_T[0][0] = nc.inv_upper[0];
+            kc[i].NV_T[0][1] = nc.inv_upper[1];
+            kc[i].NV_T[0][2] = nc.inv_upper[2];
+            kc[i].NV_T[1][1] = nc.inv_upper[3];
+            kc[i].NV_T[1][2] = nc.inv_upper[4];
+            kc[i].NV_T[2][2] = nc.inv_upper[5];
+            kc[i].ConditionNumber = nc.cond_num;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+            kc[i].FaceClosureError = nc.face_closure_error;
+#endif
+        } else {
+            double Tinv_scaled[3][3] = {};
+            double ConditionNumber = 0.0;
+            double face_closure_val = 0.0;
+            double trace_initial = 0.0;
+            if (!density_compute_nvt_and_closure(h, NumNgb_eff, accum.NV_T, accum.NV_T_face_weights,
+                                                 Tinv_scaled, &ConditionNumber, &face_closure_val, &trace_initial)) {
+                if (Kokkos::atomic_compare_exchange(&d_fail->failed, 0, 1) == 0) {
+                    d_fail->particle_idx = i;
+                    d_fail->trace_initial = trace_initial;
+                }
+                return;
+            }
+            for (int k1 = 0; k1 < 3; ++k1) {
+                for (int k2 = k1; k2 < 3; ++k2) {
+                    kc[i].NV_T[k1][k2] = (MyFloat)Tinv_scaled[k1][k2];
+                }
+            }
+            kc[i].ConditionNumber = (MyFloat)ConditionNumber;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+            kc[i].FaceClosureError = (MyFloat)face_closure_val;
+#endif
+        }
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+        const double face_in[3] = { (double)accum.NV_T_face_weights[0],
+                                    (double)accum.NV_T_face_weights[1],
+                                    (double)accum.NV_T_face_weights[2] };
+        double closure_asymm = 0;
+        for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
+        const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims);
+        closure_asymm = sqrt(closure_asymm) / (h * particle_inverse_volume);
+        double surface_volume_factor = DMIN(DMAX(KERNEL_SURFACE_VOLCORR_OFFSET + KERNEL_SURFACE_VOLCORR_SLOPE * closure_asymm, KERNEL_SURFACE_VOLCORR_FLOOR), 1.0);
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+        if (accum.KernelVolume_Foreign > 0 && accum.KernelVolume > 0) {
+            const double foreign_share = ((double)accum.KernelVolume_Foreign - (double)accum.KernelVolume_ForeignMax) / (double)accum.KernelVolume;
+            surface_volume_factor = 1.0 - DMAX(0.0, 1.0 - foreign_share / KERNEL_SURFACE_VOLCORR_FOREIGN_SHARE_OFF) * (1.0 - surface_volume_factor);
+        }
+#endif
+        kc[i].FaceClosureError = (MyFloat)surface_volume_factor;
+#endif
+    }
+
+    if (kp[i].Type == 0 && kp[i].Mass > 0) {
+        if (kc[i].Density > 0) {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME)
+  #if ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+            {
+                const double eps_pvel = 0.3;
+                for (int k = 0; k < 3; ++k) {
+                    kc[i].ParticleVel[k] = (MyFloat)(
+                        (double)kc[i].VelPred[k] * (1.0 - eps_pvel)
+                        + (double)kc[i].ParticleVel[k] * (eps_pvel / (double)kc[i].Density));
+                }
+            }
+  #elif (HYDRO_FIX_MESH_MOTION==7)
+            kc[i].ParticleVel[0] = kc[i].VelPred[0];
+            kc[i].ParticleVel[1] = kc[i].VelPred[1];
+            kc[i].ParticleVel[2] = kc[i].VelPred[2];
+  #endif
+#endif
+
+#ifdef HYDRO_SPH
+  #ifdef HYDRO_PRESSURE_SPH
+            if (kc[i].InternalEnergyPred > 0) {
+                kc[i].EgyWtDensity /= kc[i].InternalEnergyPred;
+            } else {
+                kc[i].EgyWtDensity = 0;
+            }
+  #endif
+            if ((kp[i].KernelRadius > 0) && (kp[i].NumNgb > 0)) {
+                const double numden_ngb = (double)kp[i].NumNgb / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)kp[i].KernelRadius));
+                double DrkernHydroSumFactor_eff = (double)kc[i].DrkernHydroSumFactor;
+                DrkernHydroSumFactor_eff *= (double)kp[i].KernelRadius / (NUMDIMS * numden_ngb);
+                DrkernHydroSumFactor_eff *= -(double)kp[i].DrkernNgbFactor;
+                kc[i].DrkernHydroSumFactor = (MyFloat)DrkernHydroSumFactor_eff;
+            } else {
+                kc[i].DrkernHydroSumFactor = 0;
+            }
+#endif
+
+#if defined(SPHAV_CD10_VISCOSITY_SWITCH)
+            {
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        kc[i].NV_D[k2][k1] *= (MyFloat)k_cf_a2inv;
+                        kc[i].NV_A[k2][k1] /= (MyFloat)k_cf_atime;
+                    }
+                }
+                double dtDV[3][3], A[3][3], V[3][3], S[3][3];
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        V[k1][k2] = (double)kc[i].NV_D[k1][0] * (double)kc[i].NV_T[0][k2]
+                                  + (double)kc[i].NV_D[k1][1] * (double)kc[i].NV_T[1][k2]
+                                  + (double)kc[i].NV_D[k1][2] * (double)kc[i].NV_T[2][k2];
+                        A[k1][k2] = (double)kc[i].NV_A[k1][0] * (double)kc[i].NV_T[0][k2]
+                                  + (double)kc[i].NV_A[k1][1] * (double)kc[i].NV_T[1][k2]
+                                  + (double)kc[i].NV_A[k1][2] * (double)kc[i].NV_T[2][k2];
+                    }
+                }
+                kc[i].NV_DivVel = (MyFloat)(V[0][0] + V[1][1] + V[2][2]);
+                double NV_trSSt = 0;
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        dtDV[k1][k2] = A[k1][k2] - (V[k1][0]*V[0][k2] + V[k1][1]*V[1][k2] + V[k1][2]*V[2][k2]);
+                        S[k1][k2] = 0.5 * (V[k1][k2] + V[k2][k1]);
+                        if (k2 == k1) S[k1][k2] -= (double)kc[i].NV_DivVel / NUMDIMS;
+                        NV_trSSt += S[k1][k2] * S[k1][k2];
+                    }
+                }
+                kc[i].NV_trSSt     = (MyFloat)NV_trSSt;
+                kc[i].NV_dt_DivVel = (MyFloat)(dtDV[0][0] + dtDV[1][1] + dtDV[2][2]);
+            }
+#endif
+
+#if defined(TURB_DRIVING)
+            if (kc[i].Density > 0) {
+                kc[i].SmoothedVel[0] /= kc[i].Density;
+                kc[i].SmoothedVel[1] /= kc[i].Density;
+                kc[i].SmoothedVel[2] /= kc[i].Density;
+            } else {
+                kc[i].SmoothedVel[0] = 0;
+                kc[i].SmoothedVel[1] = 0;
+                kc[i].SmoothedVel[2] = 0;
+            }
+#endif
+        }
+
+#ifndef HYDRO_SPH
+        if ((kp[i].KernelRadius > 0) && (kp[i].NumNgb > 0)) {
+            kc[i].Density = (MyFloat)((double)kp[i].Mass * (double)kp[i].NumNgb
+                / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)kp[i].KernelRadius)));
+        } else {
+            if (kp[i].KernelRadius <= 0) {
+                kc[i].Density = 0;
+            } else {
+                kc[i].Density = (MyFloat)((double)kp[i].Mass / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)kp[i].KernelRadius)));
+            }
+        }
+#endif
+        double Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
+        (void)Volume_0;
+
+#ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
+        if (kc[i].GradH_denom != 0) {
+            const double inv_denom = -1.0 / (double)kc[i].GradH_denom;
+            Vec3<double> gradH;
+            gradH[0] = (double)kc[i].GradH_numer[0] * inv_denom;
+            gradH[1] = (double)kc[i].GradH_numer[1] * inv_denom;
+            gradH[2] = (double)kc[i].GradH_numer[2] * inv_denom;
+            const double fd_correction = 1.0 + 4.0 * KERNEL_AWPMHD_FD_ALPHA * gradH.norm_sq();
+            kc[i].Density /= fd_correction;
+            Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
+        }
+#endif
+
+#if defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+        kc[i].Density /= kc[i].FaceClosureError;
+#endif
+
+#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+        Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
+        kc[i].KernelDensityForVolumeRelaxation = kc[i].Density;
+#ifdef SOLID_VOLUME_FROM_SOLID_NEIGHBOURS
+        if (!solid_material_is_elastic(kc[i].CompositionType)) { kc[i].Density_ExplicitInt = kc[i].Density; }
+        else
+#endif
+        if ((k_time == k_time_begin && k_restart_flag != 2) || !(kc[i].Density_ExplicitInt > 0) || !isfinite(kc[i].Density_ExplicitInt)) {
+            kc[i].Density_ExplicitInt = kc[i].Density;
+        } else {
+            kc[i].Density = kc[i].Density_ExplicitInt;
+        }
+#endif
+
+#ifdef HYDRO_VOLUME_CORRECTIONS
+        kc[i].Volume_1 = kc[i].Volume_0 = (MyFloat)Volume_0;
+#endif
+
+        set_eos_pressure_impl(i, kp, kc, &eos_tables);
+#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+        elastic_project_after_eos_P(i, kc, STATE_COPY_PREDICTED);
+#endif
+    }
+
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
+    if (IS_PARTICLE_DRAGVALID(kp[i].Type, kp[i].FluidType)) {
+        if (kp[i].Gas_Density > 0) {
+            kp[i].Gas_Temperature /= kp[i].Gas_Density;
+#if (defined(COOLING) && !defined(CHIMES)) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+            kp[i].Gas_fion /= kp[i].Gas_Density;
+#else
+            kp[i].Gas_fion = -1;
+#endif
+            kp[i].Gas_Velocity[0] /= kp[i].Gas_Density;
+            kp[i].Gas_Velocity[1] /= kp[i].Gas_Density;
+            kp[i].Gas_Velocity[2] /= kp[i].Gas_Density;
+  #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+            for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
+                kp[i].Gas_VolatileSpecies[kv] /= kp[i].Gas_Density;
+            }
+  #endif
+        } else {
+            kp[i].Gas_Temperature = 0; kp[i].Gas_fion = -1;
+            kp[i].Gas_Velocity[0] = kp[i].Gas_Velocity[1] = kp[i].Gas_Velocity[2] = 0;
+  #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
+            kp[i].Gas_B[0] = kp[i].Gas_B[1] = kp[i].Gas_B[2] = 0;
+  #endif
+  #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+            for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
+                kp[i].Gas_VolatileSpecies[kv] = 0;
+            }
+  #endif
+        }
+    }
+#endif
+
+    if (kp[i].NumNgb > 0) {
+        kp[i].NumNgb = (MyFloat)pow((double)kp[i].NumNgb, 1.0 / NUMDIMS);
+    } else {
+        kp[i].NumNgb = 0;
+    }
+
+#if defined(MAGNETIC)
+    if (kp[i].Type == 0) {
+        if (kc[i].recent_refinement_flag == 1) {
+            const MyFloat scale = (MyFloat)((double)kp[i].Mass / (double)kc[i].Density);
+            kc[i].BPred[0] = kc[i].B[0] = kc[i].BField_prerefinement[0] * scale;
+            kc[i].BPred[1] = kc[i].B[1] = kc[i].BField_prerefinement[1] * scale;
+            kc[i].BPred[2] = kc[i].B[2] = kc[i].BField_prerefinement[2] * scale;
+            kc[i].BField_prerefinement[0] = 0;
+            kc[i].BField_prerefinement[1] = 0;
+            kc[i].BField_prerefinement[2] = 0;
+        }
+    }
+#endif
+    if (kp[i].Type == 0) {
+        kc[i].recent_refinement_flag = 0;
+    }
+
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    if (kp[i].Type == 0) {
+        if (kp[i].ID == k_spawn_id && kc[i].IniDen < 0) {
+            kc[i].IniDen = kc[i].Density;
+            const MyFloat scale = (MyFloat)(
+                (k_unit_b_gauss / UNIT_B_IN_GAUSS)
+                * ((double)kp[i].Mass / (k_cf_a2inv * (double)kc[i].Density)));
+            kc[i].BPred[0] = kc[i].B[0] = kc[i].IniB[0] * scale;
+            kc[i].BPred[1] = kc[i].B[1] = kc[i].IniB[1] * scale;
+            kc[i].BPred[2] = kc[i].B[2] = kc[i].IniB[2] * scale;
+        }
+    }
+#endif
+}
+#endif
+
+bool DensitySpec::device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active)
+{
+#if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+    return (num_active > 0)
+        && (args.aux != nullptr)
+        && (args.P != nullptr)
+        && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_default_space_is_host();
+#else
+    (void)args; (void)num_active;
+    return false;
+#endif
+}
+
+int DensitySpec::apply_active_writeback_iterative_device(
+    const neighbor_loop_args& args,
+    const DeviceContext& /*ctx*/,
+    const int *d_index,
+    const AccumData *d_accum,
+    const double *d_radius,
+    const IterScratch *d_scratch,
+    const int *d_still_iterating,
+    int n_all)
+{
+#if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+    auto* aux = static_cast<Aux*>(args.aux);
+    if (!aux || n_all <= 0 || !d_index || !d_accum || !d_radius || !args.P) { return 0; }
+    const struct global_data_all_processes *host_all = nlr_host_all_ptr();
+    DensityNvtFailRecord *d_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+    if (!d_fail) { return 0; }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct EosTableView eos_tables = eos_tables_view();
+    bool stage_ok = false;
+    try {
+        const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+        Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
+        Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
+        Kokkos::deep_copy(exec, d_fail_v, h_zero);
+        stage_ok = true;
+    } catch (const std::exception &) {
+        try { exec.fence("density_moded_fin_stage_err"); }
+        catch (const std::exception &) {}
+        stage_ok = false;
+    }
+    if (!stage_ok) {
+        gizmo_gpu_free_device(d_fail);
+        return 0;
+    }
+
+    struct particle_data *kp = args.P;
+    struct gas_cell_data *kc = args.CellP;
+    const double k_cf_a2inv = host_all->cf_a2inv;
+    const double k_cf_atime = host_all->cf_atime;
+    const double k_time = host_all->Time;
+    const double k_time_begin = host_all->TimeBegin;
+    const int k_restart_flag = RestartFlag;
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    const double k_timestep = host_all->TimeStep;
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    const MyIDType k_spawn_id = host_all->SpawnedWindCellID;
+    const double k_unit_b_gauss = host_all->UnitMagneticField_in_gauss;
+#endif
+
+    DensityNvtFailRecord h_fail = {0, -1, 0.0};
+    bool launch_ok = false;
+    try {
+        Kokkos::parallel_for("density_finalize_mode_d_gpu", Kokkos::RangePolicy<>(exec, 0, n_all),
+                             KOKKOS_LAMBDA(const int slot) {
+            if (d_still_iterating && d_still_iterating[slot] != 0) { return; }
+            const int i = d_index[slot];
+            const DensityNvtCache *nvt_opt = d_scratch ? &d_scratch[slot].nvt_cache : nullptr;
+            density_finalize_one_slot_device(
+                i, d_accum[slot], d_radius[slot], nvt_opt,
+                kp, kc, eos_tables,
+                k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+                k_timestep,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+                k_spawn_id, k_unit_b_gauss,
+#endif
+                d_fail);
+        });
+        Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
+        Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
+        Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
+        exec.fence("density_finalize_mode_d_gpu");
+        launch_ok = true;
+    } catch (const std::exception &) {
+        try { exec.fence("density_finalize_mode_d_gpu_err"); }
+        catch (const std::exception &) {}
+        launch_ok = false;
+    }
+    gizmo_gpu_free_device(d_fail);
+
+    if (!launch_ok) {
+        aux->device_finalize_failed = 1;
+        gizmo_request_controlled_stop(90009001, "density_finalize_mode_d_gpu: device launch or D2H failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    if (h_fail.failed != 0) {
+        aux->device_finalize_failed = 1;
+        static std::atomic<int> finalize_nvt_printed{0};
+        if (finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+            printf("DensitySpec::apply_active_writeback_iterative_device: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                   h_fail.trace_initial, ThisTask, h_fail.particle_idx);
+            fflush(stdout);
+        }
+        gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    if (gizmo_gpu_check_last_error("density_finalize_mode_d_gpu", n_all, 0)) {
+        aux->device_finalize_failed = 1;
+        return -1;
+    }
+    aux->all_finalized_on_device = 1;
+    return 1;
+#else
+    (void)args; (void)d_index; (void)d_accum; (void)d_radius; (void)d_scratch; (void)d_still_iterating; (void)n_all;
+    return 0;
+#endif
+}
+
+int density_finalize_post_runner(const std::vector<int>& active_list_concat,
+                                 DensitySpec::Aux& aux,
+                                 const struct global_data_all_processes* host_all)
 {
     const int N = (int)active_list_concat.size();
+    if (aux.device_finalize_failed != 0) { return 0; }
+    if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
 
+#if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+    if (gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_default_space_is_host()
+        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N))
+    {
+        const int nvt_size = (int)aux.per_active_final_nvt.size();
+        int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)N * sizeof(int), "density_fin_idx");
+        DensitySpec::AccumData *d_acc = d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)N * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr;
+        double *d_h = d_acc ? (double *) gizmo_gpu_alloc_device((size_t)N * sizeof(double), "density_fin_h") : nullptr;
+        DensityNvtCache *d_nvt = (d_h && nvt_size > 0) ? (DensityNvtCache *) gizmo_gpu_alloc_device((size_t)nvt_size * sizeof(DensityNvtCache), "density_fin_nvt") : nullptr;
+        DensityNvtFailRecord *d_fail = (d_h && (nvt_size == 0 || d_nvt)) ? (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_fin_fail") : nullptr;
+
+        if (d_fail) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace exec;
+            const struct EosTableView eos_tables = eos_tables_view();
+            bool stage_ok = false;
+            try {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)N),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)N));
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<DensitySpec::AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_acc, (size_t)N),
+                                  Kokkos::View<const DensitySpec::AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_accum.data(), (size_t)N));
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_h, (size_t)N),
+                                  Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_h.data(), (size_t)N));
+                if (nvt_size > 0) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<DensityNvtCache*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_nvt, (size_t)nvt_size),
+                                      Kokkos::View<const DensityNvtCache*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_nvt.data(), (size_t)nvt_size));
+                }
+                const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+                Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
+                Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
+                Kokkos::deep_copy(exec, d_fail_v, h_zero);
+                stage_ok = true;
+            } catch (const std::exception &) {
+                try { exec.fence("density_finalize_stage_err"); }
+                catch (const std::exception &) {}
+                stage_ok = false;
+            }
+
+            if (stage_ok) {
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int k_nvt_size = nvt_size;
+            const double k_cf_a2inv = host_all->cf_a2inv;
+            const double k_cf_atime = host_all->cf_atime;
+            const double k_time = host_all->Time;
+            const double k_time_begin = host_all->TimeBegin;
+            const int k_restart_flag = RestartFlag;
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+            const double k_timestep = host_all->TimeStep;
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+            const MyIDType k_spawn_id = host_all->SpawnedWindCellID;
+            const double k_unit_b_gauss = host_all->UnitMagneticField_in_gauss;
+#endif
+
+            DensityNvtFailRecord h_fail = {0, -1, 0.0};
+            bool launch_ok = false;
+            try {
+            Kokkos::parallel_for("density_finalize_gpu", Kokkos::RangePolicy<>(exec, 0, N), KOKKOS_LAMBDA(const int slot) {
+                const int i = d_idx[slot];
+                const DensityNvtCache *nvt_opt = (slot < k_nvt_size) ? &d_nvt[slot] : nullptr;
+                density_finalize_one_slot_device(
+                    i, d_acc[slot], d_h[slot], nvt_opt,
+                    kp, kc, eos_tables,
+                    k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+                    k_timestep,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+                    k_spawn_id, k_unit_b_gauss,
+#endif
+                    d_fail);
+            });
+
+            Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
+            Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
+            Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
+            exec.fence("density_finalize_gpu");
+            launch_ok = true;
+            } catch (const std::exception &) {
+                try { exec.fence("density_finalize_gpu_err"); }
+                catch (const std::exception &) {}
+                launch_ok = false;
+            }
+
+            gizmo_gpu_free_device(d_fail);
+            if (d_nvt) { gizmo_gpu_free_device(d_nvt); }
+            gizmo_gpu_free_device(d_h);
+            gizmo_gpu_free_device(d_acc);
+            gizmo_gpu_free_device(d_idx);
+
+            if (!launch_ok) {
+                gizmo_request_controlled_stop(90009001, "density_finalize_gpu: device launch or D2H failed", __FILE__, __LINE__, __FUNCTION__);
+                return 0;
+            }
+            if (h_fail.failed != 0) {
+                static std::atomic<int> finalize_nvt_printed{0};
+                if (finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                           h_fail.trace_initial, ThisTask, h_fail.particle_idx);
+                    fflush(stdout);
+                }
+                gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
+                return 0;
+            }
+            if (gizmo_gpu_check_last_error("density_finalize_gpu", N, 0)) {
+                return 0;
+            }
+            return 1;
+            }
+            gizmo_gpu_free_device(d_fail);
+        }
+        if (d_nvt) { gizmo_gpu_free_device(d_nvt); }
+        if (d_h)   { gizmo_gpu_free_device(d_h); }
+        if (d_acc) { gizmo_gpu_free_device(d_acc); }
+        if (d_idx) { gizmo_gpu_free_device(d_idx); }
+    }
+#endif
+
+    std::atomic<int> host_nvt_failed{0};
     /* Per-active-particle finalize, on all threads (dynamic schedule; chunk from gizmo_omp_particle_chunk). */
 #ifdef _OPENMP
     const int finalize_chunk = gizmo_omp_particle_chunk((long long) N);
@@ -629,6 +1480,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 double trace_initial = 0.0;
                 if (!density_compute_nvt_and_closure(h, NumNgb_eff, accum.NV_T, accum.NV_T_face_weights,
                                                      Tinv_scaled, &ConditionNumber, &face_closure_val, &trace_initial)) {
+                    host_nvt_failed.store(1, std::memory_order_relaxed);
                     static std::atomic<int> finalize_nvt_printed{0};
                     if(finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
                         printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
@@ -636,6 +1488,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
                         fflush(stdout);
                     }
                     gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
+                    continue;
                 }
                 for (int k1 = 0; k1 < 3; ++k1) {
                     for (int k2 = k1; k2 < 3; ++k2) {
@@ -884,6 +1737,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
         }
 #endif
     } // for slot
+    return (host_nvt_failed.load(std::memory_order_relaxed) == 0) ? 1 : 0;
 }
 
 /* ====================================================================
@@ -961,6 +1815,68 @@ void density(void)
     nlr_mode_b_sym_step_cache_invalidate();
     {
         const long n_act_pre = (long) active_list_concat.size();
+        bool prepass_done_gpu = false;
+        if (n_act_pre > 0
+            && gizmo_particle_storage_device_reads_in_place()
+            && !gizmo_gpu_default_space_is_host()
+            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre))
+        {
+            int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)n_act_pre * sizeof(int), "density_prepass_idx");
+            if (d_idx) {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                const Kokkos::DefaultExecutionSpace exec;
+                struct particle_data *kp = P;
+                const double k_max_kr = host_all->MaxKernelRadius;
+                const double k_atime = host_all->cf_atime;
+#if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
+                const double k_coupling_maxsoft = 2.0 / (((host_all->UnitLength_in_cm / host_all->HubbleParam) / 3.085678e21) * k_atime);
+#endif
+#ifdef SINK_PARTICLES
+                const double k_sink_max_r = host_all->SinkMaxAccretionRadius;
+#endif
+                (void)k_atime;
+                try {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)n_act_pre),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)n_act_pre));
+                    Kokkos::parallel_for("density_prepass_gpu", Kokkos::RangePolicy<>(exec, 0, (int)n_act_pre), KOKKOS_LAMBDA(const int idx_a) {
+                        const int i = d_idx[idx_a];
+#ifdef SINK_PARTICLES
+                        kp[i].SwallowID = 0;
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+                        kp[i].SwallowTime = MAX_REAL_NUMBER;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 8)
+                        kp[i].Sink_Ngb_Flag = 0;
+#endif
+#endif
+                        double maxsoft = k_max_kr;
+#if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
+                        if (density_is_coupling_source_type(kp[i].Type)) { maxsoft = k_coupling_maxsoft; }
+#endif
+#ifdef SINK_PARTICLES
+                        if (kp[i].Type == 5) {
+                            maxsoft = DMIN(k_max_kr, k_sink_max_r / k_atime);
+                        }
+#endif
+                        if ((kp[i].KernelRadius < 0) || !isfinite(kp[i].KernelRadius) ||
+                            (kp[i].KernelRadius > 0.99 * maxsoft)) {
+                            kp[i].KernelRadius = 0.99 * maxsoft;
+                        }
+                    });
+                    exec.fence("density_prepass_gpu");
+                    if (!gizmo_gpu_check_last_error("density_prepass_gpu", (int)n_act_pre, 0)) {
+                        prepass_done_gpu = true;
+                    }
+                } catch (const std::exception &) {
+                    try { exec.fence("density_prepass_gpu_err"); }
+                    catch (const std::exception &) {}
+                    prepass_done_gpu = false;
+                }
+                gizmo_gpu_free_device(d_idx);
+            }
+        }
+        if (!prepass_done_gpu) {
         const int pre_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_pre);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(pre_threaded)
@@ -998,20 +1914,18 @@ void density(void)
                 P[i].KernelRadius = 0.99 * maxsoft;
             }
         }
+        }
     }
 
-    /* (3) Reuse persistent converged output vectors across calls (capped at 320 MiB) so
-     *     large full steps avoid per-call mmap/munmap TLB shootdowns and zero-page faults. */
+    /* (3) Persistent Aux state: host per_active_final_* buffers are allocated lazily in
+     *     DensitySpec::prepare_host_writeback() only when host writeback actually runs. On the
+     *     Mode-D zero-round-trip device-finalize path they are never allocated or zero-filled. */
     static DensitySpec::Aux s_aux;
     DensitySpec::Aux &aux = s_aux;
-    aux.per_active_final_accum.resize(active_list_concat.size());
-    aux.per_active_final_h    .resize(active_list_concat.size());
-    /* Optional NV_T cache: swallow bad_alloc locally so one rank never throws before collective runner entry. */
-    try {
-        aux.per_active_final_nvt.assign(active_list_concat.size(), DensityNvtCache{});
-    } catch(const std::bad_alloc &) {
-        std::vector<DensityNvtCache>().swap(aux.per_active_final_nvt);
-    }
+    aux.num_active_total         = (int)active_list_concat.size();
+    aux.all_finalized_on_device  = 0;
+    aux.device_finalize_failed   = 0;
+    aux.host_buffers_ready       = 0;
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(
@@ -1037,8 +1951,9 @@ void density(void)
      *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics.
      *     Skip finalize if the iterative runner aborted early (e.g. controlled stop)
      *     so retained Aux entries from a prior step are never published into P/CellP. */
+    bool finalize_ok = false;
     if (runner_completed) {
-        density_finalize_post_runner(active_list_concat, aux, host_all);
+        finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all) != 0);
     }
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
@@ -1049,8 +1964,8 @@ void density(void)
         std::vector<DensityNvtCache>().swap(aux.per_active_final_nvt);
     }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
-     * reaches before its next walk. */
-    if (runner_completed) {
+     * reaches before its next walk. Skip on finalize failure so unconditioned state is not published. */
+    if (runner_completed && finalize_ok) {
         gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
     }
 

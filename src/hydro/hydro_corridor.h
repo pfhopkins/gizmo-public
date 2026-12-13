@@ -66,6 +66,7 @@
 #define HYDRO_CORRIDOR_H
 
 #include <stdint.h>
+#include <string.h>
 #include <vector>
 
 enum class GizmoHydroCorridorMode : int {
@@ -222,5 +223,430 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
  * Also clears the corridor's file-static external_csr view (does NOT
  * free gizmo_sym_*; that stays with gizmo_hydro_cleanup_symlist_and_ghosts). */
 void gizmo_hydro_corridor_end(void);
+
+/* GPU-resident active gas counter for device-in-place particle storage.
+ * Implemented in hydro_force_loop.cc (a GPU TU); returns 1 if computed on GPU. */
+int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
+                                        long long *out_gas_with_mass,
+                                        long long *out_gas_all);
+
+/* Query-radius gather (gsl_safety * P[active[aa]].KernelRadius) on GPU in HBM. */
+int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev_active,
+                                          int n_rows, double safety, double *out_radii);
+
+/* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
+size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
+
+#if !defined(GENERAL_RELATIVITY) && \
+    !defined(HYDRO_SPH) && \
+    !defined(HYDRO_VOLUME_CORRECTIONS) && \
+    !defined(TURB_DIFF_DYNAMIC) && \
+    !defined(MHD_MODIFIED_GRADIENT) && \
+    !defined(MHD_NON_IDEAL) && \
+    !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
+    !defined(KERNEL_CRK_FACES) && \
+    !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
+    !defined(EOS_ELASTIC) && \
+    !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
+    !defined(EOS_TILLOTSON) && \
+    !defined(EOS_ANEOS) && \
+    !defined(EOS_HELMHOLTZ) && \
+    !defined(CHIMES) && \
+    !defined(CHIMES_TURB_DIFF_IONS) && \
+    !defined(SHEARING_BOX) && \
+    !defined(BOX_SHEARING) && \
+    !defined(RT_EVOLVE_INTENSITIES) && \
+    !(defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_FLUX) && defined(RT_RADPRESSURE_IN_HYDRO)) && \
+    !(defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RADTRANSFER)) && \
+    !(defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4))
+#define HYDRO_CORRIDOR_COMPACT_IMPORT 1
+
+/* SSOT POD wire payload for compact hydro-corridor initial ghost import (~984 B vs 3,008 B
+ * full P+CellP on caar). Shared verbatim by host hydro_corridor.cc and GPU-direct
+ * hydro_force_loop.cc so host-staged and GPU-direct peers exchange bit-identical bytes. */
+struct corridor_import_payload {
+    decltype(particle_data::Pos) Pos;
+    decltype(particle_data::Mass) Mass;
+    decltype(particle_data::KernelRadius) KernelRadius;
+    decltype(particle_data::Ti_current) Ti_current;
+    decltype(particle_data::dt_step) dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    decltype(particle_data::TimestepDilationFactor) TimestepDilationFactor;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_MASS
+    decltype(particle_data::DrkernNgbFactor) DrkernNgbFactor;
+#endif
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+    decltype(particle_data::Metallicity) Metallicity;
+#endif
+#if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
+    decltype(particle_data::ID) ID;
+#endif
+    decltype(gas_cell_data::Density) Density;
+    decltype(gas_cell_data::Pressure) Pressure;
+    decltype(gas_cell_data::VelPred) VelPred;
+    decltype(gas_cell_data::NV_T) NV_T;
+    decltype(gas_cell_data::ConditionNumber) ConditionNumber;
+    decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
+    decltype(gas_cell_data::Gradients) Gradients;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
+    decltype(gas_cell_data::FaceClosureError) FaceClosureError;
+#endif
+    decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+    decltype(gas_cell_data::Mass) CellMass;
+#endif
+#ifdef EOS_GENERAL
+    decltype(gas_cell_data::SoundSpeed) SoundSpeed;
+#endif
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+    decltype(gas_cell_data::Gamma) Gamma;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    decltype(gas_cell_data::MolecularMassFraction) MolecularMassFraction;
+    decltype(gas_cell_data::Ne) Ne;
+#ifdef EOS_SUBSTELLAR_ISM
+    decltype(gas_cell_data::Temperature) Temperature;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    decltype(gas_cell_data::MeanMolecularWeight) MeanMolecularWeight;
+#endif
+#endif
+#ifdef MAGNETIC
+    decltype(gas_cell_data::BPred) BPred;
+#ifdef DIVBCLEANING_DEDNER
+    decltype(gas_cell_data::PhiPred) PhiPred;
+#endif
+#endif
+#ifdef TURB_DIFFUSION
+    decltype(gas_cell_data::TD_DiffCoeff) TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    decltype(gas_cell_data::Kappa_Conduction) Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    decltype(gas_cell_data::Eta_ShearViscosity) Eta_ShearViscosity;
+    decltype(gas_cell_data::Zeta_BulkViscosity) Zeta_BulkViscosity;
+#endif
+#if defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0))
+    decltype(gas_cell_data::Rad_E_gamma_Pred) Rad_E_gamma_Pred;
+#endif
+#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)) || \
+    (defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+    decltype(gas_cell_data::ET) ET;
+#endif
+#if defined(RT_EVOLVE_FLUX) && (defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_M1_SECONDORDER)))
+    decltype(gas_cell_data::Rad_Flux_Pred) Rad_Flux_Pred;
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
+#ifdef RT_FLUXLIMITER
+    decltype(gas_cell_data::Rad_Flux_Limiter) Rad_Flux_Limiter;
+#endif
+#ifdef RT_INFRARED
+    decltype(gas_cell_data::Radiation_Temperature) Radiation_Temperature;
+#endif
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    decltype(gas_cell_data::DelayTime) DelayTime;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    decltype(gas_cell_data::ParticleVel) ParticleVel;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
+    decltype(gas_cell_data::n_e_cell) n_e_cell;
+    decltype(gas_cell_data::T_e_cell) T_e_cell;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
+    decltype(gas_cell_data::E_battery_T2_cell) E_battery_T2_cell;
+#endif
+#ifdef COSMIC_RAY_FLUID
+    decltype(gas_cell_data::CosmicRayEnergy) CosmicRayEnergy;
+    decltype(gas_cell_data::CosmicRayEnergyPred) CosmicRayEnergyPred;
+    decltype(gas_cell_data::CosmicRayDiffusionCoeff) CosmicRayDiffusionCoeff;
+    decltype(gas_cell_data::CosmicRayFluxPred) CosmicRayFluxPred;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    decltype(gas_cell_data::CosmicRayAlfvenEnergyPred) CosmicRayAlfvenEnergyPred;
+#endif
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    decltype(gas_cell_data::CosmicRay_Number_in_Bin) CosmicRay_Number_in_Bin;
+    decltype(gas_cell_data::Flux_Number_to_Energy_Correction_Factor) Flux_Number_to_Energy_Correction_Factor;
+#endif
+#endif
+    decltype(particle_data::Type) Type;
+#if defined(MAGNETIC) && defined(MHD_CONSTRAINED_GRADIENT)
+    decltype(gas_cell_data::FlagForConstrainedGradients) FlagForConstrainedGradients;
+#endif
+    decltype(particle_data::TimeBin) TimeBin;
+#ifdef HYDRO_MULTIFLUID
+    decltype(particle_data::FluidType) FluidType;
+#endif
+};
+
+static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
+    const struct particle_data *P_arr, const struct gas_cell_data *C_arr,
+    int n_gas, int index, struct corridor_import_payload &dst)
+{
+    memset(&dst, 0, sizeof(dst));
+    const struct particle_data &p = P_arr[index];
+    dst.Type         = p.Type;
+    dst.TimeBin      = p.TimeBin;
+    dst.Ti_current   = p.Ti_current;
+    dst.Pos          = p.Pos;
+    dst.Mass         = p.Mass;
+    dst.KernelRadius = p.KernelRadius;
+    dst.dt_step      = p.dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    dst.TimestepDilationFactor = p.TimestepDilationFactor;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_MASS
+    dst.DrkernNgbFactor = p.DrkernNgbFactor;
+#endif
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+    memcpy(dst.Metallicity, p.Metallicity, sizeof(dst.Metallicity));
+#endif
+#if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
+    dst.ID = p.ID;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    dst.FluidType = p.FluidType;
+#endif
+    if(p.Type != 0 || index >= n_gas) {return;}
+    const struct gas_cell_data &c = C_arr[index];
+    dst.Density         = c.Density;
+    dst.Pressure        = c.Pressure;
+    dst.VelPred         = c.VelPred;
+    dst.NV_T            = c.NV_T;
+    dst.ConditionNumber = c.ConditionNumber;
+    dst.MaxSignalVel    = c.MaxSignalVel;
+    memcpy(&dst.Gradients, &c.Gradients, sizeof(dst.Gradients));
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
+    dst.FaceClosureError = c.FaceClosureError;
+#endif
+    dst.InternalEnergyPred = c.InternalEnergyPred;
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+    dst.CellMass = c.Mass;
+#endif
+#ifdef EOS_GENERAL
+    dst.SoundSpeed = c.SoundSpeed;
+#endif
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+    dst.Gamma = c.Gamma;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    dst.MolecularMassFraction = c.MolecularMassFraction;
+    dst.Ne                    = c.Ne;
+#ifdef EOS_SUBSTELLAR_ISM
+    dst.Temperature = c.Temperature;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    dst.MeanMolecularWeight = c.MeanMolecularWeight;
+#endif
+#endif
+#ifdef MAGNETIC
+    dst.BPred = c.BPred;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    dst.FlagForConstrainedGradients = c.FlagForConstrainedGradients;
+#endif
+#ifdef DIVBCLEANING_DEDNER
+    dst.PhiPred = c.PhiPred;
+#endif
+#endif
+#ifdef TURB_DIFFUSION
+    dst.TD_DiffCoeff = c.TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    dst.Kappa_Conduction = c.Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    dst.Eta_ShearViscosity = c.Eta_ShearViscosity;
+    dst.Zeta_BulkViscosity = c.Zeta_BulkViscosity;
+#endif
+#if defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0))
+    memcpy(dst.Rad_E_gamma_Pred, c.Rad_E_gamma_Pred, sizeof(dst.Rad_E_gamma_Pred));
+#endif
+#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)) || \
+    (defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+    memcpy(dst.ET, c.ET, sizeof(dst.ET));
+#endif
+#if defined(RT_EVOLVE_FLUX) && (defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_M1_SECONDORDER)))
+    memcpy(dst.Rad_Flux_Pred, c.Rad_Flux_Pred, sizeof(dst.Rad_Flux_Pred));
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    memcpy(dst.Rad_Kappa, c.Rad_Kappa, sizeof(dst.Rad_Kappa));
+#ifdef RT_FLUXLIMITER
+    memcpy(dst.Rad_Flux_Limiter, c.Rad_Flux_Limiter, sizeof(dst.Rad_Flux_Limiter));
+#endif
+#ifdef RT_INFRARED
+    dst.Radiation_Temperature = c.Radiation_Temperature;
+#endif
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    dst.DelayTime = c.DelayTime;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    dst.ParticleVel = c.ParticleVel;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
+    dst.n_e_cell = c.n_e_cell;
+    dst.T_e_cell = c.T_e_cell;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
+    dst.E_battery_T2_cell = c.E_battery_T2_cell;
+#endif
+#ifdef COSMIC_RAY_FLUID
+    memcpy(dst.CosmicRayEnergy, c.CosmicRayEnergy, sizeof(dst.CosmicRayEnergy));
+    memcpy(dst.CosmicRayEnergyPred, c.CosmicRayEnergyPred, sizeof(dst.CosmicRayEnergyPred));
+    memcpy(dst.CosmicRayDiffusionCoeff, c.CosmicRayDiffusionCoeff, sizeof(dst.CosmicRayDiffusionCoeff));
+    memcpy(dst.CosmicRayFluxPred, c.CosmicRayFluxPred, sizeof(dst.CosmicRayFluxPred));
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    memcpy(dst.CosmicRayAlfvenEnergyPred, c.CosmicRayAlfvenEnergyPred, sizeof(dst.CosmicRayAlfvenEnergyPred));
+#endif
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    memcpy(dst.CosmicRay_Number_in_Bin, c.CosmicRay_Number_in_Bin, sizeof(dst.CosmicRay_Number_in_Bin));
+    memcpy(dst.Flux_Number_to_Energy_Correction_Factor, c.Flux_Number_to_Energy_Correction_Factor, sizeof(dst.Flux_Number_to_Energy_Correction_Factor));
+#endif
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
+    struct particle_data *P_arr, struct gas_cell_data *C_arr,
+    int max_gas_slots, int index, const struct corridor_import_payload &src)
+{
+    struct particle_data &p = P_arr[index];
+    p.Type         = src.Type;
+    p.TimeBin      = src.TimeBin;
+    p.Ti_current   = src.Ti_current;
+    p.Pos          = src.Pos;
+    p.Mass         = src.Mass;
+    p.KernelRadius = src.KernelRadius;
+    p.dt_step      = src.dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    p.TimestepDilationFactor = src.TimestepDilationFactor;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_MASS
+    p.DrkernNgbFactor = src.DrkernNgbFactor;
+#endif
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+    memcpy(p.Metallicity, src.Metallicity, sizeof(p.Metallicity));
+#endif
+#if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
+    p.ID = src.ID;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    p.FluidType = src.FluidType;
+#endif
+    memset(&p.Vel, 0, sizeof(p.Vel));
+    p.ForceSoftening = 0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    p.AGS_KernelRadius = 0;
+#endif
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+    memset(&p.vel_of_nearest_special, 0, sizeof(p.vel_of_nearest_special));
+#endif
+    p.wakeup = 0;
+    if(p.Type != 0 || index >= max_gas_slots) {return;}
+    struct gas_cell_data &c = C_arr[index];
+    c.Density         = src.Density;
+    c.Pressure        = src.Pressure;
+    c.VelPred         = src.VelPred;
+    c.NV_T            = src.NV_T;
+    c.ConditionNumber = src.ConditionNumber;
+    c.MaxSignalVel    = src.MaxSignalVel;
+    memcpy(&c.Gradients, &src.Gradients, sizeof(c.Gradients));
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
+    c.FaceClosureError = src.FaceClosureError;
+#endif
+    c.InternalEnergyPred = src.InternalEnergyPred;
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+    c.Mass = src.CellMass;
+#endif
+#ifdef EOS_GENERAL
+    c.SoundSpeed = src.SoundSpeed;
+#endif
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+    c.Gamma = src.Gamma;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    c.MolecularMassFraction = src.MolecularMassFraction;
+    c.Ne                    = src.Ne;
+#ifdef EOS_SUBSTELLAR_ISM
+    c.Temperature = src.Temperature;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    c.MeanMolecularWeight = src.MeanMolecularWeight;
+#endif
+#endif
+#ifdef MAGNETIC
+    c.BPred = src.BPred;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    c.FlagForConstrainedGradients = src.FlagForConstrainedGradients;
+#endif
+#ifdef DIVBCLEANING_DEDNER
+    c.PhiPred = src.PhiPred;
+#endif
+#endif
+#ifdef TURB_DIFFUSION
+    c.TD_DiffCoeff = src.TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    c.Kappa_Conduction = src.Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    c.Eta_ShearViscosity = src.Eta_ShearViscosity;
+    c.Zeta_BulkViscosity = src.Zeta_BulkViscosity;
+#endif
+#if defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0))
+    memcpy(c.Rad_E_gamma_Pred, src.Rad_E_gamma_Pred, sizeof(c.Rad_E_gamma_Pred));
+#endif
+#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)) || \
+    (defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+    memcpy(c.ET, src.ET, sizeof(c.ET));
+#endif
+#if defined(RT_EVOLVE_FLUX) && (defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_M1_SECONDORDER)))
+    memcpy(c.Rad_Flux_Pred, src.Rad_Flux_Pred, sizeof(c.Rad_Flux_Pred));
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    memcpy(c.Rad_Kappa, src.Rad_Kappa, sizeof(c.Rad_Kappa));
+#ifdef RT_FLUXLIMITER
+    memcpy(c.Rad_Flux_Limiter, src.Rad_Flux_Limiter, sizeof(c.Rad_Flux_Limiter));
+#endif
+#ifdef RT_INFRARED
+    c.Radiation_Temperature = src.Radiation_Temperature;
+#endif
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    c.DelayTime = src.DelayTime;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    c.ParticleVel = src.ParticleVel;
+    c.dMass       = 0;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
+    c.n_e_cell = src.n_e_cell;
+    c.T_e_cell = src.T_e_cell;
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
+    c.E_battery_T2_cell = src.E_battery_T2_cell;
+#endif
+#ifdef COSMIC_RAY_FLUID
+    memcpy(c.CosmicRayEnergy, src.CosmicRayEnergy, sizeof(c.CosmicRayEnergy));
+    memcpy(c.CosmicRayEnergyPred, src.CosmicRayEnergyPred, sizeof(c.CosmicRayEnergyPred));
+    memcpy(c.CosmicRayDiffusionCoeff, src.CosmicRayDiffusionCoeff, sizeof(c.CosmicRayDiffusionCoeff));
+    memcpy(c.CosmicRayFluxPred, src.CosmicRayFluxPred, sizeof(c.CosmicRayFluxPred));
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    memcpy(c.CosmicRayAlfvenEnergyPred, src.CosmicRayAlfvenEnergyPred, sizeof(c.CosmicRayAlfvenEnergyPred));
+#endif
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    memcpy(c.CosmicRay_Number_in_Bin, src.CosmicRay_Number_in_Bin, sizeof(c.CosmicRay_Number_in_Bin));
+    memcpy(c.Flux_Number_to_Energy_Correction_Factor, src.Flux_Number_to_Energy_Correction_Factor, sizeof(c.Flux_Number_to_Energy_Correction_Factor));
+#endif
+#endif
+}
+
+int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb);
+int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                  const int *h_slots, int class_id);
+#endif /* HYDRO_CORRIDOR_COMPACT_IMPORT */
 
 #endif /* HYDRO_CORRIDOR_H */

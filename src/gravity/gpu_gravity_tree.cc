@@ -20,6 +20,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "gpu_let_pack.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
@@ -90,7 +91,7 @@ static void free_arrays_(bool invalidate_stamps = true)
         gpu_gravity_soa_invalidate_born_stamp_();
     }
     /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
-     * hipDeviceSynchronize() before freeing, instead of ~26 separate managed allocations. */
+     * stream synchronization before freeing, instead of one wait per managed allocation. */
     void *to_free[3];
     int n_free = 0;
     int any_prefetched = 0;
@@ -646,14 +647,11 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
     push_rng(soa_.mass,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.sibling,  sizeof(int),               start_slot, count);
     push_rng(soa_.nextnode, sizeof(int),               start_slot, count);
-    push_rng(soa_.father,   sizeof(int),               start_slot, count);
     push_rng(soa_.bitflags, sizeof(unsigned int),      start_slot, count);
     push_rng(soa_.maxsoft,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.N_part,   sizeof(long),              start_slot, count);
     push_rng(soa_.node_vs,  sizeof(Vec3<MyGravFloat>), start_slot, count);
-    push_rng(soa_.hmax,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.vmax,     sizeof(MyGravFloat),       start_slot, count);
-    push_rng(soa_.divVmax,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.node_ti,  sizeof(integertime),       start_slot, count);
 
     if(soa_.foreign_leaf_cap > foreign_start) {
@@ -724,6 +722,7 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_force_drift_release();
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
+    gpu_let_pack_release();
 }
 
 extern "C" void gpu_gravity_tree_retire(void)

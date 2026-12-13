@@ -1521,6 +1521,9 @@ void init(void)
 #endif
       } // RestartFlag != 1
 #endif // CHIMES_INITIALISE_IN_EQM
+
+    /* Prefetch live particle/cell ranges to device HBM after all common host init loops. */
+    gpu_particles_arena_prefetch_to_device();
 }
 
 

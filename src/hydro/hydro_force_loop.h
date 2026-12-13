@@ -573,6 +573,14 @@ struct HydroForceSpec
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
+    static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void apply_active_writeback_device(const neighbor_loop_args& args,
+                                              const int *d_active_chunk,
+                                              int chunk_offset,
+                                              int chunk_count,
+                                              const AccumData *d_accums,
+                                              struct particle_data *P_canon,
+                                              struct gas_cell_data *CellP_canon);
 
     /* Peer-rank accum merge (Mode B remote). Body in hydro_force_loop.cc:
      * additive for most fields, MAX for MaxSignalVel + MaxShockMachNumber +

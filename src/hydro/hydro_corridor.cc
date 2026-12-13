@@ -52,14 +52,16 @@ global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_al
     long long n_gas_with_mass = 0, n_gas = 0;
     const long n_act = (long) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
+    if(!hydro_corridor_count_active_gas_gpu(act, (int)n_act, &n_gas_with_mass, &n_gas)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:n_gas_with_mass,n_gas) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act))
 #endif
-    for(long k = 0; k < n_act; k++) {
-        const int ii = act[k];
-        if(P[ii].Type != 0) continue;
-        n_gas++;
-        if(P[ii].Mass > 0) n_gas_with_mass++;
+        for(long k = 0; k < n_act; k++) {
+            const int ii = act[k];
+            if(P[ii].Type != 0) continue;
+            n_gas++;
+            if(P[ii].Mass > 0) n_gas_with_mass++;
+        }
     }
     long long local_sums[2] = {n_gas_with_mass, n_gas};   /* active gas with mass, all active gas */
     int local_max = (int) local_sums[0];
@@ -110,211 +112,27 @@ static void drift_local_gas_to_current_time(void)
     }
 }
 
-#if !defined(GENERAL_RELATIVITY) && \
-    !defined(HYDRO_SPH) && \
-    !defined(HYDRO_VOLUME_CORRECTIONS) && \
-    !defined(TURB_DIFF_DYNAMIC) && \
-    !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
-    !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
-    !defined(KERNEL_CRK_FACES) && \
-    !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
-    !defined(EOS_ELASTIC) && \
-    !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
-    !defined(EOS_TILLOTSON) && \
-    !defined(EOS_ANEOS) && \
-    !defined(EOS_HELMHOLTZ) && \
-    !defined(CHIMES) && \
-    !defined(CHIMES_TURB_DIFF_IONS) && \
-    !defined(SHEARING_BOX) && \
-    !defined(BOX_SHEARING) && \
-    !defined(RT_EVOLVE_INTENSITIES) && \
-    !(defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_FLUX) && defined(RT_RADPRESSURE_IN_HYDRO)) && \
-    !(defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RADTRANSFER)) && \
-    !(defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4))
-#define HYDRO_CORRIDOR_COMPACT_IMPORT 1
-
+#ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
 /* Compact hydro-corridor initial ghost import (~984 B vs 3,008 B full P+CellP on caar):
- * Ships every field read by the symmetric CSR builder, gradients (iters 0..N), hydro_force
- * (including inactive ghosts on sub-bin steps), and transport_subcycle topology builds,
- * carrying full CellP.Gradients verbatim so all MHD/Dedner/RT/metal gradient fields are
- * exact on inactive ghosts. Fail-closed corridor_refresh rebuilds still use full P+CellP. */
-template <typename Visit>
-static inline void corridor_import_p_fields(struct particle_data &p, Visit &&visit)
-{
-    visit(p.Type);
-    visit(p.TimeBin);
-    visit(p.Ti_current);
-    visit(p.Pos);
-    visit(p.Mass);
-    visit(p.KernelRadius);
-    visit(p.dt_step);
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    visit(p.TimestepDilationFactor);
-#endif
-#ifdef HYDRO_MESHLESS_FINITE_MASS
-    visit(p.DrkernNgbFactor);
-#endif
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
-    visit(p.Metallicity);
-#endif
-#if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
-    visit(p.ID);
-#endif
-#ifdef HYDRO_MULTIFLUID
-    visit(p.FluidType);
-#endif
-}
-
-template <typename Visit>
-static inline void corridor_import_cell_fields(struct gas_cell_data &c, Visit &&visit)
-{
-    visit(c.Density);
-    visit(c.Pressure);
-    visit(c.VelPred);
-    visit(c.NV_T);
-    visit(c.ConditionNumber);
-    visit(c.MaxSignalVel);
-    visit(c.Gradients);
-#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
-    visit(c.FaceClosureError);
-#endif
-    visit(c.InternalEnergyPred);
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
-    visit(c.Mass);
-#endif
-#ifdef EOS_GENERAL
-    visit(c.SoundSpeed);
-#endif
-#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
-    visit(c.Gamma);
-#endif
-#ifdef COOL_MOLECFRAC_NONEQM
-    visit(c.MolecularMassFraction);
-    visit(c.Ne);
-#ifdef EOS_SUBSTELLAR_ISM
-    visit(c.Temperature);
-#endif
-#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
-    visit(c.MeanMolecularWeight);
-#endif
-#endif
-#ifdef MAGNETIC
-    visit(c.BPred);
-#ifdef MHD_CONSTRAINED_GRADIENT
-    visit(c.FlagForConstrainedGradients);
-#endif
-#ifdef DIVBCLEANING_DEDNER
-    visit(c.PhiPred);
-#endif
-#endif
-#ifdef TURB_DIFFUSION
-    visit(c.TD_DiffCoeff);
-#endif
-#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
-    visit(c.Kappa_Conduction);
-#endif
-#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
-    visit(c.Eta_ShearViscosity);
-    visit(c.Zeta_BulkViscosity);
-#endif
-#if defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0))
-    visit(c.Rad_E_gamma_Pred);
-#endif
-#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)) || \
-    (defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
-    visit(c.ET);
-#endif
-#if defined(RT_EVOLVE_FLUX) && (defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_M1_SECONDORDER)))
-    visit(c.Rad_Flux_Pred);
-#endif
-#ifdef RT_SOLVER_EXPLICIT
-    visit(c.Rad_Kappa);
-#ifdef RT_FLUXLIMITER
-    visit(c.Rad_Flux_Limiter);
-#endif
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature);
-#endif
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-    visit(c.DelayTime);
-#endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    visit(c.ParticleVel);
-#endif
-#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
-    visit(c.n_e_cell);
-    visit(c.T_e_cell);
-#endif
-#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
-    visit(c.E_battery_T2_cell);
-#endif
-#ifdef COSMIC_RAY_FLUID
-    visit(c.CosmicRayEnergy);
-    visit(c.CosmicRayEnergyPred);
-    visit(c.CosmicRayDiffusionCoeff);
-    visit(c.CosmicRayFluxPred);
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-    visit(c.CosmicRayAlfvenEnergyPred);
-#endif
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-    visit(c.CosmicRay_Number_in_Bin);
-    visit(c.Flux_Number_to_Energy_Correction_Factor);
-#endif
-#endif
-}
-
-static size_t corridor_import_p_bytes(void)
-{
-    static struct particle_data probe_p;
-    size_t b = 0;
-    corridor_import_p_fields(probe_p, [&](auto &f) { b += sizeof(f); });
-    return b;
-}
-
-static size_t corridor_import_cell_bytes(void)
-{
-    static struct gas_cell_data probe_c;
-    size_t b = 0;
-    corridor_import_cell_fields(probe_c, [&](auto &f) { b += sizeof(f); });
-    return b;
-}
-
+ * SSOT POD struct and KOKKOS_INLINE_FUNCTION pack/unpack live in hydro_corridor.h so
+ * host-staged and GPU-direct peers exchange bit-identical wire bytes. */
 static size_t corridor_import_record_bytes(void)
 {
-    return corridor_import_p_bytes() + corridor_import_cell_bytes();
+    return sizeof(struct corridor_import_payload);
 }
 
 static void corridor_import_pack(int index, char *dst)
 {
-    corridor_import_p_fields(P[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
-    if(P[index].Type != 0 || index >= N_gas) {
-        memset(dst, 0, corridor_import_cell_bytes());
-        return;
-    }
-    corridor_import_cell_fields(CellP[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+    struct corridor_import_payload rec;
+    corridor_import_pack_one(P, CellP, N_gas, index, rec);
+    memcpy(dst, &rec, sizeof(rec));
 }
 
 static void corridor_import_unpack(int index, const char *src)
 {
-    /* Fresh import slot may hold arbitrary prior-occupant bytes: overwrite P.Type and every
-     * carried field first, and explicitly zero local-only fields read by SIDX/radius/writeback. */
-    corridor_import_p_fields(P[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
-    P[index].Vel = {};
-    P[index].ForceSoftening = 0;
-#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-    P[index].AGS_KernelRadius = 0;
-#endif
-#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
-    P[index].vel_of_nearest_special = {};
-#endif
-    P[index].wakeup = 0;
-    if(P[index].Type != 0) {return;}
-    corridor_import_cell_fields(CellP[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    CellP[index].dMass = 0;
-#endif
+    struct corridor_import_payload rec;
+    memcpy(&rec, src, sizeof(rec));
+    corridor_import_unpack_one(P, CellP, All.MaxPartGas, index, rec);
 }
 #endif /* HYDRO_CORRIDOR_COMPACT_IMPORT */
 
@@ -327,7 +145,9 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
                 corridor_import_record_bytes(),
                 corridor_import_pack,
                 corridor_import_unpack,
-                NULL, NULL, NULL, NULL
+                NULL, NULL,
+                corridor_import_pack_device,
+                corridor_import_unpack_device
             };
             ghost_exchange_hydro_compact(safety, &corridor_rec);
             return;
@@ -418,6 +238,16 @@ static std::vector<double> g_corridor_query_radii;
  * slot layout — that case must take the full rebuild path. */
 static unsigned long long g_corridor_pool_epoch = 0;
 
+static size_t corridor_plan_max_rec_bytes(void)
+{
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    return sizeof(struct gas_cell_data);
+#else
+    const size_t pre_hf_b = hydro_corridor_pre_hydro_force_payload_bytes();
+    return (pre_hf_b > (size_t)1024) ? pre_hf_b : (size_t)1024;
+#endif
+}
+
 void gizmo_hydro_corridor_begin(void)
 {
     if(g_corridor_mode == GizmoHydroCorridorMode::UNSET) return; /* defensive: decide_mode not run */
@@ -462,7 +292,7 @@ void gizmo_hydro_corridor_begin(void)
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active);
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
-
+    if(NTask > 1) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
 }
 
 /* A view of the shared symmetric gas list (gizmo_sym_*) as the runner's caller-built list:
@@ -476,11 +306,15 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
     query_radii.resize((size_t)n_rows);
+    const int *dev_act = (device && device->d_active && device->num_active >= n_rows)
+        ? device->d_active : nullptr;
+    if(!hydro_corridor_gather_query_radii_gpu(gizmo_sym_active_indices, dev_act, n_rows, gsl_safety, query_radii.data())) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-    for(int aa = 0; aa < n_rows; aa++) {
-        query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
+        for(int aa = 0; aa < n_rows; aa++) {
+            query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
+        }
     }
     csr->active_indices        = gizmo_sym_active_indices;
     csr->num_active            = n_rows;
@@ -551,6 +385,21 @@ static void corridor_refresh(const char *stage, bool values_current,
      * (epoch match; see g_corridor_pool_epoch). Any other state — pool torn
      * down by an intervening loop's own ghost lifecycle, epoch mismatch, or
      * a refresh-guard failure — falls CLOSED to the full path below. */
+    /* ZERO-ALLREDUCE FAST PATH: g_ghost_provenance_epoch mutations, ghost_exchange_cleanup(),
+     * g_corridor_pool_epoch publication, and ghost_corridor_plan_build() are all strictly
+     * collective across MPI_COMM_WORLD, so local plan validity matches across all ranks.
+     *  - values_current (revalidate_ghost_pool): 0 MPI calls.
+     *  - compact rec: pure P2P GPU-direct/OpenMP GhostPlan run with 0 MPI_Allreduce and
+     *    pre-bucketed TimeBin classes (O(N_active) on sub-bin steps). */
+    const int plan_ready = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch
+                            && ghost_corridor_plan_is_valid()) ? 1 : 0;
+    if(plan_ready && values_current) {return;}
+    if(plan_ready && rec) {
+        const int range_id = (active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin)
+                             ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GAS;
+        if(ghost_corridor_plan_run(rec, range_id)) {return;}
+    }
+
     int same_pool = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch) ? 1 : 0;
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
@@ -592,6 +441,7 @@ static void corridor_refresh(const char *stage, bool values_current,
     g_corridor_csr.device      = &gizmo_sym_neighbor_list_device;
     g_corridor_pool_epoch      = ghost_provenance_epoch();
     g_corridor_csr.pool_epoch  = g_corridor_pool_epoch;
+    if(NTask > 1 && ghost_pool_is_live()) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
 
 }
 
