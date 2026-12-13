@@ -1,8 +1,8 @@
 /* sink_functions.h — GPU-callable wrappers for sink helper routines.
  *
  * The escape speed and the gravitational-capture test used by the sink
- * neighbour loops (sink_vesc_gpu, sink_check_boundedness_gpu), taking explicit
- * struct refs instead of particle indices so the device kernels can call them.
+ * neighbour loops (sink_vesc_gpu, sink_check_boundedness_gpu), taking a particle
+ * reference and optional gas-cell pointer instead of particle indices so the device kernels can call them.
  * They are the only copies.  The #define All redirect in gpu_all_mirror.h
  * ensures All.* accesses go to All_dev when compiled as a GPU TU.
  *
@@ -24,7 +24,7 @@
 
 KOKKOS_INLINE_FUNCTION
 static double sink_vesc_gpu(const struct particle_data& kp_j,
-                            const struct gas_cell_data& kc_j,
+                            const struct gas_cell_data *kc_j,
                             double mass_i, double r_code, double sink_softening)
 {
     double cs_to_add = 10. / UNIT_VEL_IN_KMS;
@@ -34,7 +34,7 @@ static double sink_vesc_gpu(const struct particle_data& kp_j,
     double m_eff = mass_i + kp_j.Mass;
 #if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS)
     double gas_density = -1;
-    if(kp_j.Type == 0) { gas_density = kc_j.Density; }
+    if(kp_j.Type == 0 && kc_j != nullptr) { gas_density = kc_j->Density; }
 #ifdef GRAIN_FLUID
     if((1 << kp_j.Type) & GRAIN_PTYPES) { gas_density = kp_j.Gas_Density; }
 #endif
@@ -63,7 +63,7 @@ static double sink_capture_freefall_time(const struct particle_data& kp_j, doubl
 
 KOKKOS_INLINE_FUNCTION
 static int sink_check_boundedness_gpu(const struct particle_data& kp_j,
-                                      const struct gas_cell_data& kc_j,
+                                      const struct gas_cell_data *kc_j,
                                       double vrel, double vesc,
                                       double dr_code, double sink_radius)
 {
@@ -72,15 +72,15 @@ static int sink_check_boundedness_gpu(const struct particle_data& kp_j,
 #endif
 
     double cs = 0;
-    if(kp_j.Type == 0) {
-        double vA = kc_j.Alfven_speed();
-        if(fabs(kc_j.Gamma - 1) < 0.1) { cs = sqrt(vA*vA + 3.*kc_j.Pressure/kc_j.Density); }
-        else                                         { cs = sqrt(vA*vA + 2.*kc_j.InternalEnergy); }
+    if(kp_j.Type == 0 && kc_j != nullptr) {
+        double vA = kc_j->Alfven_speed();
+        if(fabs(kc_j->Gamma - 1) < 0.1) { cs = sqrt(vA*vA + 3.*kc_j->Pressure/kc_j->Density); }
+        else                            { cs = sqrt(vA*vA + 2.*kc_j->InternalEnergy); }
     }
 
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     double gas_density = -1;
-    if(kp_j.Type == 0) { gas_density = kc_j.Density; }
+    if(kp_j.Type == 0 && kc_j != nullptr) { gas_density = kc_j->Density; }
 #ifdef GRAIN_FLUID
     if((1 << kp_j.Type) & GRAIN_PTYPES) { gas_density = kp_j.Gas_Density; }
 #endif

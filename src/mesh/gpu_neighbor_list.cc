@@ -3343,6 +3343,15 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
     out->cands = NULL;
     out->total_cands = 0;
 
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* Under coherent system-memory particle storage, P/CellP reside in host DRAM rather
+     * than device HBM: copying compact int32 neighbor indices once to host and running a
+     * single local-DRAM OpenMP prepare pass avoids two C2C AoS reads, 5 device allocations,
+     * and 3 host-device fences. */
+    (void)gnl; (void)P_shared; (void)CellP_shared; (void)local_count;
+    (void)src_pos_host; (void)src_radii_host; (void)num_src; (void)uion;
+    return 0;
+#else
     constexpr bool has_device_backend =
         !std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value;
     if(!has_device_backend || !gnl || !gnl->offsets || !gnl->neighbors ||
@@ -3507,6 +3516,7 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
         out->total_cands = 0;
         return 0;
     }
+#endif
 }
 #endif
 

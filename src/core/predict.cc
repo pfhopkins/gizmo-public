@@ -316,27 +316,14 @@ void move_particles(integertime time1)
      * IMPORTANT: do NOT advance g_last_full_drift_Ti here — full drift
      * has not happened, so a subsequent gizmo_full_drift_to(time1) call
      * (e.g. before domain_decomp) must still execute the full loop. */
-    int n_active = 0;
-    /* Materialize the active list into a vector once so we can both drive the
-     * drift loop AND batch-mark h-dirty after. Vector construction is O(N_active)
-     * and trivially parallelizable; the drift loop dominates anyway.
-     *
-     * OMP over the global iterator ActiveParticleList isn't trivially
-     * parallelizable (range-based-for over a custom container). Single-thread
-     * host iteration is fine — drift_particle's per-particle work bounds the
-     * loop, paralleling here gains little. */
-    std::vector<int> active_idx;
-    active_idx.reserve(ActiveParticleList.size());
-    for(int i : ActiveParticleList) {
-        active_idx.push_back(i);
-        n_active++;
-    }
-    drift_particles_batch(active_idx.data(), (int) active_idx.size(), time1);
+    const int n_active = (int) ActiveParticleList.size();
+    const int *active_ptr = (n_active > 0) ? ActiveParticleList.data() : NULL;
+    drift_particles_batch(active_ptr, n_active, time1);
     /* drift_particle just multiplied KernelRadius for each active particle
      * (predict.cc:160,229). Mark h-dirty for both GPU SIDX tracker and host
      * glt cache via the SSOT helper. */
     if(n_active > 0) {
-        gizmo_mark_kernel_radius_dirty_indices(active_idx.data(), n_active);
+        gizmo_mark_kernel_radius_dirty_indices(active_ptr, n_active);
         nlr_mode_b_sym_step_cache_invalidate();
     }
 }

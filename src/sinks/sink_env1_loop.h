@@ -260,14 +260,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             vrel = (fabs(vrel_dot) / sqrt(bmag2)) / scalars.common.cf_atime;
         }
 #endif
-        struct gas_cell_data neighbor_cell_local;
-        if(neighbor_particle.Type == 0 && neighbor_cell) { neighbor_cell_local = *neighbor_cell; }
-        else { /* zero-init */
-            for(size_t b = 0; b < sizeof(neighbor_cell_local); b++) {
-                ((char*)&neighbor_cell_local)[b] = 0;
-            }
-        }
-        double vbound = sink_vesc_gpu(neighbor_particle, neighbor_cell_local, active.mass, dr_code, ags_h_i);
+        const struct gas_cell_data *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
+        double vbound = sink_vesc_gpu(neighbor_particle, kc_ptr, active.mass, dr_code, ags_h_i);
         if(vrel < vbound) {
             double local_sink_radius = scalars.sink_radius_grav;
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
@@ -277,7 +271,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             spec_mom = r2*vrel*vrel - spec_mom*spec_mom*scalars.common.cf_a2inv;
             if(spec_mom >= scalars.common.newton_G * (active.mass + (double)neighbor_particle.Mass) * local_sink_radius) { return; }
 #endif
-            if(sink_check_boundedness_gpu(neighbor_particle, neighbor_cell_local, vrel, vbound, dr_code, local_sink_radius) == 1) {
+            if(sink_check_boundedness_gpu(neighbor_particle, kc_ptr, vrel, vbound, dr_code, local_sink_radius) == 1) {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
                 const double tff_pair = sink_capture_freefall_time(neighbor_particle, dr_code, ags_h_i, (double)active.mass, scalars.sink_radius_grav);
                 Kokkos::atomic_min(&neighbor_particle.SwallowTime, (MyFloat)tff_pair);

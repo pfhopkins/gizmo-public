@@ -3505,28 +3505,48 @@ struct NlrModeATeamPairKernel {
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
  * launch: on GB200 the bound removed no spill and gave no measured gain. */
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 #if defined(KOKKOS_ENABLE_HIP)
 static constexpr int nlr_mode_a_team_max_lanes = NLR_TEAM_WIDTH_SYMMETRIC;
+static constexpr int nlr_mode_a_warp_lanes     = NLR_TEAM_WIDTH_SYMMETRIC;
 static_assert(NLR_TEAM_WIDTH_ONEWAY <= nlr_mode_a_team_max_lanes && NLR_TEAM_WIDTH_FAT_ACCUM <= nlr_mode_a_team_max_lanes &&
               NLR_TEAM_WIDTH_LOWDIM <= nlr_mode_a_team_max_lanes, "a Mode-A team width exceeds the declared launch bound");
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_bounded_team_size_max<nlr_mode_a_team_max_lanes>(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
     {gizmo_gpu_bounded_team_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, width, std::forward<F>(f));}
+using NlrModeAPackedTeamPolicy = Kokkos::TeamPolicy<Kokkos::LaunchBounds<nlr_mode_a_team_max_lanes, 1>>;
+template <typename F> static inline int nlr_mode_a_packed_vec_size_max(const F& f, int vec_len)
+    {return gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(f, vec_len);}
+template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
+    {gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, team_size, vec_len, std::forward<F>(f));}
+#else
+/* CUDA (32-lane warps): keep unbounded TeamPolicy (no artificial LaunchBounds cap that could
+ * force register spills) while packing rows_per_wg = 32 / team_width independent rows per warp
+ * whenever team_width < 32 (e.g. team_width = 16 for fat-accum GradientsSpec, 8 for LOWDIM). */
+static constexpr int nlr_mode_a_warp_lanes = 32;
+template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
+template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
+    {gizmo_gpu_team_kernel_launch(tag, league, width, std::forward<F>(f));}
+using NlrModeAPackedTeamPolicy = Kokkos::TeamPolicy<>;
+template <typename F> static inline int nlr_mode_a_packed_vec_size_max(const F& f, int vec_len)
+    {return gizmo_gpu_team_vec_size_max(f, vec_len);}
+template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
+    {gizmo_gpu_team_vec_kernel_launch(tag, league, team_size, vec_len, std::forward<F>(f));}
+#endif
 
-/* Multi-row wavefront-packed Mode-A pair kernel for HIP (64-lane wavefronts):
- * when a Spec selects team_width < 64 (16 lanes for fat-accum GradientsSpec, 32 lanes for
- * ONEWAY Density/AGS), launching one team per 64-lane wavefront leaves 50-75% of SIMD lanes
- * masked off. Packing rows_per_wg = 64 / team_width independent rows via TeamPolicy(league,
- * rows_per_wg, team_width) fills all 64 wavefront lanes while keeping each row's reduction
- * inside its own team_width contiguous vector lanes (pure intra-wavefront shuffle, 0 LDS,
- * 0 cross-row __syncthreads) under the exact same LaunchBounds<64, 1> VGPR budget. */
+/* Multi-row warp/wavefront-packed Mode-A pair kernel (64-lane wavefronts on HIP,
+ * 32-lane warps on CUDA): when a Spec selects team_width < warp_lanes (e.g. 16 lanes
+ * for fat-accum GradientsSpec, 32 lanes on HIP ONEWAY), launching one team per warp
+ * leaves 50-75% of SIMD lanes masked off. Packing rows_per_wg = warp_lanes / team_width
+ * independent rows via TeamPolicy(league, rows_per_wg, team_width) fills the entire warp
+ * while keeping each row's reduction inside its own team_width contiguous vector lanes. */
 template <typename Spec, typename DeviceCtx>
 struct NlrModeAPackedTeamPairKernel {
     using ActiveData   = typename Spec::ActiveData;
     using AccumData    = typename Spec::AccumData;
     using ScatterData  = typename Spec::ScatterData;
     using NeighborData = typename Spec::NeighborData;
-    using TeamMember   = typename Kokkos::TeamPolicy<Kokkos::LaunchBounds<nlr_mode_a_team_max_lanes, 1>>::member_type;
+    using TeamMember   = typename NlrModeAPackedTeamPolicy::member_type;
 
     DeviceCtx      ctx;
     ActiveData    *d_actives;
@@ -3574,22 +3594,22 @@ struct NlrModeAPackedTeamPairKernel {
 template <typename Spec, typename DeviceCtx>
 static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>& probe, int team_width)
 {
-    if(team_width <= 1 || team_width >= nlr_mode_a_team_max_lanes || (nlr_mode_a_team_max_lanes % team_width) != 0) {
+    if(team_width <= 1 || team_width >= nlr_mode_a_warp_lanes || (nlr_mode_a_warp_lanes % team_width) != 0) {
         return 1;
     }
-    const int target_rows = nlr_mode_a_team_max_lanes / team_width;
+    const int target_rows = nlr_mode_a_warp_lanes / team_width;
     /* Cache occupancy check per power-of-2 width (8, 16, 32) so per-dispatch width changes never reuse a stale rpw. */
     int slot = -1;
     if(team_width == 8)       {slot = 0;}
     else if(team_width == 16) {slot = 1;}
     else if(team_width == 32) {slot = 2;}
     if(slot < 0) {
-        const int hw = gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(probe, team_width);
+        const int hw = nlr_mode_a_packed_vec_size_max(probe, team_width);
         return (hw >= target_rows) ? target_rows : 1;
     }
     static int cached[3] = {0, 0, 0};
     if(cached[slot] == 0) {
-        const int hw = gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(probe, team_width);
+        const int hw = nlr_mode_a_packed_vec_size_max(probe, team_width);
         cached[slot] = (hw >= target_rows) ? target_rows : 1;
     }
     return cached[slot];
@@ -3635,9 +3655,10 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
                 target = NLR_TEAM_WIDTH_FAT_ACCUM;
             }
 #if defined(KOKKOS_ENABLE_HIP)
-            /* Multi-row wavefront packing is HIP-only (64-lane wavefronts; CUDA keeps full 32-lane
-             * warps without packing). Narrow SYMMETRIC team width by mean row degree so 2-4 rows
-             * pack per wavefront instead of leaving >50% of lanes idle:
+            /* Degree-adaptive narrowing for HIP 64-lane wavefronts (CUDA narrows SYMMETRIC
+             * loops to 32 lanes below, and packs team_width < 32 specs via NlrModeAPackedTeamPairKernel).
+             * Narrow SYMMETRIC team width by mean row degree so 2-4 rows pack per wavefront
+             * instead of leaving >50% of lanes idle:
              *   - avg_deg <= 18 and small accum (<= 64 B):                width 16 (4 rows/wf)
              *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
              *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
@@ -4239,14 +4260,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 
                 if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
                     if(team_width > 1) {
-#if defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
                         using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
                         PackedKernel pfn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, n, 1, cs, motion_targets};
                         const int rpw = nlr_mode_a_packed_rows_per_wg<Spec, DeviceCtx>(pfn, team_width);
                         if(rpw > 1) {
                             pfn.rows_per_wg = rpw;
                             const int league = (n + rpw - 1) / rpw;
-                            gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(Spec::loop_name, league, rpw, team_width, pfn);
+                            nlr_mode_a_packed_vec_launch(Spec::loop_name, league, rpw, team_width, pfn);
                         } else {
                             TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
                             nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
@@ -8611,7 +8632,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                                   active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
                     const int team_width = nlr_mode_a_team_width<Spec>(fn);
                     if (team_width > 1) {
-#if defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
                         using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, typename Spec::DeviceContext>;
                         PackedKernel pfn{dctx_local, d_actives, d_accums, offsets, neighbors,
                                          active_set_arr, csr_lookup, 0, n_dispatch, 1, cs_ref, motion_targets};
@@ -8619,7 +8640,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                         if (rpw > 1) {
                             pfn.rows_per_wg = rpw;
                             const int league = (n_dispatch + rpw - 1) / rpw;
-                            gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(Spec::loop_name, league, rpw, team_width, pfn);
+                            nlr_mode_a_packed_vec_launch(Spec::loop_name, league, rpw, team_width, pfn);
                         } else {
                             nlr_mode_a_team_launch(Spec::loop_name, n_dispatch, team_width, fn);
                         }

@@ -256,14 +256,12 @@ static const int DOMAIN_TINY_MIN_SPLIT_COUNT = 8;
 static long long g_domain_tiny_split_min = 0; /* set per top-tree build; 0 = rule off */
 static inline int domain_tiny_rule_allows_split(long long count) {return (g_domain_tiny_split_min == 0) || (count > g_domain_tiny_split_min);}
 #ifndef LIGHT_REPARTITION_LEAF_SHARE_LIMIT
-#if defined(TRANSPORT_SUBCYCLE) || (defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1))
-/* With transport subcycling or active-timebin weighting (DOMAIN_TIMEBINS=1), an indivisible
-   over-weighted top leaf serializes transport sub-step and active-bin sync barriers; a lower
-   share limit lets a full rebuild run sooner. Overridable at compile time. */
+/* An indivisible over-weighted top leaf (exceeding 4x fair rank share) serializes
+   gravity tree walks, transport sub-steps, and active-bin barriers across all ranks;
+   triggering a full top-tree rebuild at 4.0 splits hot galaxy cores promptly while
+   LIGHT_REPARTITION_LEAF_LIMITED_FRACTION (0.85) and LIGHT_REPARTITION_LEAF_SHARE_GROWTH (2.0)
+   prevent thrashing when a leaf is genuinely indivisible. Overridable at compile time. */
 #define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 4.0
-#else
-#define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 20.0
-#endif
 #endif
 #ifndef LIGHT_REPARTITION_LEAF_LIMITED_FRACTION
 #define LIGHT_REPARTITION_LEAF_LIMITED_FRACTION 0.85

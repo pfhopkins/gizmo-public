@@ -306,12 +306,8 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
     sink_radius = (double)local.SinkRadius;
 #endif
 
-    /* sink_vesc_gpu / sink_check_boundedness_gpu / sink_fb_angleweight_*
-     * still accept const refs — the const-cast on neighbor_particle works
-     * because we need the cell ref pattern (gas-or-fallback). */
-    struct gas_cell_data dummy_cell{};
-    const struct gas_cell_data& cell_ref = neighbor_cell ? *neighbor_cell : dummy_cell;
-    double vesc = sink_vesc_gpu(neighbor_particle, cell_ref,
+    const struct gas_cell_data *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
+    double vesc = sink_vesc_gpu(neighbor_particle, kc_ptr,
                                 (double)local.Mass, r, ags_h_i);
 
     MyIDType SwallowID_j = Kokkos::atomic_load(&neighbor_particle.SwallowID);
@@ -369,7 +365,7 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
                                                 &max_rmerge, &max_mmerge,
                                                 scalars.common.cf_atime);
 #else
-            if(!sink_check_boundedness_gpu(neighbor_particle, cell_ref,
+            if(!sink_check_boundedness_gpu(neighbor_particle, kc_ptr,
                                            vrel, vesc, r, sink_radius)) allow_sink_merger = 0;
 #endif
             if(r >= max_rmerge)                  allow_sink_merger = 0;
@@ -407,7 +403,7 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
                     do_gravcap = 0;
             }
 #endif
-            if(do_gravcap && sink_check_boundedness_gpu(neighbor_particle, cell_ref,
+            if(do_gravcap && sink_check_boundedness_gpu(neighbor_particle, kc_ptr,
                                                         vrel, vesc, r, sink_radius)) {
 #ifdef SINK_GRAVCAPTURE_NONGAS
                 if(neighbor_particle.Type != 0) { SwallowID_j = local.claim_token; }
@@ -474,13 +470,13 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #endif /* SINK_SWALLOWGAS && !SINK_GRAVCAPTURE_GAS */
 
 #ifdef SINK_CALC_LOCAL_ANGLEWEIGHTS
-        if((double)local.Dt > 0 && r > 0 && SwallowID_j == 0 && neighbor_particle.Mass > 0) {
+        if((double)local.Dt > 0 && r > 0 && SwallowID_j == 0 && neighbor_particle.Mass > 0 && neighbor_cell) {
             Vec3<double> J_dir = (Vec3<double>)local.Jgas_in_Kernel;
             double norm_j2 = J_dir.norm_sq();
             if(norm_j2 > 0) { J_dir *= 1. / sqrt(norm_j2); } else { J_dir = {0, 0, 1}; }
             double cos_theta = dot(dpos / r, J_dir);
             out.Sink_angle_weighted_kernel_sum +=
-                sink_fb_angleweight_localcoupling_gpu(neighbor_particle, cell_ref,
+                sink_fb_angleweight_localcoupling_gpu(neighbor_particle, *neighbor_cell,
                                                        cos_theta, r, h_i);
         }
 #endif

@@ -487,12 +487,23 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
 {
     if(!gravity_last_ninter_is_enabled() || !idx || n_active <= 0) {return 0;}
     const long long per_part_cap = (long long) All.GravityHostWalkMaxWork;
-    /* Rank-local work cap: 576 * GravityHostWalkMaxWork (equivalent to 32 active host-walk
-     * chunks of 18 threads at the per-particle cap, ~9.4M interactions at default 16384),
-     * preventing medium-N high-ia/part steps from stalling on host threads. Single-particle
-     * straggler override requires 4 * GravityHostWalkMaxWork (65536 default) on an actual
-     * recorded count (never imputed timebin means) so tiny-N steps stay on host unless a
-     * truly extreme collapsed-core straggler would stall one CPU thread. */
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* On coherent system-memory GPUs, small cooperative walks (1-4 teams reading lazy
+     * sources over C2C) run 2-5x slower than host OpenMP threads below ~25-40M interactions;
+     * require >= 64 active elements and ~29.5M estimated interactions (1800x default 16384),
+     * or a truly extreme recorded single-element walk (>= 1024x, ~16.8M interactions). */
+    static constexpr long long GRAV_HOST_WALK_RANK_WORK_MULT = 1800LL;
+    static constexpr long long GRAV_HOST_WALK_SINGLE_MULT    = 1024LL;
+    static constexpr int       GRAV_HOST_WALK_MIN_ACTIVE     = 64;
+    const long long rank_work_cap = per_part_cap * GRAV_HOST_WALK_RANK_WORK_MULT;
+    const long long single_cap    = per_part_cap * GRAV_HOST_WALK_SINGLE_MULT;
+    unsigned int max_known = 0u;
+    const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
+    return ((long long) max_known >= single_cap ||
+            (n_active >= GRAV_HOST_WALK_MIN_ACTIVE && est_total >= rank_work_cap)) ? 1 : 0;
+#else
+    /* Discrete-GPU rank-local work cap: 576 * GravityHostWalkMaxWork (~9.4M interactions at
+     * default 16384), plus 4x recorded single-element straggler override. */
     static constexpr long long GRAV_HOST_WALK_RANK_WORK_MULT = 576LL;
     static constexpr long long GRAV_HOST_WALK_SINGLE_MULT    = 4LL;
     const long long rank_work_cap = per_part_cap * GRAV_HOST_WALK_RANK_WORK_MULT;
@@ -500,6 +511,7 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
     unsigned int max_known = 0u;
     const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
     return ((long long) max_known >= single_cap || est_total >= rank_work_cap) ? 1 : 0;
+#endif
 }
 
 /* Compact device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf().

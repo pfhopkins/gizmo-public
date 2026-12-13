@@ -81,7 +81,7 @@ static const int GPU_DRIFT_BATCH_SIZE = 32768;
    and routing through here must not quietly serialise them; the body acts on one
    particle with no pair coupling and no random draws, so the indices being distinct
    is the whole of the argument. */
-static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
+static void drift_particles_host_impl_(const int *idx, int n_idx, integertime time1, bool filter_ti)
 {
     struct DriftKickTableView tables = drift_kick_table_view(DriftTable, GravKickTable,
             DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
@@ -92,7 +92,8 @@ static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
 #pragma omp parallel for schedule(dynamic, 256) reduction(|:any_outside) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
 #endif
     for(int k = 0; k < n_idx; k++) {
-        const int i = idx[k];
+        const int i = idx ? idx[k] : k;
+        if(filter_ti && P[i].Ti_current == time1) {continue;}
         drift_particle_impl(i, time1, P, CellP, &tables, &eos_tables);
         if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], dc0, dc1, dc2, dlen)) {
             any_outside = 1;
@@ -100,6 +101,11 @@ static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
     }
     if(any_outside) {DomainExtentOutgrownLocal = 1;}
     gpu_particles_arena_invalidate();
+}
+
+static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
+{
+    drift_particles_host_impl_(idx, n_idx, time1, /*filter_ti=*/false);
 }
 
 /* The status every exit below reports. A controlled stop is first-set-wins and is
@@ -342,6 +348,14 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
        rather than an exception that ends this one.  Each index writes its own slot -- the particle, or
        -1 when it is already current -- so nothing grows inside the parallel region, whatever team size
        OpenMP provides; a stable compaction then keeps the list in index order at any thread count. */
+    /* When the resolved drift policy routes the full input set to host OpenMP and the
+     * caller does not request the compacted drifted list, avoid allocating or serially
+     * compacting needs_drift by filtering Ti_current inline inside the host OMP loop. */
+    if(out_drifted == NULL && out_n_drifted == NULL && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx)) {
+        drift_particles_host_impl_(idx, n_idx, time1, /*filter_ti=*/true);
+        return drift_batch_status_();
+    }
+
     std::vector<int> needs_drift;
     try {needs_drift.resize((size_t) n_idx);}
     catch(const std::bad_alloc &) {

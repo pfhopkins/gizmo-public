@@ -1610,12 +1610,20 @@ static void gx_walk_export_discover(
      * collectively here, build the source-reach map, and retry once with allow_cold_probe=0.
      * Encode probe_stopped=2 for volume-triggered stops so source_reach_map never treats the
      * truncated duration as an uncensored off-rate. */
-    if(probe_budget > 0.0 && !probe_stopped) {
+    if(!probe_stopped) {
         const long long env_bytes = ((long long)(tot_s > 0 ? tot_s : 0) + (long long)(tot_r > 0 ? tot_r : 0))
                                     * (long long)sizeof(struct gx_export_envelope_t);
-        long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
-        if(max_recv < 262144LL) {max_recv = 262144LL;}
-        if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
+        if(probe_budget > 0.0) {
+            long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
+            if(max_recv < 262144LL) {max_recv = 262144LL;}
+            if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
+                probe_stopped = 2;
+            }
+        } else if(allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now() &&
+                  (!env_range_ok || env_bytes > (256LL << 20))) {
+            /* Hard memory-safety net when the time-budget cold probe is disarmed (g_E_nogain >= 0):
+             * abort before allocating >256 MiB or overflowing int MPI displacements whenever a map
+             * can be built on this step and retried cleanly. */
             probe_stopped = 2;
         }
     }

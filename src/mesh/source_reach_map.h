@@ -60,6 +60,9 @@ void source_reach_map_gate_fill(long long *vote, double t_discovery, int stopped
 /* Cold-call probe: the receiver-walk time after which a symmetric discovery is stopped, the map built and the discovery redone;
  * -1 = do not probe (a map exists, none could be built now, or one already proved not worth it).  Rank-local value, rank-uniform sign. */
 double source_reach_map_cold_budget(void);
+/* True (rank-uniform) when no map is currently built and a deferred build is armed at All.Ti_Current (so an
+ * emergency envelope-flood abort before payload allocation can build the map and retry cleanly). */
+int source_reach_map_can_build_now(void);
 void source_reach_map_gate_apply(const long long *vote_all, int symmetric);
 /* Bring the map to the current time; outside parallel regions, before a walk that uses it. */
 void source_reach_map_prepare(void);
