@@ -2224,7 +2224,11 @@ double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z)
         for (k=1; k<N_species_active; k++)
         {
             long k_index = k * inHT;
-            Lambda += GetLambdaSpecies(k_index,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz) * Z[k+1]/(All.SolarAbundances[k+1]*zfac);
+            double Lambda_k = GetLambdaSpecies(k_index,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz) * Z[k+1]/(All.SolarAbundances[k+1]*zfac);
+#ifdef COOL_TABLE_REFRACTORY_GASFRAC /* gas-phase share of Mg, Si, Ca, Fe where grains survive */
+            if(logT < 5. && (k == 5 || k == 6 || k == 8 || k == 9)) {Lambda_k *= COOL_TABLE_REFRACTORY_GASFRAC;}
+#endif
+            Lambda += Lambda_k;
         }
         Lambda /= ne_over_nh_tbl;
     }
