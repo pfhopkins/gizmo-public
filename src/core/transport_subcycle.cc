@@ -419,6 +419,7 @@ static void transport_level_assign(void);   /* per-cell sub-step levels: below *
 void transport_subcycle_prepare_topology(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+    tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
     g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
@@ -438,6 +439,7 @@ void transport_subcycle_prepare_topology(void)
 
 void transport_subcycle_finish_topology(void)
 {
+    tsub_hbm_mirror_invalidate();
     g_transport_pair_starts.clear();
     hydro_substep_dev_cache_clear_uploaded_csr();
     gizmo_sym_neighbor_list_free();
@@ -987,6 +989,7 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
+    tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
     g_transport_pair_starts.clear();
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
@@ -1772,6 +1775,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
                                           g_substep_grad_weights, g_substep_grad_weight_pairs,
                                           g_substep_run_on_host);
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_grad);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     }
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
@@ -1954,6 +1958,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
                                levels_now, direct_substep_out, g_substep_run_on_host);
+            tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_now);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
@@ -2076,6 +2081,7 @@ void transport_subcycle_kick(int transport_sub)
     if(was_hbm_active) {
         const int overlap_c_max = transport_level_overlap_class(transport_sub);
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_act);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
             transport_substep_cache_release();
@@ -2113,6 +2119,7 @@ void transport_subcycle_kick(int transport_sub)
         const struct transport_level_rows no_levels = {0, 1, {0}};
         if(was_hbm_active) {
             const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last);
+            tsub_hbm_mirror_mark_dirty_list(ActiveParticleList.data(), n_act);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             if(is_last) {transport_substep_cache_release();}
             if(hbm_ok) {
@@ -2199,6 +2206,7 @@ void transport_subcycle_kick(int transport_sub)
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     hydro_substep_dev_cache_mark_cpu_kicked(n_act, prepack_kick ? n_act : 0);
+    tsub_hbm_mirror_mark_dirty_list(ActiveParticleList.data(), n_act);
     cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 

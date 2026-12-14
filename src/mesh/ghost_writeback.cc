@@ -17,9 +17,20 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "ghost_writeback.h"
+#include "../core/transport_subcycle.h"
 #include "gpu_neighbor_list.h"   /* the motion-target set the apply loop marks into */
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
+
+static inline void ghost_writeback_mark_tsub_mirror(const void *record)
+{
+#ifdef TRANSPORT_SUBCYCLE
+    /* Every transport writeback record begins with its owning local index. */
+    tsub_hbm_mirror_mark_dirty(*(const int *)record);
+#else
+    (void)record;
+#endif
+}
 
 
 /* ============================================================================
@@ -423,6 +434,7 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
                         for (int r = 0; r < n_records; r++) {
                             const void *rec = recv_buf + cb_base + (size_t)r * ds;
                             cb->apply_delta(cb->ctx, rec);
+                            ghost_writeback_mark_tsub_mirror(rec);
                             if (gx_motion_target_armed()) { gx_motion_target_mark_host(*(const int *)rec); }
                         }
                         cb_base += (size_t)n_records * ds;
@@ -745,6 +757,7 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
             for (int r = 0; r < n_records; r++) {
                 const void *rec = recv_buf + cb_base + (size_t)r * ds;
                 cb->apply_delta(cb->ctx, rec);
+                ghost_writeback_mark_tsub_mirror(rec);
                 /* A loop that changes its neighbours' velocities has the runner
                  * arm the motion-target set for its writeback: the owner this
                  * delta landed on is then a particle whose bound must be raised.
