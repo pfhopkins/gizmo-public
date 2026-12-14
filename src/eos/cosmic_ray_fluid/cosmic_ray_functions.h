@@ -221,17 +221,14 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_ion_Alfven_speed_i(int i, struct particle_
  * contributions can still cancel. Use separate cell-scale slope bounds for
  * the field-aligned and transverse components. */
 KOKKOS_INLINE_FUNCTION Vec3<double> CR_limit_gas_pressure_force(
-    double pressure_parallel, double scattering, const Vec3<double>& bhat,
+    double force_parallel, double scattering, const Vec3<double>& bhat,
     Vec3<double> pressure_perp, double max_parallel, double max_perp, double density)
 {
     /* Keep scattering and any pressure contribution needed to balance it.
      * Only pressure in excess of that cancellation can be clipped. */
-    double force_parallel = pressure_parallel + scattering;
-    if(pressure_parallel > max_parallel) {
-        force_parallel = DMIN(force_parallel, max_parallel + DMAX(scattering, 0.));
-    } else if(pressure_parallel < -max_parallel) {
-        force_parallel = DMAX(force_parallel, -max_parallel + DMIN(scattering, 0.));
-    }
+    const double lower = DMIN(scattering, 0.) - max_parallel;
+    const double upper = DMAX(scattering, 0.) + max_parallel;
+    force_parallel = DMAX(lower, DMIN(upper, force_parallel));
     const double perp_squared = pressure_perp.norm_sq();
     if(perp_squared > max_perp * max_perp) {
         pressure_perp *= max_perp / sqrt(perp_squared);
@@ -253,14 +250,13 @@ KOKKOS_INLINE_FUNCTION Vec3<double> CR_gas_pressure_force_correction(
     const double inv_size = 1. / pp[i].Get_Particle_Size();
     const double alfven_speed = Get_Gas_ion_Alfven_speed_i(i, pp, cell);
     const int bin_center = -1;
-    double pressure_parallel = 0., scattering = 0., max_parallel = 0., max_perp = 0.;
+    double force_parallel = 0., scattering = 0., max_parallel = 0., max_perp = 0.;
     Vec3<double> pressure_perp{};
     for(int k = 0; k < N_CR_PARTICLE_BINS; ++k) {
         const double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, cell);
         const double transverse_weight = 1. - three_chi;
         const Vec3<double> gradient = cell[i].Gradients.CosmicRayPressure[k] * gradient_to_physical;
         const double parallel = dot(bhat, gradient);
-        pressure_parallel += parallel;
         pressure_perp += transverse_weight * (gradient - bhat * parallel);
 
         const double max_gradient = Get_Gas_CosmicRayPressure(i, k, cell) * gradient_to_physical * inv_size;
@@ -268,6 +264,7 @@ KOKKOS_INLINE_FUNCTION Vec3<double> CR_gas_pressure_force_correction(
         max_perp += fabs(transverse_weight) * max_gradient;
 
         const double diffusivity = cell[i].CosmicRayDiffusionCoeff[k];
+        double bin_scattering = 0.;
         if(diffusivity > 0.) {
             const double flux = dot(bhat, cell[i].CosmicRayFluxPred[k]) * inv_volume;
             double alfven = DMIN(DMAX(alfven_speed, 0.), CRFLUID_REDUCED_C_CODE(k))
@@ -279,13 +276,17 @@ KOKKOS_INLINE_FUNCTION Vec3<double> CR_gas_pressure_force_correction(
             const double gamma = return_CRbin_gamma_factor(bin_center, k, cell);
             double gamma_ratio = gamma / (gamma - 1.);
             if(beta < 0.1) { gamma_ratio = 2. / (beta * beta) - 0.5 - 0.125 * beta * beta; }
-            scattering += (gamma_ratio * (flux / cosmicrayfluid_rsol_corrfac(k))
-                          - three_chi * alfven * (gamma_ratio * energy + pressure))
-                          * (beta * beta) / (3. * diffusivity);
+            bin_scattering = (gamma_ratio * (flux / cosmicrayfluid_rsol_corrfac(k))
+                             - three_chi * alfven * (gamma_ratio * energy + pressure))
+                             * (beta * beta) / (3. * diffusivity);
         }
+        /* Form the residual in each bin before summing to retain small forces
+         * when the pressure and scattering terms in another bin nearly cancel. */
+        force_parallel += parallel + bin_scattering;
+        scattering += bin_scattering;
     }
 
-    return CR_limit_gas_pressure_force(pressure_parallel, scattering, bhat, pressure_perp,
+    return CR_limit_gas_pressure_force(force_parallel, scattering, bhat, pressure_perp,
                                        max_parallel, max_perp, physical_density);
 }
 #endif
