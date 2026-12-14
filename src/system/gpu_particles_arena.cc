@@ -2300,6 +2300,18 @@ extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int coun
 #endif
 }
 
+extern "C" void gpu_particles_arena_prefetch_after_rearrange(int device_only_append)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    /* The device touched the swapped records and scanned for dead slots.
+       Let later consumers migrate individual pages after a device-only append. */
+    if(device_only_append && gizmo_particle_storage_is_device_resident()) {return;}
+#else
+    (void)device_only_append;
+#endif
+    gpu_particles_arena_prefetch_to_device();
+}
+
 extern "C" void gpu_particles_arena_prefetch_to_device(void)
 {
 #if defined(KOKKOS_ENABLE_HIP)

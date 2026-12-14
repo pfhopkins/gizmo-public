@@ -724,7 +724,7 @@ void calculate_non_standard_physics(void)
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             spawn_sink_wind_feedback();
-            rearrange_particle_sequence();
+            rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
 #endif

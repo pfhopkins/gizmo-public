@@ -265,6 +265,7 @@ int gizmo_gpu_memory_is_host_coherent(void);
 /* Live-range async prefetch to device HBM on discrete HIP after bulk host writes. */
 void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
 void gpu_particles_arena_prefetch_to_device(void);
+void gpu_particles_arena_prefetch_after_rearrange(int device_only_append);
 
 #ifdef __cplusplus
 }
