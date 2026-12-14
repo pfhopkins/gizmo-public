@@ -388,27 +388,8 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             }
 #endif
-#if defined(MAGNETIC) // only makes sense to include parallel correction below if all these terms enabled //
-            /* 'residual' term from parallel scattering of CRs being not-necessarily-in-equilibrium with a two-moment form of the equations */
-            double vA_eff=Get_Gas_ion_Alfven_speed_i(i, P, CellP), vol_i=CellP[i].Density*All.cf_a3inv/P[i].Mass, Bmag=0; Vec3<double> bhat = CellP[i].BPred; // define some useful variables
-            Bmag = bhat.norm_sq(); // get direction vector for B-field needed below
-            if(Bmag>0) {Bmag=sqrt(Bmag); bhat /= Bmag;} // make dimensionless
-            if(Bmag>0) {for(k=0;k<N_CR_PARTICLE_BINS;k++) {
-                int target_for_cr_betagamma = i; // if this = -1, use the gamma factor at the bin-center for evaluating this, if this = i, use the mean gamma of the bin, weighted by the CR energy -- won't give exactly the same result here
-                target_for_cr_betagamma = -1; // the correction terms depend on these being evaluated at their bin-centered locations
-                double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k, CellP);
-                double grad_P_dot_B=0, F_dot_B=0, e0_cr=CellP[i].CosmicRayEnergyPred[k]*vol_i, p0_cr=(GAMMA_COSMICRAY(k)-1.)*e0_cr, vA_k=DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k))*return_CRbin_nuplusminus_asymmetry(i, k, CellP), beta_fac=return_CRbin_beta_factor(target_for_cr_betagamma,k,CellP);
-                Vec3<double> gradpcr = CellP[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv/All.cf_atime);
-                grad_P_dot_B = dot(bhat, gradpcr); F_dot_B = dot(bhat, CellP[i].CosmicRayFluxPred[k]) * vol_i;
-                if(F_dot_B < 0) {vA_k *= -1;} // needs to have appropriately-matched signage below //
-                double gamma_0=return_CRbin_gamma_factor(target_for_cr_betagamma,k,CellP), gamma_fac=gamma_0/(gamma_0-1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
-                if(beta_fac<0.1) {gamma_fac=2./(beta_fac*beta_fac) -0.5 - 0.125*beta_fac*beta_fac;} // avoid accidental nan
-                double scattering_term = 0; // ~1/kappa: zero while no diffusion coefficient exists yet (with CRFLUID_EVOLVE_SCATTERINGWAVES the wave solver sets it, and it has not run before the first force evaluation), i.e. the kappa->infinity limit
-                if(CellP[i].CosmicRayDiffusionCoeff[k] > 0) {scattering_term = (gamma_fac*(F_dot_B/cosmicrayfluid_rsol_corrfac(k)) - three_chi*vA_k*(gamma_fac*e0_cr + p0_cr))*(beta_fac*beta_fac)/(3.*CellP[i].CosmicRayDiffusionCoeff[k]);}
-                Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (CellP[i].Density*All.cf_a3inv); // physical units
-                fcorr += (1.-three_chi) * (gradpcr - bhat*grad_P_dot_B) / (CellP[i].Density*All.cf_a3inv); // physical units
-                CellP[i].HydroAccel += fcorr; // add correction term back into hydro acceleration terms -- need to check that don't end up with nasty terms for badly-initialized/limited scattering rates above
-            }}
+#if defined(MAGNETIC)
+            CellP[i].HydroAccel += CR_gas_pressure_force_correction(i, P, CellP);
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             if((CellP[i].DtCREgyNewInjectionFromShocks <= 0) || (CellP[i].DtInternalEnergy <= 0) || (P[i].Mass <= 0)) {CellP[i].DtCREgyNewInjectionFromShocks = 0;} // should never be negative, thats an error from above, or a spurious shock detection if dtinternalenergy summed is negative - don't inject here (additional useful check over kernel)

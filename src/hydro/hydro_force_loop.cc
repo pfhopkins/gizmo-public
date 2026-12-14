@@ -1097,33 +1097,7 @@ int hydro_force_final_gpu(void)
         }
 #endif
 #if defined(MAGNETIC)
-        {
-            double vA_eff = Get_Gas_ion_Alfven_speed_i(i, kp, kc), vol_i = kc[i].Density * All.cf_a3inv / kp[i].Mass;
-            Vec3<double> bhat = kc[i].BPred;
-            double Bmag = bhat.norm_sq();
-            if(Bmag > 0) { Bmag = sqrt(Bmag); bhat /= Bmag; }
-            if(Bmag > 0) {
-                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-                    const int target_for_cr_betagamma = -1;
-                    double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, kc);
-                    double e0_cr = kc[i].CosmicRayEnergyPred[k] * vol_i, p0_cr = (GAMMA_COSMICRAY(k) - 1.) * e0_cr;
-                    double vA_k = DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k)) * return_CRbin_nuplusminus_asymmetry(i, k, kc);
-                    double beta_fac = return_CRbin_beta_factor(target_for_cr_betagamma, k, kc);
-                    Vec3<double> gradpcr = kc[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv / All.cf_atime);
-                    double grad_P_dot_B = dot(bhat, gradpcr), F_dot_B = dot(bhat, kc[i].CosmicRayFluxPred[k]) * vol_i;
-                    if(F_dot_B < 0) { vA_k *= -1; }
-                    double gamma_0 = return_CRbin_gamma_factor(target_for_cr_betagamma, k, kc), gamma_fac = gamma_0 / (gamma_0 - 1.);
-                    if(beta_fac < 0.1) { gamma_fac = 2. / (beta_fac * beta_fac) - 0.5 - 0.125 * beta_fac * beta_fac; }
-                    double scattering_term = 0;
-                    if(kc[i].CosmicRayDiffusionCoeff[k] > 0) {
-                        scattering_term = (gamma_fac * (F_dot_B / cosmicrayfluid_rsol_corrfac(k)) - three_chi * vA_k * (gamma_fac * e0_cr + p0_cr)) * (beta_fac * beta_fac) / (3. * kc[i].CosmicRayDiffusionCoeff[k]);
-                    }
-                    Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (kc[i].Density * All.cf_a3inv);
-                    fcorr += (1. - three_chi) * (gradpcr - bhat * grad_P_dot_B) / (kc[i].Density * All.cf_a3inv);
-                    kc[i].HydroAccel += fcorr;
-                }
-            }
-        }
+        kc[i].HydroAccel += CR_gas_pressure_force_correction(i, kp, kc);
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if((kc[i].DtCREgyNewInjectionFromShocks <= 0) || (kc[i].DtInternalEnergy <= 0) || (kp[i].Mass <= 0)) { kc[i].DtCREgyNewInjectionFromShocks = 0; }

@@ -215,6 +215,81 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_ion_Alfven_speed_i(int i, struct particle_
 #endif
 }
 
+#ifdef MAGNETIC
+/* Limit the pressure correction to the isotropic CR pressure in the hydro
+ * flux. Work with the total force seen by the gas so opposing spectral-bin
+ * contributions can still cancel. Use separate cell-scale slope bounds for
+ * the field-aligned and transverse components. */
+KOKKOS_INLINE_FUNCTION Vec3<double> CR_limit_gas_pressure_force(
+    double pressure_parallel, double scattering, const Vec3<double>& bhat,
+    Vec3<double> pressure_perp, double max_parallel, double max_perp, double density)
+{
+    /* Keep scattering and any pressure contribution needed to balance it.
+     * Only pressure in excess of that cancellation can be clipped. */
+    double force_parallel = pressure_parallel + scattering;
+    if(pressure_parallel > max_parallel) {
+        force_parallel = DMIN(force_parallel, max_parallel + DMAX(scattering, 0.));
+    } else if(pressure_parallel < -max_parallel) {
+        force_parallel = DMAX(force_parallel, -max_parallel + DMIN(scattering, 0.));
+    }
+    const double perp_squared = pressure_perp.norm_sq();
+    if(perp_squared > max_perp * max_perp) {
+        pressure_perp *= max_perp / sqrt(perp_squared);
+    }
+    return (bhat * force_parallel + pressure_perp) / density;
+}
+
+KOKKOS_INLINE_FUNCTION Vec3<double> CR_gas_pressure_force_correction(
+    int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    Vec3<double> bhat = cell[i].BPred;
+    const double b_squared = bhat.norm_sq();
+    if(!(b_squared > 0.)) { return {}; }
+    bhat /= sqrt(b_squared);
+
+    const double physical_density = cell[i].Density * All.cf_a3inv;
+    const double inv_volume = physical_density / pp[i].Mass;
+    const double gradient_to_physical = All.cf_a3inv / All.cf_atime;
+    const double inv_size = 1. / pp[i].Get_Particle_Size();
+    const double alfven_speed = Get_Gas_ion_Alfven_speed_i(i, pp, cell);
+    const int bin_center = -1;
+    double pressure_parallel = 0., scattering = 0., max_parallel = 0., max_perp = 0.;
+    Vec3<double> pressure_perp{};
+    for(int k = 0; k < N_CR_PARTICLE_BINS; ++k) {
+        const double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, cell);
+        const double transverse_weight = 1. - three_chi;
+        const Vec3<double> gradient = cell[i].Gradients.CosmicRayPressure[k] * gradient_to_physical;
+        const double parallel = dot(bhat, gradient);
+        pressure_parallel += parallel;
+        pressure_perp += transverse_weight * (gradient - bhat * parallel);
+
+        const double max_gradient = Get_Gas_CosmicRayPressure(i, k, cell) * gradient_to_physical * inv_size;
+        max_parallel += max_gradient;
+        max_perp += fabs(transverse_weight) * max_gradient;
+
+        const double diffusivity = cell[i].CosmicRayDiffusionCoeff[k];
+        if(diffusivity > 0.) {
+            const double flux = dot(bhat, cell[i].CosmicRayFluxPred[k]) * inv_volume;
+            double alfven = DMIN(DMAX(alfven_speed, 0.), CRFLUID_REDUCED_C_CODE(k))
+                          * return_CRbin_nuplusminus_asymmetry(i, k, cell);
+            if(flux < 0.) { alfven = -alfven; }
+            const double energy = cell[i].CosmicRayEnergyPred[k] * inv_volume;
+            const double pressure = (GAMMA_COSMICRAY(k) - 1.) * energy;
+            const double beta = return_CRbin_beta_factor(bin_center, k, cell);
+            const double gamma = return_CRbin_gamma_factor(bin_center, k, cell);
+            double gamma_ratio = gamma / (gamma - 1.);
+            if(beta < 0.1) { gamma_ratio = 2. / (beta * beta) - 0.5 - 0.125 * beta * beta; }
+            scattering += (gamma_ratio * (flux / cosmicrayfluid_rsol_corrfac(k))
+                          - three_chi * alfven * (gamma_ratio * energy + pressure))
+                          * (beta * beta) / (3. * diffusivity);
+        }
+    }
+
+    return CR_limit_gas_pressure_force(pressure_parallel, scattering, bhat, pressure_perp,
+                                       max_parallel, max_perp, physical_density);
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION double CR_get_streaming_loss_rate_coeff_cached(int target, int k_CRegy, double vA, double three_chi, struct particle_data *pp, struct gas_cell_data *cell)
 {
     (void)pp;
