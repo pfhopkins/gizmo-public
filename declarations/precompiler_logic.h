@@ -492,7 +492,7 @@
 #endif
 #define EOS_SUBSTELLAR_ISM
 #define OUTPUT_MOLECULAR_FRACTION
-#ifndef COOL_TABLE_REFRACTORY_GASFRAC
+#if !defined(COOL_TABLE_REFRACTORY_GASFRAC) && !defined(GALSF_ISMDUSTCHEM_MODEL) /* that model depletes the refractories itself */
 #define COOL_TABLE_REFRACTORY_GASFRAC 0. /* Mg, Si, Ca, Fe locked in grains below 1e5 K */
 #endif
 #if defined(MAGNETIC) && !defined(CONDUCTION) && !defined(VISCOSITY) // if we have cooling and magnetic fields, enable conduction + viscosity
