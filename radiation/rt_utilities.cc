@@ -973,7 +973,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
              photons absorbed in one band are re-radiated [or up/down-scattered] into another.
              this must be hard-coded to maintain conservation (as opposed to treated as a source term)
              -----------------------------------------------------------------------------------------------------*/
-            if(fabs(a0_abs)*dt_entr > 50.) {a0_abs *= 50./(fabs(a0_abs)*dt_entr);}
+            /* do not cap tau here: that also caps the step-averaging factor (1-e^-tau)/tau, so thick cells keep too many photons; large tau is handled below */
             double abs_0 = DMAX(0,fabs(a0_abs)*dt_entr); double slabfac = slab_averaging_function(abs_0); double e_abs_0=exp(-abs_0); if(abs_0>100.) {e_abs_0=0;}
             /* since we're taking exponentials and inverses of some large numbers here, need to be careful not to let floating point errors cause nan's */
             if((dt_entr <= 0.)||(a0_abs >= 0.)||(abs_0 <= 0.)) {abs_0=0.; slabfac=e_abs_0=1.;} else {if(abs_0 < 1.e-5) {slabfac=1.-0.5*abs_0; e_abs_0 = 1.-abs_0;} else {if(abs_0 > 100.) {slabfac = 1./abs_0; e_abs_0 = 0.;}}}
