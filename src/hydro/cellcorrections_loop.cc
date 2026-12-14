@@ -29,19 +29,15 @@
 
 #ifdef HYDRO_VOLUME_CORRECTIONS
 
-/* Per-active writeback: accumulator into CellP[i].Volume_1.
- *
- * Legacy semantic preservation: the old walker zeroed CellP[i].Volume_1
- * upstream (set_volume_corrections_to_zero — called once before the loop)
- * and then accumulated. The runner-Spec equivalent: the active list is
- * gated by is_active, so we only touch eligible cells; the accumulator
- * starts at zero (zero_accum) per call. We use += (not =) here in case
- * any future caller pre-loads Volume_1 with a baseline. */
+/* Assign the full corrected volume after the runner reduces all contributions.
+ * Ineligible rows in the broad corridor retain the Volume_0 fallback set by density(). */
 void CellcorrectionsSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                                   int /*active_slot*/, int i,
                                                   const AccumData& accum)
 {
-    CellP[i].Volume_1 += (MyDouble)accum.volume_1;
+    if(CellcorrectionsSpec::is_active(i)) {
+        CellP[i].Volume_1 = (MyDouble)accum.volume_1;
+    }
 }
 
 /* Toplevel — replaces the legacy walker in hydro/density.cc:62-162. The
@@ -58,8 +54,8 @@ void cellcorrections_calc(void)
      * external CSR (any rank count — see hydro_corridor.cc), consume it
      * directly using the corridor's BROAD row list (Type==0 && Mass>0).
      * The narrow GasGrad_isactive predicate is applied per-row inside the
-     * Spec via ActiveData::enabled — rows that don't pass contribute zero,
-     * so apply_active_writeback's += leaves CellP[i].Volume_1 untouched.
+     * Spec via ActiveData::enabled. Writeback skips rows that fail this
+     * filter so they retain their Volume_0 fallback.
      * Otherwise (Mode B, UNSET, or an unpublished corridor), build the
      * narrow active list ourselves. */
     const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();

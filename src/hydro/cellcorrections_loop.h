@@ -100,8 +100,8 @@ static void cellcorrections_pair_kernel(const CellcorrectionsActiveData &active,
 #endif
     /* Per-row narrow-filter gate (external-CSR consumption): the corridor
      * row list is broad; rows that fail the narrow GasGrad_isactive
-     * predicate contribute zero. apply_active_writeback's += keeps
-     * CellP[i].Volume_1 untouched for disabled rows (accum stays 0). */
+     * predicate contribute zero and are skipped in apply_active_writeback so
+     * their Volume_0 fallback in CellP[i].Volume_1 stays untouched. */
     if(!active.enabled) return;
 
     Vec3<double> dp;
