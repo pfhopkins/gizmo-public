@@ -1481,10 +1481,10 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
                                       double dt_displacement, double dt_turb_driving,
                                       particle_data *pp, gas_cell_data *cell)
 {
-    (void) dt_turb_driving;
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    (void) dt_turb_driving;
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
 #ifdef TRANSPORT_SUBCYCLE
