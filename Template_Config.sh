@@ -405,6 +405,7 @@
 #RT_SOURCES=1+16+32                     # source types for radiation given by bitflag (1=2^0=gas,16=2^4=new stars,32=2^5=BH)
 #RT_XRAY=3                              # x-rays: 1=soft (0.5-2 keV), 2=hard (>2 keV), 3=soft+hard; used for Compton-heating
 #RT_CHEM_PHOTOION=2                     # ionizing photons: 1=H-only [single-band], 2=H+He [four-band]
+#RT_CHEM_PHOTOION_H2                    # ionizing photons also destroy H2 (sigma_H2 = 1.48 sigma_HI per band, Kim+ 2023); destruction only, no heating (default with SINGLE_STAR_RT_DEFAULTS)
 #RT_PHOTOION_RECOMB_CASEB               # H recombination case B for the share of the ionization owed to the transported radiation, case A for the rest (default with SINGLE_STAR_RT_DEFAULTS)
 #RT_PHOTOION_FRONT_LINE_MASKING         # unresolved I-fronts: electrons from H photoionized by the local radiation do not excite the metal-line tables or the low-T coolants (C+, H2), in the part of the cell a steady front cannot fill (default with SINGLE_STAR_RT_DEFAULTS)
 #RT_LYMAN_WERNER                        # lyman-werner [narrow H2 dissociating] band

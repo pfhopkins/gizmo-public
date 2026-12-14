@@ -2426,6 +2426,14 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     double G_LW_dt_unshielded = G_LW * dtime_f; // LW term without shielding, multiplied by timestep for dimensions needed below
     double x_a_00 = (b_3B + b_H2HI - b_H2H2) * dtime_f; // terms quadratic in f -- this term can in principle be positive or negative, usually positive
     double x_b_00 = (a_GP + a_Z + 2.*b_3B + b_H2HI + b_H2ext + xi_cr_H2) * dtime_f; // terms linear in f [note sign, pulling the -sign out here] -- positive-definite, not including '1' for f term
+#if defined(RT_CHEM_PHOTOION_H2) && defined(RT_CHEM_PHOTOION)
+    /* H2 photoionization by the transported ionizing bands: sigma_H2 c n_gamma per molecule, with sigma_H2 = (4.6/3.1) sigma_HI of
+       each band (the ratio of Kim, Gong, Kim & Ostriker 2023, ApJS 264, 10). The photons are already removed by the band's opacity,
+       which counts molecular H as neutral H. Destruction only: no photoionization heating, no H2+ chemistry. */
+    {double G_EUV = 0;
+     for(int k = 0; k < N_RT_FREQ_BINS; k++) {if(RT_BAND_IS_IONIZING(k) && (rt_ion_G_HI[k] > 0)) {G_EUV += (4.6/3.1) * rt_ion_sigma_HI[k] * (C_LIGHT_CGS / UNIT_LENGTH_IN_CGS) * cell[i].rt_photon_number_density(k);}}
+     x_b_00 += G_EUV * (1./2.) * dtime_f;} /* 1/2: per H nucleus, as for G_LW above */
+#endif
     double x_c_00 = (a_GP + a_Z + b_3B) * dtime_f; // terms independent of f -- positive-definite, not including f0 term
 
     // use the previous-timestep value of fH2 to guess the shielding term and then compute the resulting fH2
