@@ -492,6 +492,9 @@
 #endif
 #define EOS_SUBSTELLAR_ISM
 #define OUTPUT_MOLECULAR_FRACTION
+#ifndef COOL_TABLE_REFRACTORY_GASFRAC
+#define COOL_TABLE_REFRACTORY_GASFRAC 0. /* Mg, Si, Ca, Fe locked in grains below 1e5 K */
+#endif
 #if defined(MAGNETIC) && !defined(CONDUCTION) && !defined(VISCOSITY) // if we have cooling and magnetic fields, enable conduction + viscosity
 #define CONDUCTION           /* enable conduction */
 #define CONDUCTION_SPITZER   /* compute proper coefficients and anisotropy for conduction */
@@ -587,6 +590,17 @@
 #define RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
 #define RT_REINJECT_ACCRETED_PHOTONS
 #define RT_INJECT_PHOTONS_DISCRETELY
+#ifdef RT_CHEM_PHOTOION /* HII-region thermochemistry (see Template_Config.sh) */
+#ifndef RT_PHOTOION_RECOMB_CASEB
+#define RT_PHOTOION_RECOMB_CASEB
+#endif
+#ifndef RT_PHOTOION_FRONT_LINE_MASKING
+#define RT_PHOTOION_FRONT_LINE_MASKING
+#endif
+#ifndef RT_CHEM_PHOTOION_H2
+#define RT_CHEM_PHOTOION_H2
+#endif
+#endif
 #endif // closes SINGLE_STAR_RT_DEFAULTS settings
 
 
@@ -686,6 +700,10 @@
 #endif
 
 #endif // SINGLE_STAR_SINK_DYNAMICS
+
+#if defined(COOL_LOW_TEMPERATURES) && !defined(COOL_TABLE_TMIN) /* after every block that can set COOL_LOW_TEMPERATURES */
+#define COOL_TABLE_TMIN 2.73 /* rate tables reach the CMB temperature whatever MinGasTemp (cooling.cc, MakeCoolingTable) */
+#endif
 
 
 #if (SINGLE_STAR_SINK_FORMATION & 16)
