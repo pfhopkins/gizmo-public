@@ -1785,6 +1785,9 @@ void MakeCoolingTable(void)
 {
     int i; double T,Tfact;
     if(All.MinGasTemp > 0.0) {Tmin = log10(All.MinGasTemp);} else {Tmin=-1.0;} // set minimum temperature in this table to some very low value if zero, where none of the cooling approximations above make sense
+#ifdef COOL_TABLE_TMIN /* the rate tables reach down to at least this temperature, whatever the gas floor */
+    if(All.MinGasTemp > 0.0) {Tmin = DMIN(Tmin, log10(COOL_TABLE_TMIN));}
+#endif
     deltaT = (Tmax - Tmin) / NCOOLTAB;
     /* minimum internal energy for neutral gas */
     for(i = 0; i <= NCOOLTAB; i++)
