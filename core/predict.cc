@@ -432,6 +432,7 @@ double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, do
         gradrho_mag = include_h * rho * rkern / numngb_ndim; if(target>=0) {gradrho_mag += pp[target].SigmaEff;}
 #else             
         gradrho_mag = sqrt(gradrho[0]*gradrho[0]+gradrho[1]*gradrho[1]+gradrho[2]*gradrho[2]);
+        if(rkern > 0 && gradrho_mag * rkern < 1.e-5 * rho) {gradrho_mag = 0;} // a relative change below 1e-5 across the kernel is round-off in uniform gas: treat it as zero, or the Sobolev column below takes arbitrary values cell by cell
         if(gradrho_mag > 0) {gradrho_mag = rho*rho/gradrho_mag;} else {gradrho_mag=0;}
         if(include_h > 0) if(numngb_ndim > 0) gradrho_mag += include_h * rho * rkern / numngb_ndim; // quick-and-dirty approximation to the effective neighbor number needed here
 #endif        
