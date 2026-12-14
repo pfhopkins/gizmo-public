@@ -2187,11 +2187,6 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         if(cell[i].Injected_Sink_Energy) {unew += cell[i].Injected_Sink_Energy / cell[i].Mass; cell[i].Injected_Sink_Energy = 0;}
 #endif
 
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
-        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
-                              dtime*UNIT_TIME_IN_CGS, pp, cell);
-#endif
-
 #if defined(RADTRANSFER) /* account for cooling radiation which should, according to our modules, come out in certain bands */
         double nHcgs = cell[i].nHcgs(); /* hydrogen number dens in cgs units */
         double ratefact = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) * (dtime*UNIT_TIME_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
@@ -2356,6 +2351,13 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         cell[i].CRShockCoolingPayment = shock_debit.energy;
+#endif
+
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
+        if(gizmo_gpu_device_has_error()) { return; }
+        /* Apply CR losses to the committed gas and radiation state. */
+        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
+                              dtime*UNIT_TIME_IN_CGS, pp, cell);
 #endif
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
 }
