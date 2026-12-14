@@ -1251,6 +1251,14 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     beta_i = bmag * bmag * All.cf_a3inv / (All.cf_atime * rho * cs_therm * cs_therm);
     vf_lim *= DMIN(1.e4, sqrt(1. + beta_i));
 #endif
+#if defined(FIRE_MHD) || defined(DIFFUSION_OPTIMIZERS)
+    /* A vanishing resolved gradient gives an infinite gradient scale, even
+     * though the explicit operator must advance cell-scale perturbations.
+     * Use the conduction optimizer's existing maximum resolved scale for
+     * both numerical saturation caps. Keep physical gradient saturation
+     * below, which can impose a shorter scale. */
+    const double max_diffusion_scale = 20. * particle_size * All.cf_atime;
+#endif
 #endif
 
 #ifdef CONDUCTION
@@ -1264,8 +1272,8 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
 #endif
     double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
     kappa_c /= (1. + (4.2 + 1. / (3. * DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length);
-#ifdef DIFFUSION_OPTIMIZERS
-    kappa_c = DMIN(kappa_c, 42.85 * rho * vf_lim * DMIN(20. * particle_size * All.cf_atime, temp_scale_length));
+#if defined(FIRE_MHD) || defined(DIFFUSION_OPTIMIZERS)
+    kappa_c = DMIN(kappa_c, 42.85 * rho * vf_lim * DMIN(max_diffusion_scale, temp_scale_length));
 #endif
 #endif
     if(kappa_cond_out != NULL) { *kappa_cond_out = kappa_c; }
@@ -1300,6 +1308,11 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     double eta_sat = rho * vf_lim * ion_free_path / (1. + 4.2 * ion_free_path / vel_scale_length);
     if(eta_sat <= 0) { eta_v = 0.0; }
     if(eta_v > 0)    { eta_v = 1. / (1. / eta_v + 1. / eta_sat); }
+#endif
+#ifdef FIRE_MHD
+    /* Bound the large-mean-free-path coefficient using the same resolved scale
+     * as conduction. The collisional Braginskii coefficient is already small. */
+    eta_v = DMIN(eta_v, rho * vf_lim * max_diffusion_scale / 4.2);
 #endif
 #endif
     if(eta_visc_out != NULL)  { *eta_visc_out  = eta_v; }
