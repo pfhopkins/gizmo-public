@@ -216,10 +216,10 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_ion_Alfven_speed_i(int i, struct particle_
 }
 
 #ifdef MAGNETIC
-/* Limit the pressure correction to the isotropic CR pressure in the hydro
- * flux. Work with the total force seen by the gas so opposing spectral-bin
- * contributions can still cancel. Use separate cell-scale slope bounds for
- * the field-aligned and transverse components. */
+/* Bound the unresolved pressure correction, moving the applied force toward
+ * the isotropic Riemann force when a bound is active. Sum over CR bins to
+ * preserve cancellation and apply separate cell-scale slope bounds to the
+ * field-aligned and transverse components. */
 KOKKOS_INLINE_FUNCTION Vec3<double> CR_limit_gas_pressure_force(
     double force_parallel, double scattering, const Vec3<double>& bhat,
     Vec3<double> pressure_perp, double max_parallel, double max_perp, double density)

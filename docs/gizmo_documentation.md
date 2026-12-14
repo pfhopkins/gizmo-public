@@ -1936,6 +1936,11 @@ You must choose one of the two following modules, depending on whether you just 
 <a name="config-galsf-fire"></a>
 ### _FIRE Project Explicit Feedback Models_ 
 
+With FIRE defaults, `FIRE_MHD` enables magnetic fields, Spitzer conduction, and
+Braginskii viscosity. The transport coefficients include saturation limits on a
+scale of twenty physical cell sizes. The resolved temperature and velocity
+gradients can impose shorter saturation scales.
+
 ```bash
 #################################################################################################### 
 ## ----------------------------------------------------------------------------------------------------
