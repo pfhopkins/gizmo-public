@@ -439,14 +439,14 @@ static int     g_cool_map_cap   = 0;
 static int    *g_cool_act_dev   = NULL;
 static int     g_cool_act_cap   = 0;
 static int    *g_cool_cnt_dev   = NULL;
-#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
 static int    *g_cr_bucket_map  = NULL;
 static int     g_cr_bucket_cap  = 0;
 static int    *g_cr_bucket_cnt  = NULL;
 #endif
 static const int COOL_DEV_IDX_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB retention cap per index buffer */
 
-#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
 static bool cooling_prepare_cr_buckets(const Kokkos::DefaultExecutionSpace &ex, int count,
                                        struct particle_data *kp, struct gas_cell_data *kc,
                                        const int *kmap,
@@ -1027,7 +1027,7 @@ static void cooling_gpu_buffers_release(void)
     if(g_cool_map_buf)   {gizmo_gpu_free_device(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
     if(g_cool_act_dev)   {gizmo_gpu_free_device(g_cool_act_dev);   g_cool_act_dev   = NULL; g_cool_act_cap   = 0;}
     if(g_cool_cnt_dev)   {gizmo_gpu_free_device(g_cool_cnt_dev);   g_cool_cnt_dev   = NULL;}
-#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
     if(g_cr_bucket_map)  {gizmo_gpu_free_device(g_cr_bucket_map);  g_cr_bucket_map = NULL; g_cr_bucket_cap = 0;}
     if(g_cr_bucket_cnt)  {gizmo_gpu_free_device(g_cr_bucket_cnt);  g_cr_bucket_cnt = NULL;}
 #endif
@@ -1250,6 +1250,7 @@ void cooling_parent_routine(void)
                                         const int *const *cr_maps, const int *cr_counts,
                                         char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
         (void) kdt;
+        (void) cr_maps; (void) cr_counts;
         try {
             Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
                 if(gizmo_gpu_device_has_error()) { return; }
@@ -1261,7 +1262,7 @@ void cooling_parent_routine(void)
             return 0;
         }
         if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
         try {
             const int n_buckets = (cr_maps && cr_counts) ? 4 : 1;
             for(int bucket = 0; bucket < n_buckets; bucket++) {
@@ -1856,7 +1857,7 @@ void cooling_parent_routine(void)
             if(submit_ok) {
                 const int *cr_maps[4] = {nullptr, nullptr, nullptr, nullptr};
                 int cr_counts[4] = {0, 0, 0, 0};
-#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
                 const bool cr_bucketed = cooling_prepare_cr_buckets(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, nullptr, cr_maps, cr_counts);
 #else
                 const bool cr_bucketed = false;
@@ -1915,7 +1916,7 @@ void cooling_parent_routine(void)
             if(submit_ok) {
                 const int *cr_maps[4] = {nullptr, nullptr, nullptr, nullptr};
                 int cr_counts[4] = {0, 0, 0, 0};
-#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
                 const bool cr_bucketed = cooling_prepare_cr_buckets(exec, count, kp, kc, kmap, cr_maps, cr_counts);
 #else
                 const bool cr_bucketed = false;
@@ -1954,30 +1955,26 @@ void cooling_parent_routine(void)
 #endif
     for(int j = 0; j < N_active; j++)
     {
-        do_the_cooling_for_particle(cool_indices[j], P, CellP);
-    }
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
-#endif
-    for(int j = 0; j < N_active; j++)
-    {
         const int i = cool_indices[j];
+        do_the_cooling_for_particle(i, P, CellP);
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
+        {
 #ifdef HYDRO_MULTIFLUID_DM
-        if(P[i].FluidType == FLUID_DM) { continue; }
+            if(P[i].FluidType == FLUID_DM) { continue; }
 #endif
-        const double dtime = get_particle_timestep_in_physical(i, P)
+            const double dtime = get_particle_timestep_in_physical(i, P)
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-            * All.Transport_Subcycle_dt_fraction
+                * All.Transport_Subcycle_dt_fraction
 #endif
-            ;
-        if((dtime > 0) && (CellP[i].Mass > 0) && (P[i].Type == 0)) {
-            CR_cooling_and_losses(i, CellP[i].Ne,
-                                  CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS,
-                                  dtime * UNIT_TIME_IN_CGS, P, CellP);
+                ;
+            if((dtime > 0) && (CellP[i].Mass > 0) && (P[i].Type == 0)) {
+                CR_cooling_and_losses(i, CellP[i].Ne,
+                                      CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS,
+                                      dtime * UNIT_TIME_IN_CGS, P, CellP);
+            }
         }
-    }
 #endif
+    }
     /* each cell's equation of state and dust tail read and write only that cell, so this runs on all threads too */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
@@ -2190,6 +2187,10 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         if(cell[i].Injected_Sink_Energy) {unew += cell[i].Injected_Sink_Energy / cell[i].Mass; cell[i].Injected_Sink_Energy = 0;}
 #endif
 
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
+        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
+                              dtime*UNIT_TIME_IN_CGS, pp, cell);
+#endif
 
 #if defined(RADTRANSFER) /* account for cooling radiation which should, according to our modules, come out in certain bands */
         double nHcgs = cell[i].nHcgs(); /* hydrogen number dens in cgs units */
