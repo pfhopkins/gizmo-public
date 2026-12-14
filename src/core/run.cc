@@ -10,6 +10,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
@@ -1098,35 +1099,37 @@ void find_next_sync_point_and_drift(void)
 
 void make_list_of_active_particles(void)
 {
+    static std::vector<int> s_cand;
+    static std::vector<unsigned char> s_keep;
     ActiveParticleList.clear();
     long long n_cand_est = 0;
     for(int n = 0; n < TIMEBINS; n++) {
         if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
     }
-    if(gpu_domain_takes(n_cand_est))
+    const bool coherent_small = gizmo_gpu_memory_is_host_coherent() && n_cand_est < 32768;
+    if(gpu_domain_takes(n_cand_est) && !coherent_small)
     {
-        std::vector<int> cand;
-        std::vector<unsigned char> keep;
         bool ok = true;
         try {
-            cand.reserve((size_t) n_cand_est);
+            if(s_cand.capacity() < (size_t)n_cand_est) {s_cand.reserve((size_t)n_cand_est);}
+            s_cand.clear();
             for(int n = 0; n < TIMEBINS; n++)
             {
                 if(TimeBinActive[n])
                 {
-                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {cand.push_back(i);}
+                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {s_cand.push_back(i);}
                 }
             }
-            keep.resize(cand.size());
+            s_keep.resize(s_cand.size());
         } catch(const std::bad_alloc &) {
             ok = false;
         }
-        if(ok && gpu_domain_filter_positive_mass(cand.data(), (int) cand.size(), keep.data()))
+        if(ok && gpu_domain_filter_positive_mass(s_cand.data(), (int) s_cand.size(), s_keep.data()))
         {
-            ActiveParticleList.reserve(cand.size());
-            for(size_t k = 0; k < cand.size(); k++)
+            ActiveParticleList.reserve(s_cand.size());
+            for(size_t k = 0; k < s_cand.size(); k++)
             {
-                if(keep[k]) {ActiveParticleList.push_back(cand[k]);}
+                if(s_keep[k]) {ActiveParticleList.push_back(s_cand[k]);}
             }
             return;
         }

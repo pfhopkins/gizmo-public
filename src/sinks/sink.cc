@@ -73,10 +73,13 @@ void sink_accretion(void)
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     {
         const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
-        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
     }
 #endif
 
@@ -113,10 +116,13 @@ void sink_accretion(void)
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     {
         const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
-        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
     }
 #endif
 }

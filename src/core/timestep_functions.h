@@ -1213,7 +1213,7 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 /* These builds use host-only physics, shared state or a non-idempotent update
  * before the integer-timeline checks. Keep their full host assignment. */
 #if !defined(FORCE_EQUAL_TIMESTEPS) && !defined(COSMIC_RAY_FLUID) && !defined(GENERAL_RELATIVITY) \
-    && !defined(DM_SIDM) && !defined(EOS_ELASTIC) && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
+    && !defined(DM_SIDM) && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
     && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
     && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)

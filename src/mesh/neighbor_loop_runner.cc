@@ -332,7 +332,7 @@ void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max)
     /* Unset (-1): 0 summed, and MODE_D_DEFAULT_RANK_BOUND on the busiest rank.  Either output may be null when only the
      * other is wanted. */
     if(threshold_sum) {*threshold_sum = (p_sum == -1) ? 0 : p_sum;}
-    if(threshold_max) {*threshold_max = (p_max == -1) ? MODE_D_DEFAULT_RANK_BOUND : p_max;}
+    if(threshold_max) {*threshold_max = (p_max == -1) ? ((gizmo_particle_storage_is_device_resident() && NTask <= 8) ? 8192 : MODE_D_DEFAULT_RANK_BOUND) : p_max;}
 }
 
 
@@ -890,14 +890,15 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
                                          int N, const std::vector<int>& offsets,
                                          const std::vector<int>& cands,
                                          typename Spec::AccumData *accums,
-                                         const typename Spec::CallScalars& cs)
+                                         const typename Spec::CallScalars& cs,
+                                         int min_pairs = 4096)
 {
     using ActiveData = typename Spec::ActiveData;
     using AccumData = typename Spec::AccumData;
     using NeighborData = typename Spec::NeighborData;
     using ScatterData = typename Spec::ScatterData;
     if(!gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host() ||
-       N <= 0 || offsets.size() != (size_t)N + 1 || offsets.back() < 4096 ||
+       N <= 0 || offsets.size() != (size_t)N + 1 || offsets.back() < min_pairs ||
        !gizmo_device_has_room((size_t)N * 32u * sizeof(AccumData) +
                               (size_t)N * sizeof(ActiveData) + (size_t)offsets.size() * sizeof(int) +
                               (size_t)cands.size() * sizeof(int), 0.5)) return false;
@@ -972,12 +973,13 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
     const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
 
     if constexpr (Spec::write_pattern == WritePattern::ActiveReduceOnly &&
-                  nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
-                  Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
                   !nlr_spec_writes_neighbour_motion_v<Spec> &&
-                  nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce &&
                   nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly &&
-                  !nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                  nlr_mode_a_pair_policy<Spec>() != ModeAPairAssignment::RowSerial &&
+                  !nlr_spec_has_bind_active_to_eval_context_v<Spec> &&
+                  (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
+                   Spec::search_mode == MODE_B_SEARCH_SYMMETRIC)) {
+        constexpr int mode_b_min_pairs = 4096;
         if(gizmo_particle_storage_is_device_resident() && N > 0) {
             std::vector<int> d_off((size_t)N + 1, 0), d_cands;
             bool valid = true;
@@ -987,8 +989,8 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                 d_cands.insert(d_cands.end(), span.first, span.first + span.second);
                 d_off[(size_t)aa + 1] = (int)d_cands.size();
             }
-            if(valid && d_cands.size() >= 4096 &&
-               evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs)) return;
+            if(valid && d_cands.size() >= (size_t)mode_b_min_pairs &&
+               evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs, mode_b_min_pairs)) return;
         }
     }
 

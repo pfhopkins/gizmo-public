@@ -39,6 +39,9 @@
 #include "../mesh/kernel.h"                   /* MUST precede gradients_loop.h
                                                 * — kernel.h has no include guards */
 #include "../eos/eos_functions.h"
+#ifdef EOS_ELASTIC
+#include "../solids/elastic_physics_functions.h"
+#endif
 #ifdef RADTRANSFER
 #include "../radiation/rt_functions.h"
 #endif
@@ -1958,6 +1961,10 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 }
 #endif
 
+#ifdef EOS_ELASTIC
+                if(ip) { elastic_body_update_driftkick_P(i, 1., 2, P_canon, CellP_canon); }
+#endif
+
                 /* Slope limiter block */
                 const struct gradient_slope_limiter_settings limiter =
                     gradient_slope_limiter_settings_for_vals(h_i, cnum_i, pass.MaxDistance);
@@ -2168,6 +2175,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #ifdef TURB_DIFFUSION
         calculate_and_assign_turbulent_diffusion_coefficients(i, P, CellP);
 #endif
+#ifdef EOS_ELASTIC
+        elastic_body_update_driftkick_P(i, 1., 2, P, CellP);
+#endif
         const struct gradient_slope_limiter_settings limiter = gradient_slope_limiter_settings_for(i, 0.0);
         gradient_transport_finalize(i, zero_mass_passer[z], limiter);
     }
@@ -2242,6 +2252,9 @@ void hydro_gradient_calc(void)
         const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
         const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
         int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
+#ifdef EOS_ELASTIC
+        if(!in_place) { local_ready = 0; }
+#endif
         bool staging_ok = in_place;
         if(local_ready && n_act > 0 && !in_place) {
             void *s0 = nullptr, *s1 = nullptr;

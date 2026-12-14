@@ -20,6 +20,7 @@
 #include "subfind.h"
 
 static int last;		/* auxialiary variable used to set-up non-recursive walk */
+static int loc_npart;
 
 static double RootLen, RootCenter[3];
 
@@ -81,6 +82,8 @@ int subfind_loctree_treebuild(int npart, struct unbind_data *mp)
   int nfree, th, nn;
   double lenhalf;
   struct NODE *nfreep;
+
+  loc_npart = npart;
 
   /* select first node */
   nfree = All.TreeNodeIndexBase;
@@ -391,6 +394,8 @@ double subfind_locngb_treefind(Vec3<double>& xyz, int desngb, double hguess)
   double part_dens;
   double h2max;
 
+  if(loc_npart > 0 && desngb > loc_npart) desngb = loc_npart;
+
   if(hguess == 0)
     {
       part_dens = All.OmegaMatter * 3 * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits / (8 * M_PI * All.G) / P[0].Mass;
@@ -400,6 +405,13 @@ double subfind_locngb_treefind(Vec3<double>& xyz, int desngb, double hguess)
   do
     {
       numngb = subfind_locngb_treefind_variable(xyz, hguess);
+
+      if(hguess > 2.0 * DomainLen && loc_npart > 0 && numngb >= loc_npart)
+        {
+          qsort(R2list, numngb, sizeof(struct r2data), subfind_locngb_compare_key);
+          h2max = R2list[desngb - 1].r2;
+          break;
+        }
 
       if(numngb < desngb)
 	{

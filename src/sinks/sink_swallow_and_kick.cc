@@ -17,6 +17,7 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
@@ -283,9 +284,17 @@ void spawn_sink_wind_feedback(void)
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
     int n_particles_split = 0, MPI_n_particles_split;
     const size_t original_active_count = ActiveParticleList.size();
-    for (size_t active_index = 0; active_index < original_active_count; ++active_index)
+    int *gpu_spawn_candidates = nullptr;
+    int n_gpu_spawn_candidates = 0;
+    const bool use_gpu_spawn_cands =
+        (original_active_count >= 4096 && gizmo_particle_storage_is_device_resident() &&
+         gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
+                                           &gpu_spawn_candidates, &n_gpu_spawn_candidates));
+    const int *scan_list = use_gpu_spawn_cands ? gpu_spawn_candidates : ActiveParticleList.data();
+    const size_t scan_count = use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : original_active_count;
+    for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
-        const int i = ActiveParticleList[active_index];
+        const int i = scan_list[active_index];
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
         if(P[i].Type == 4) {ptype_can_spawn = 1;}
@@ -374,6 +383,7 @@ void spawn_sink_wind_feedback(void)
             }
         }
     }
+    if(gpu_spawn_candidates) {free(gpu_spawn_candidates); gpu_spawn_candidates = nullptr;}
     MPI_Allreduce(&n_particles_split, &MPI_n_particles_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(MPI_n_particles_split>0) {
 #ifdef MAINTAIN_TREE_IN_REARRANGE

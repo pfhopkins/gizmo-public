@@ -246,11 +246,7 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
     !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
-    !defined(EOS_ELASTIC) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
-    !defined(EOS_TILLOTSON) && \
-    !defined(EOS_ANEOS) && \
-    !defined(EOS_HELMHOLTZ) && \
     !defined(CHIMES) && \
     !defined(CHIMES_TURB_DIFF_IONS) && \
     !defined(SHEARING_BOX) && \
@@ -293,6 +289,36 @@ struct corridor_import_payload {
     decltype(gas_cell_data::FaceClosureError) FaceClosureError;
 #endif
     decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    decltype(gas_cell_data::CompositionType) CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    decltype(gas_cell_data::Ye) Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    decltype(gas_cell_data::Abar) Abar;
+#endif
+#ifdef EOS_ANEOS
+    decltype(gas_cell_data::PhaseID) PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    decltype(gas_cell_data::Temperature) Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    decltype(gas_cell_data::Elastic_Stress_Tensor_Pred) Elastic_Stress_Tensor_Pred;
+    decltype(gas_cell_data::RecentYieldMemory) RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    decltype(gas_cell_data::StrengthFractionPred) StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    decltype(gas_cell_data::Damage) Damage;
+    decltype(gas_cell_data::Distention) Distention;
+    decltype(gas_cell_data::ActiveCracks) ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    decltype(gas_cell_data::TensileFlawsPerMass) TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     decltype(gas_cell_data::Mass) CellMass;
 #endif
@@ -424,6 +450,34 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.FaceClosureError = c.FaceClosureError;
 #endif
     dst.InternalEnergyPred = c.InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    dst.CompositionType = c.CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    dst.Ye = c.Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    dst.Abar = c.Abar;
+#endif
+#ifdef EOS_ANEOS
+    dst.PhaseID = c.PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    dst.Temperature = c.Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    dst.Elastic_Stress_Tensor_Pred = c.Elastic_Stress_Tensor_Pred;
+    dst.RecentYieldMemory = c.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    dst.StrengthFractionPred = c.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    dst.Damage = c.Damage; dst.Distention = c.Distention; dst.ActiveCracks = c.ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    dst.TensileFlawsPerMass = c.TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     dst.CellMass = c.Mass;
 #endif
@@ -558,6 +612,34 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.FaceClosureError = src.FaceClosureError;
 #endif
     c.InternalEnergyPred = src.InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    c.CompositionType = src.CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    c.Ye = src.Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    c.Abar = src.Abar;
+#endif
+#ifdef EOS_ANEOS
+    c.PhaseID = src.PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    c.Temperature = src.Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    c.Elastic_Stress_Tensor_Pred = src.Elastic_Stress_Tensor_Pred;
+    c.RecentYieldMemory = src.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    c.StrengthFractionPred = src.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    c.Damage = src.Damage; c.Distention = src.Distention; c.ActiveCracks = src.ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    c.TensileFlawsPerMass = src.TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     c.Mass = src.CellMass;
 #endif

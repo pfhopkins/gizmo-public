@@ -14,6 +14,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../sidm/dm_fluid_functions.h"   /* EOS-only; cooling chain lives in dm_cooling_functions.h, owned by cooling.cc */
 #include "../mesh/kernel.h"
 
@@ -407,8 +408,62 @@ void eos_limits_record_host(int composition_type, int counter, int energy_index,
 void eos_limits_count_cell_updates(void)
 {
     if(!EosLimitsHost) {return;}
+    const int n_active = (int)ActiveParticleList.size();
     unsigned long long n_by_slot[EOS_LIMIT_SLOTS] = {0};
-    for(int k = 0; k < (int)ActiveParticleList.size(); k++) {int i = ActiveParticleList[k]; if(P[i].Type == 0 && P[i].Mass > 0) {n_by_slot[eos_limit_slot_of(CellP[i].CompositionType)]++;}}
+    if(gizmo_particle_storage_is_device_resident() && gizmo_gpu_is_host_backend() == 0 && n_active >= 4096) {
+        int *d_act = (int *)gizmo_gpu_alloc_device((size_t)n_active * sizeof(int), "eos_limit_active");
+        unsigned long long *d_counts = (unsigned long long *)gizmo_gpu_alloc_device((size_t)EOS_LIMIT_SLOTS * sizeof(unsigned long long), "eos_limit_counts");
+        if(d_act && d_counts) {
+            try {
+                Kokkos::DefaultExecutionSpace exec;
+                using DInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using DCount = Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using HInt = Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                DInt act(d_act, (size_t)n_active); DCount counts(d_counts, (size_t)EOS_LIMIT_SLOTS);
+                Kokkos::deep_copy(exec, act, HInt(ActiveParticleList.data(), (size_t)n_active));
+                Kokkos::deep_copy(exec, counts, 0ULL);
+                struct particle_data *kp = P; struct gas_cell_data *kc = CellP;
+                const int ntot = NumPart; const int ngas = All.MaxPartGas;
+                const int n_teams = DMIN((n_active + 255) / 256, 256);
+                Kokkos::TeamPolicy<> policy(exec, n_teams, Kokkos::AUTO);
+                policy.set_scratch_size(0, Kokkos::PerTeam((size_t)EOS_LIMIT_SLOTS * sizeof(unsigned long long)));
+                Kokkos::parallel_for("eos_limit_cell_updates", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    Kokkos::View<unsigned long long *, Kokkos::DefaultExecutionSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> local(team.team_scratch(0), EOS_LIMIT_SLOTS);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, EOS_LIMIT_SLOTS), [&](const int s) { local(s) = 0; });
+                    team.team_barrier();
+                    const int league_rank = team.league_rank();
+                    const int league_size = team.league_size();
+                    const int k_beg = (int)(((long long)n_active * league_rank) / league_size);
+                    const int k_end = (int)(((long long)n_active * (league_rank + 1)) / league_size);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k_beg, k_end), [&](const int k) {
+                        const int i = act(k);
+                        if(i >= 0 && i < ntot && i < ngas && kp[i].Type == 0 && kp[i].Mass > 0) {
+                            Kokkos::atomic_inc(&local(eos_limit_slot_of(kc[i].CompositionType)));
+                        }
+                    });
+                    team.team_barrier();
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, EOS_LIMIT_SLOTS), [&](const int s) {
+                        if(local(s) > 0) { Kokkos::atomic_add(&counts(s), local(s)); }
+                    });
+                });
+                exec.fence("eos_limit_cell_updates_fence");
+                Kokkos::View<unsigned long long *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> host_counts(n_by_slot, EOS_LIMIT_SLOTS);
+                Kokkos::deep_copy(host_counts, counts);
+                gizmo_gpu_free_device(d_act); gizmo_gpu_free_device(d_counts);
+                for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {EosLimitsHost->slot[s].count[EOS_LIMIT_CELL_UPDATES] += n_by_slot[s];}
+                return;
+            } catch(...) {}
+        }
+        if(d_act) {gizmo_gpu_free_device(d_act);} if(d_counts) {gizmo_gpu_free_device(d_counts);}
+    }
+#pragma omp parallel if(n_active >= 2048)
+    {
+        unsigned long long local_slot[EOS_LIMIT_SLOTS] = {0};
+#pragma omp for
+        for(int k = 0; k < n_active; k++) {int i = ActiveParticleList[k]; if(P[i].Type == 0 && P[i].Mass > 0) {local_slot[eos_limit_slot_of(CellP[i].CompositionType)]++;}}
+#pragma omp critical(eos_limits_cell_updates)
+        for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {n_by_slot[s] += local_slot[s];}
+    }
     for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {EosLimitsHost->slot[s].count[EOS_LIMIT_CELL_UPDATES] += n_by_slot[s];}
 }
 

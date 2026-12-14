@@ -24,6 +24,8 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
+#include "../mesh/kernel.h"
+
 /* Requires the caller to have already included mesh/kernel.h (provides
  * kernel_main) and declarations/allvars.h (provides All.DesNumNgb).
  * NOT included here because hydro_functions.h has already included it via its

@@ -51,7 +51,8 @@ void gravity_last_ninter_free(void);
 void gravity_last_ninter_prepare(int nslots);
 void gravity_last_ninter_record(int target, int n_interactions);
 unsigned int gravity_last_ninter_get(int target);
-void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start);
+void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start,
+                                           double *gravwork_delta_sum_out = nullptr);
 int  gravity_walk_should_override_host_to_gpu(const int *idx, int n_active);
 /* Release idle HBM leaf-pack cache under device memory pressure (called by gizmo_device_has_room). */
 int  gpu_gravtree_hbm_trim_if_idle(void);

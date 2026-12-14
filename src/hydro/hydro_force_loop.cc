@@ -512,8 +512,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * GPU-resident active pipeline for HydroForceSpec (writeback, preloop, final)
  * plus corridor active-gas counting. Excludes host-only physics modules cleanly.
  * ========================================================================== */
-#if !defined(EOS_ELASTIC) \
-    && !defined(CHIMES_TURB_DIFF_IONS) \
+#if !defined(CHIMES_TURB_DIFF_IONS) \
     && !defined(GALSF_ISMDUSTCHEM_MODEL) \
     && !defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
     && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
@@ -547,7 +546,13 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *kp = P_canon;
     struct gas_cell_data *kc = CellP_canon;
+#ifdef EOS_ELASTIC
+    const double cf_atime3 = All.cf_atime * All.cf_atime * All.cf_atime;
+    int invalid_face_sum_count = 0;
+    Kokkos::parallel_reduce("hf_dev_wb", Kokkos::RangePolicy<>(0, chunk_count), KOKKOS_LAMBDA(const int kk, int &l_invalid) {
+#else
     Kokkos::parallel_for("hf_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+#endif
         const int i = d_active_chunk[kk];
         const struct hydro_data_out &out = d_accums[kk];
 
@@ -630,6 +635,20 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
         if(kc[i].MaxKineticEnergyNgb < out.MaxKineticEnergyNgb) { kc[i].MaxKineticEnergyNgb = out.MaxKineticEnergyNgb; }
 #endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+        if(out.ElasticImpedanceNeighbour) { kc[i].ElasticImpedanceNeighbour = 1; }
+#endif
+#ifdef EOS_ELASTIC
+        {
+            const double face_signal_sum = out.ElasticFaceSignalSum;
+            if(!(face_signal_sum >= 0) || !isfinite(face_signal_sum)) {
+                l_invalid = 1;
+                kc[i].ElasticFiniteVolumeTimestep = 0;
+            } else {
+                kc[i].ElasticFiniteVolumeTimestep = (face_signal_sum > 0) ? (kp[i].Mass / kc[i].Density * cf_atime3 / face_signal_sum) : 0;
+            }
+        }
+#endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] += out.Dyield[k]; }
 #endif
@@ -677,7 +696,15 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #endif
         }
 #endif
+#ifdef EOS_ELASTIC
+    }, invalid_face_sum_count);
+    if(invalid_face_sum_count != 0) {
+        PRINT_WARNING("invalid face signal-speed sum in hf_dev_wb for the finite-volume step limit");
+        endrun(1158);
+    }
+#else
     });
+#endif
 #else
     (void)d_active_chunk; (void)chunk_count; (void)d_accums; (void)P_canon; (void)CellP_canon;
 #endif
@@ -739,6 +766,9 @@ int hydro_force_preloop_gpu(void)
         kc[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].DtMass = 0; kc[i].dMass = 0; kc[i].GravWorkTerm = {};
+#endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+        kc[i].ElasticImpedanceNeighbour = 0;
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] = 0; }
@@ -1222,7 +1252,8 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
 int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    const bool piggyback_home = (rb == sizeof(int) + sizeof(struct corridor_import_payload));
+    if((rb != sizeof(struct corridor_import_payload) && !piggyback_home)
        || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
@@ -1232,15 +1263,22 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
     const struct gas_cell_data *C_d = CellP;
     const int ngas = N_gas;
     const int ntot = NumPart;
-    auto *dst_arr = reinterpret_cast<struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_pack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
-                if(s < 0 || s >= ntot) { memset(&dst_arr[k], 0, sizeof(dst_arr[k])); return; }
                 struct corridor_import_payload rec;
-                corridor_import_pack_one(P_d, C_d, ngas, s, rec);
-                memcpy(&dst_arr[k], &rec, sizeof(rec));
+                char *dst = d_buf + (size_t)k * rb;
+                if(piggyback_home) {
+                    memcpy(dst, &s, sizeof(int));
+                    if(s < 0 || s >= ntot) { memset(dst + sizeof(int), 0, sizeof(rec)); return; }
+                    corridor_import_pack_one(P_d, C_d, ngas, s, rec);
+                    memcpy(dst + sizeof(int), &rec, sizeof(rec));
+                } else {
+                    if(s < 0 || s >= ntot) { memset(dst, 0, sizeof(rec)); return; }
+                    corridor_import_pack_one(P_d, C_d, ngas, s, rec);
+                    memcpy(dst, &rec, sizeof(rec));
+                }
             });
         Kokkos::fence("corridor_import_pack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_pack_dev", n, 0)) { return -1; }
@@ -1261,7 +1299,8 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
 int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                   const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    const bool piggyback_home = (rb == sizeof(int) + sizeof(struct corridor_import_payload));
+    if((rb != sizeof(struct corridor_import_payload) && !piggyback_home)
        || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
@@ -1274,13 +1313,15 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
      * so destination slots live in [NumPart_before_ghost, All.MaxPart) (already capacity-checked). */
     const int max_p = All.MaxPart;
     const int max_c = All.MaxPartGas;
-    const auto *src_arr = reinterpret_cast<const struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_unpack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
                 if(s < 0 || s >= max_p) { return; }
-                corridor_import_unpack_one(P_d, C_d, max_c, s, src_arr[k]);
+                struct corridor_import_payload rec;
+                const char *src = d_buf + (size_t)k * rb;
+                memcpy(&rec, src + (piggyback_home ? sizeof(int) : 0), sizeof(rec));
+                corridor_import_unpack_one(P_d, C_d, max_c, s, rec);
             });
         Kokkos::fence("corridor_import_unpack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_unpack_dev", n, 0)) { return -1; }
@@ -1337,7 +1378,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
  * particle+cell refresh. */
 #if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
     && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
-    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
+    && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
     && !defined(KERNEL_CRK_FACES) \
     && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
@@ -1347,6 +1388,18 @@ struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
     MyFloat MaxSignalVel;
     int     wakeup;
+#ifdef EOS_ELASTIC
+    decltype(CellP[0].Elastic_Stress_Tensor_Pred) Elastic_Stress_Tensor_Pred;
+    decltype(CellP[0].RecentYieldMemory) RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    decltype(CellP[0].StrengthFractionPred) StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    decltype(CellP[0].Damage) Damage;
+    decltype(CellP[0].Distention) Distention;
+    decltype(CellP[0].ActiveCracks) ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     MyDouble CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
@@ -1429,6 +1482,16 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
         p.Gradients    = C_d[index].Gradients;
         p.MaxSignalVel = C_d[index].MaxSignalVel;
         p.wakeup       = P_d[index].wakeup;
+#ifdef EOS_ELASTIC
+        p.Elastic_Stress_Tensor_Pred = C_d[index].Elastic_Stress_Tensor_Pred;
+        p.RecentYieldMemory = C_d[index].RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+        p.StrengthFractionPred = C_d[index].StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+        p.Damage = C_d[index].Damage; p.Distention = C_d[index].Distention; p.ActiveCracks = C_d[index].ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
         p.CBE_MaxSignalVel = C_d[index].CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
@@ -1512,6 +1575,16 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
     C_d[index].Gradients    = p.Gradients;
     C_d[index].MaxSignalVel = p.MaxSignalVel;
     P_d[index].wakeup       = p.wakeup;
+#ifdef EOS_ELASTIC
+    C_d[index].Elastic_Stress_Tensor_Pred = p.Elastic_Stress_Tensor_Pred;
+    C_d[index].RecentYieldMemory = p.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    C_d[index].StrengthFractionPred = p.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    C_d[index].Damage = p.Damage; C_d[index].Distention = p.Distention; C_d[index].ActiveCracks = p.ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     C_d[index].CBE_MaxSignalVel = p.CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS

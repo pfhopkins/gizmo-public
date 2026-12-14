@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,7 +113,7 @@ int subfind_process_group_serial(int gr, int Offs)
 
       /* note: returned neighbours are already sorted by distance */
 
-      for(k = 0, ndiff = 0, ngbs = 0; k < All.DesLinkNgb && ngbs < MAX_NGB_CHECK && ndiff < 2; k++)
+      for(k = 0, ndiff = 0, ngbs = 0; k < std::min(All.DesLinkNgb, N) && ngbs < MAX_NGB_CHECK && ndiff < 2; k++)
 	{
 	  ngb_index = R2list[k].index;
 
@@ -438,7 +439,12 @@ int subfind_unbind(struct unbind_data *ud, int len, int *len_non_gas)
 
       if(phaseflag == 0)	/* redo it for all the particles */
 	{
-	  for(i = 0, minindex = -1, minpot = 1.0e30; i < len; i++)
+	  minindex = -1;
+	  minpot = 1.0e30;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32) private(p, pot) if(len >= 64)
+#endif
+	  for(i = 0; i < len; i++)
 	    {
             p = ud[i].index;
             pot = subfind_loctree_treeevaluate_potential(p);
@@ -448,7 +454,10 @@ int subfind_unbind(struct unbind_data *ud, int len, int *len_non_gas)
             P[p].u.DM_Potential *= All.G / atime;
 
             if(All.TotN_gas > 0 && (FOF_PRIMARY_LINK_TYPES & 1) == 0 && (FOF_SECONDARY_LINK_TYPES & 1) == 0 && All.OmegaBaryon > 0) {P[p].u.DM_Potential *= All.OmegaMatter / (All.OmegaMatter - All.OmegaBaryon);}
-
+	    }
+	  for(i = 0; i < len; i++)
+	    {
+            p = ud[i].index;
             if(P[p].u.DM_Potential < minpot || minindex == -1)
             {
                 minpot = P[p].u.DM_Potential;
@@ -461,6 +470,9 @@ int subfind_unbind(struct unbind_data *ud, int len, int *len_non_gas)
       else
 	{
 	  /* we only repeat for those close to the unbinding threshold */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32) private(p, pot) if(len >= 64)
+#endif
 	  for(i = 0; i < len; i++)
 	    {
 	      p = ud[i].index;

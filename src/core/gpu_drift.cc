@@ -1066,6 +1066,52 @@ int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **si
 #endif
 }
 
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
+int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out)
+{
+    if(cands_out) {*cands_out = NULL;} if(n_cands_out) {*n_cands_out = 0;}
+#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+    (void)active_list; (void)n_active; return 0;
+#else
+    if(!active_list || n_active <= 0 || !cands_out || !n_cands_out || !P || !gizmo_particle_storage_is_device_resident() ||
+       !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_active)) {return 0;}
+    int *d_in = (int *)gizmo_gpu_alloc_device((size_t)n_active*sizeof(int), "spawn_filt_in");
+    int *d_out = d_in ? (int *)gizmo_gpu_alloc_device((size_t)n_active*sizeof(int), "spawn_filt_out") : NULL;
+    unsigned char *d_flags = d_out ? (unsigned char *)gizmo_gpu_alloc_device((size_t)n_active, "spawn_filt_flags") : NULL;
+    int *d_count = d_flags ? (int *)gizmo_gpu_alloc_device(sizeof(int), "spawn_filt_count") : NULL;
+    if(!d_count) {gizmo_gpu_free_device(d_flags); gizmo_gpu_free_device(d_out); gizmo_gpu_free_device(d_in); return 0;}
+    const Kokkos::DefaultExecutionSpace exec; const struct particle_data *kp = P; int *h_out = NULL, h_count = 0; bool ok = false;
+    try {
+        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, n_active),
+                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n_active));
+        Kokkos::parallel_for("gpu_spawn_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_active), KOKKOS_LAMBDA(const int k) {
+            const int i = d_in[k];
+            unsigned char keep = (kp[i].Type == 5) ? 1 : 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            if(kp[i].Type == 4) {keep = 1;}
+#endif
+            d_flags[k] = keep;
+        });
+        Kokkos::parallel_scan("gpu_spawn_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_active), KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+            const int f = (int)d_flags[k]; if(final_pass) {if(f) d_out[before] = d_in[k]; if(k == n_active-1) d_count[0] = before + f;} before += f;
+        });
+        Kokkos::deep_copy(exec, Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
+                          Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+        exec.fence("gpu_spawn_filter_count");
+        if(h_count >= 0 && h_count <= n_active) {
+            if(h_count > 0) {h_out = (int *)malloc((size_t)h_count*sizeof(int)); if(h_out) Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_out, h_count), Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, h_count));}
+            exec.fence("gpu_spawn_filter_d2h"); ok = (h_count == 0 || h_out) && !gizmo_gpu_check_last_error("gpu_spawn_filter", n_active, 0);
+        }
+    } catch(...) {ok = false;}
+    gizmo_gpu_free_device(d_count); gizmo_gpu_free_device(d_flags); gizmo_gpu_free_device(d_out); gizmo_gpu_free_device(d_in);
+    if(!ok) {free(h_out); return 0;} *cands_out = h_out; *n_cands_out = h_count; return 1;
+#endif
+}
+#else
+int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out)
+{(void)active_list; (void)n_active; if(cands_out) {*cands_out = NULL;} if(n_cands_out) {*n_cands_out = 0;} return 0;}
+#endif
+
 struct NearestGasMinLoc {
     double r2;
     int idx;
