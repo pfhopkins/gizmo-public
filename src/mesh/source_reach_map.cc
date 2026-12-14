@@ -141,23 +141,68 @@ const double SOURCE_REACH_MAX_GROWTH_ALLOWANCE = 2.0;
 inline void nearest_image(double &dx, double &dy, double &dz)
 {
 #if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    NEAREST_XYZ(dx, dy, dz, 1);
     double wx = dx, wy = dy, wz = dz;
-    NEAREST_XYZ(wx, wy, wz, 1);   /* moves an axis only where it is periodic and the separation exceeds half the box */
-    if(wx != dx) {dx -= boxSize_X * nearbyint(dx / boxSize_X);}
-    if(wy != dy) {dy -= boxSize_Y * nearbyint(dy / boxSize_Y);}
-    if(wz != dz) {dz -= boxSize_Z * nearbyint(dz / boxSize_Z);}
+    NEAREST_XYZ(wx, wy, wz, 1);   /* zero divisions/nearbyint inside [-1.5*L, 1.5*L]; exact for multi-box spans */
+    if(__builtin_expect(wx != dx, 0)) {dx -= boxSize_X * nearbyint(dx / boxSize_X);}
+    if(__builtin_expect(wy != dy, 0)) {dy -= boxSize_Y * nearbyint(dy / boxSize_Y);}
+    if(__builtin_expect(wz != dz, 0)) {dz -= boxSize_Z * nearbyint(dz / boxSize_Z);}
 #else
     (void) dx; (void) dy; (void) dz;
 #endif
 }
+
+/* Thread-local bounded chunk reservation over a shared atomic hard cap: reduces cross-core
+ * atomic contention by 256x while strictly preserving `total <= limit` with zero overshoot
+ * and refunding unused remainder on scope exit. */
+struct SrmAtomicBudgetPool {
+    std::atomic<long long> &used;
+    long long limit;
+    long long local_rem = 0;
+    static constexpr long long CHUNK = 256;
+    SrmAtomicBudgetPool(std::atomic<long long> &u, long long lim) : used(u), limit(lim) {}
+    inline bool take_one(void)
+    {
+        if(__builtin_expect(local_rem > 0, 1)) { local_rem--; return true; }
+        long long cur = used.load(std::memory_order_relaxed);
+        while(cur < limit) {
+            const long long avail = limit - cur;
+            const long long grab = (avail < CHUNK) ? avail : CHUNK;
+            if(used.compare_exchange_weak(cur, cur + grab, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                local_rem = grab - 1;
+                return true;
+            }
+        }
+        return false;
+    }
+    ~SrmAtomicBudgetPool()
+    {
+        if(local_rem > 0) { used.fetch_sub(local_rem, std::memory_order_relaxed); }
+    }
+};
+
+struct alignas(64) SrmLeafDestState {
+    long long dests;
+    int aborted;
+};
 inline int map_overlap(double dx, double dy, double dz, double hwx, double hwy, double hwz, double R)
 {
-    nearest_image(dx, dy, dz);
+    /* gx_extended_overlap_wrap_and_test wraps any separation in [-1.5*L, 1.5*L] via NEAREST_XYZ;
+     * only call multi-box nearest_image() when a separation exceeds one full box length. */
+#if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    if(__builtin_expect(fabs(dx) > boxSize_X || fabs(dy) > boxSize_Y || fabs(dz) > boxSize_Z, 0)) {
+        nearest_image(dx, dy, dz);
+    }
+#endif
     return gx_extended_overlap_wrap_and_test(dx, dy, dz, hwx, hwy, hwz, R);
 }
 inline void map_separation(double dx, double dy, double dz, double hwx, double *ax, double *ay, double *az)
 {
-    nearest_image(dx, dy, dz);
+#if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    if(__builtin_expect(fabs(dx) > boxSize_X || fabs(dy) > boxSize_Y || fabs(dz) > boxSize_Z, 0)) {
+        nearest_image(dx, dy, dz);
+    }
+#endif
     gx_extended_wrapped_separation(dx, dy, dz, hwx, ax, ay, az);
 }
 inline double wall_seconds(void) {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -505,7 +550,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 std::atomic<long long> chunk_hits(0);
                 int chunk_leaf_aborted = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#pragma omp parallel reduction(|:failed)
+#endif
+                {
+                SrmAtomicBudgetPool hit_pool(chunk_hits, SRM_BUILD_MAX_DESTS_PER_LEAF);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
 #endif
                 for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
                     if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED) ||
@@ -525,13 +575,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                         if(eval_leaf_octants_against_remote(ld, wi, acc.lo, acc.hi, acc.rr)) {
                             /* Each wi_idx in chunk_work has a unique u_leaf, so exceeding the leaf limit
                              * within one chunk guarantees merged.size() > SRM_BUILD_MAX_DESTS_PER_LEAF. */
-                            if(chunk_hits.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_BUILD_MAX_DESTS_PER_LEAF) {
+                            if(!hit_pool.take_one()) {
                                 __atomic_store_n(&chunk_leaf_aborted, 1, __ATOMIC_RELAXED);
                                 continue;
                             }
                             cout.push_back(acc);
                         }
                     } catch(...) {failed = 1;}
+                }
                 }
                 if(failed) {break;}
                 if(chunk_leaf_aborted) {leaf_aborted = 1; break;}
@@ -610,7 +661,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         /* Gather members into 8 octants per leaf and collect candidate remote leaves. */
         std::atomic<long long> batch_candidates(0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) reduction(|:failed, behind)
+#pragma omp parallel reduction(|:failed, behind)
+#endif
+        {
+        SrmAtomicBudgetPool cand_pool(batch_candidates, SRM_MAX_BATCH_WORK);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic)
 #endif
         for(int b = 0; b < nb; b++) {
             if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
@@ -700,7 +756,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
-                    if(batch_candidates.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_BATCH_WORK) {
+                    if(!cand_pool.take_one()) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
                     SourceReachWorkItem wi;
@@ -713,18 +769,17 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 });
             } catch(...) {failed = 1;}
         }
+        }
 
         if(failed || behind || __atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {break;}
 
         /* Flatten and evaluate candidate (leaf, remote_leaf) pairs in bounded chunks so flattening
          * does not duplicate the entire batch's candidate staging in memory. */
         std::vector<size_t> batch_first(per_thread.size(), 0);
-        std::vector<long long> leaf_dests;
-        std::vector<int> leaf_aborted;
+        std::vector<SrmLeafDestState> leaf_state;
         try {
             for(size_t tid = 0; tid < per_thread.size(); tid++) {batch_first[tid] = per_thread[tid].size();}
-            leaf_dests.assign((size_t) nb, 0);
-            leaf_aborted.assign((size_t) nb, 0);
+            leaf_state.assign((size_t) nb, SrmLeafDestState{0, 0});
         } catch(...) {
             failed = 1;
             break;
@@ -757,7 +812,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             const long long n_work = (long long) batch_work.size();
             if(n_work == 0) {continue;}
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#pragma omp parallel reduction(|:failed)
+#endif
+            {
+            SrmAtomicBudgetPool entry_pool(n_entries, SRM_MAX_ENTRIES_PER_RANK);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
 #endif
             for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
                 if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
@@ -771,29 +831,31 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     std::vector<SourceReachEntry> &out = per_thread[0];
 #endif
                     const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
-                    if(__atomic_load_n(&leaf_aborted[(size_t) wi.batch_leaf], __ATOMIC_RELAXED)) {continue;}
+                    SrmLeafDestState &ls = leaf_state[(size_t) wi.batch_leaf];
+                    if(__atomic_load_n(&ls.aborted, __ATOMIC_RELAXED)) {continue;}
                     const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
                     double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
                     double rr[6] = {-1, -1, -1, -1, -1, -1};
                     if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
-                    const long long nd = __atomic_add_fetch(&leaf_dests[(size_t) wi.batch_leaf], 1LL, __ATOMIC_RELAXED);
+                    const long long nd = __atomic_add_fetch(&ls.dests, 1LL, __ATOMIC_RELAXED);
                     if(nd > SRM_BUILD_MAX_DESTS_PER_LEAF) {
-                        __atomic_store_n(&leaf_aborted[(size_t) wi.batch_leaf], 1, __ATOMIC_RELAXED);
+                        __atomic_store_n(&ls.aborted, 1, __ATOMIC_RELAXED);
                         __atomic_store_n(&any_leaf_aborted, 1, __ATOMIC_RELAXED);
                         continue;
                     }
-                    if(n_entries.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_ENTRIES_PER_RANK) {
+                    if(!entry_pool.take_one()) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
                         continue;
                     }
                     out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
                 } catch(...) {failed = 1;}
             }
+            }
         }
         std::vector<std::vector<SourceReachWorkItem>>().swap(leaf_work);
         if(!failed && !behind && any_leaf_aborted) {
             for(int b = 0; b < nb; b++) {
-                if(leaf_aborted[(size_t) b]) {aborted[(size_t) (s_start + b)] = 1;}
+                if(leaf_state[(size_t) b].aborted) {aborted[(size_t) (s_start + b)] = 1;}
             }
             long long removed = 0;
             for(size_t tid = 0; tid < per_thread.size(); tid++) {

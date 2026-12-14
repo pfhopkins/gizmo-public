@@ -761,6 +761,7 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
 extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
+extern "C" int gizmo_particle_storage_is_device_resident(void);      /* 1 when particle storage is confirmed device-HBM resident (Frontier HBM, GB200 HBM3e, discrete GPU), 0 on system memory or CPU builds */
 extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
 extern "C" void gpu_particles_arena_prefetch_to_device(void);
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
@@ -862,6 +863,10 @@ int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
 int gpu_kicks_run(const int *active_list, int n_active, int mode);
+int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
+int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
+int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
 int gpu_pm_kick_run(int n_part, double dt_gravkick);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
@@ -1066,8 +1071,13 @@ int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key ran
 int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
 struct TimestepBinEntry {integertime ti; int bin; int flags;};
+struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; double sfr;};
 bool gpu_timestep_assignment_takes(long count);
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement);
+bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0);
+bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
+                                 TimestepChangeEvent **events_out, int *n_events_out,
+                                 int *flags_out);
+bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out);
 /* Compact inputs for host hmax updates on a lazily drifted tree. */
 struct GpuHmaxParticle {
     double radius, scalar_radius, growth;

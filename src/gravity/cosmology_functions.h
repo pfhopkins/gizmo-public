@@ -31,7 +31,7 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
-#if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+#if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) || defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
 
 /* Hubble rate H(a) in code units */
 KOKKOS_INLINE_FUNCTION double hubble_function_core(double a)

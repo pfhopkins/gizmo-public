@@ -1216,13 +1216,15 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
     && !defined(DM_SIDM) && !defined(EOS_ELASTIC) && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
     && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
     && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
-    && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !(SINGLE_STAR_TIMESTEPPING > 0) \
-    && (!defined(TURB_DRIVING) || defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE))
+    && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_TIMESTEP_DEVICE_SUPPORTED
 #endif
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || (defined(GALSF) && defined(RADTRANSFER))
 #define GIZMO_TIMESTEP_STELLAR_AGE
+#endif
+#if defined(GALSF) && !defined(GR_TABULATED_COSMOLOGY) && !defined(GR_TABULATED_COSMOLOGY_H) && !defined(GR_TABULATED_COSMOLOGY_G)
+#define GIZMO_TIMESTEP_STELLAR_AGE_DEVICE
 #endif
 
 #endif /* GIZMO_TIMESTEP_FUNCTIONS_H */
@@ -1233,6 +1235,9 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 #include "../mesh/kernel.h"
 #include "../gravity/ags_functions.h"
 #include "predict_functions.h"
+#ifdef GIZMO_TIMESTEP_STELLAR_AGE_DEVICE
+#include "../galaxy_sf/stellar_evolution_functions.h"
+#endif
 template<class ActiveBins>
 static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
                                                                     integertime ti_current,
@@ -1473,8 +1478,10 @@ static KOKKOS_INLINE_FUNCTION double timestep_radiation_transport(int p, double 
 #endif
 
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
-                                      double dt_displacement, particle_data *pp, gas_cell_data *cell)
+                                      double dt_displacement, double dt_turb_driving,
+                                      particle_data *pp, gas_cell_data *cell)
 {
+    (void) dt_turb_driving;
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -2174,8 +2181,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
                 /* gas cannot step larger than major updates to turbulent driving routine */
-                double dt_turb_driving = 1.9 * st_return_dt_between_updates();
-                if (dt > dt_turb_driving) {dt = dt_turb_driving;}
+                if (dt_turb_driving > 0 && dt > dt_turb_driving) {dt = dt_turb_driving;}
 #endif
 
 
@@ -2272,10 +2278,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
 
     // add a 'stellar evolution timescale' criterion to the timestep, to prevent too-large jumps in feedback //
-#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) && defined(GIZMO_TIMESTEP_STELLAR_AGE)
+#if defined(GIZMO_TIMESTEP_STELLAR_AGE) && (defined(GIZMO_TIMESTEP_ASSIGN_HOST) || defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE))
     if(is_galsf_stellar_candidate_type(pp[p].Type, All.ComovingIntegrationOn) && (pp[p].Mass>0))
     {
+#ifdef GIZMO_TIMESTEP_STELLAR_AGE_DEVICE
+        double star_age = evaluate_stellar_age_Gyr_core(p, pp);
+#else
         double star_age = evaluate_stellar_age_Gyr(p);
+#endif
         double dt_stellar_evol;
         dt_stellar_evol = DMAX(2.0e-4, star_age/250.); // restrict to small steps for young stars //
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)

@@ -101,6 +101,8 @@ double evaluate_sink_jet_efficiency(double mdot, double mass);
 /* sinks.c */
 void sink_final_operations(void);
 int sink_isactive(int i);
+bool sink_build_active_list(bool (*is_active)(int), int **list_out,
+                            int *num_local_active_out, const char *malloc_label);
 
 /* sink_environment.c */
 void sink_environment_loop(void);

@@ -242,9 +242,7 @@ struct DdExtent
 
 int gpu_domain_device_storage_active(void)
 {
-    return (!gizmo_gpu_default_space_is_host()
-            && gizmo_particle_storage_device_reads_in_place()
-            && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
+    return gizmo_particle_storage_is_device_resident() ? 1 : 0;
 }
 
 

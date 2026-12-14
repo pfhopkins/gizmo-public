@@ -655,9 +655,21 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
             double pos_arr[3] = {(double)args.P[i].Pos[0],
                                   (double)args.P[i].Pos[1],
                                   (double)args.P[i].Pos[2]};
-            mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                       cands, jscale);
+            if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                if(gizmo_particle_storage_is_device_resident()) {
+                    mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                   cands, jscale);
+                } else {
+                    mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+                }
+            } else {
+                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                           cands, jscale);
+            }
         }
         return;
     }
@@ -671,9 +683,21 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         double pos_arr[3] = {(double)args.P[i].Pos[0],
                               (double)args.P[i].Pos[1],
                               (double)args.P[i].Pos[2]};
-        mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                    cands, jscale);
+        if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+            if(gizmo_particle_storage_is_device_resident()) {
+                mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+            } else {
+                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                           cands, jscale);
+            }
+        } else {
+            mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                       cands, jscale);
+        }
     }
 }
 
@@ -733,14 +757,40 @@ static void collect_candidates_for_remote_queries(
             if(cands.capacity() == 0) cands.reserve(64);
             double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
             if(peer_nnodes[k] > 0) {
-                mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
-                                             Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                             &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
-                                             peer_nnodes[k], cands, jscale);
+                if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                    if(gizmo_particle_storage_is_device_resident()) {
+                        mode_b_walk_from_start_nodes_raw(pos_arr, h_q, neighbor_type_mask,
+                                                         Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                         &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                         peer_nnodes[k], cands, jscale);
+                    } else {
+                        mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
+                                                     Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                     &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                     peer_nnodes[k], cands, jscale);
+                    }
+                } else {
+                    mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
+                                                 Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                 &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                 peer_nnodes[k], cands, jscale);
+                }
             } else {
-                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                            cands, jscale);
+                if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                    if(gizmo_particle_storage_is_device_resident()) {
+                        mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                       cands, jscale);
+                    } else {
+                        mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                   cands, jscale);
+                    }
+                } else {
+                    mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+                }
             }
         }
         return;
@@ -794,9 +844,109 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
         if(per_active_cands[aa].empty()) continue;
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
+    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+        if(gizmo_particle_storage_is_device_resident()) {
+            size_t total_raw = 0;
+            std::vector<int> raw_off(n_queries + 1, 0), raw;
+            for(size_t aa = 0; aa < n_queries; aa++) {
+                total_raw += per_active_cands[aa].size();
+                if(total_raw > (size_t)INT_MAX) break;
+                raw_off[aa + 1] = (int)total_raw;
+            }
+            if(total_raw == (size_t)raw_off.back() && total_raw >= 4096) {
+                raw.reserve(total_raw);
+                for(const auto& row : per_active_cands) raw.insert(raw.end(), row.begin(), row.end());
+                std::vector<ModeBDeviceQuery> q(n_queries);
+                for(size_t aa = 0; aa < n_queries; aa++) {
+                    q[aa].pos[0] = queries[4 * aa + 0]; q[aa].pos[1] = queries[4 * aa + 1];
+                    q[aa].pos[2] = queries[4 * aa + 2]; q[aa].h_search = queries[4 * aa + 3];
+                }
+                std::vector<int> filtered_off, filtered;
+                if(mode_b_gpu_filter_drift_filter(q.data(), (int)n_queries, raw_off.data(), raw.data(),
+                                                  total_raw, neighbor_type_mask, Spec::search_mode,
+                                                  nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
+                                                  filtered_off, filtered)) {
+                    for(size_t aa = 0; aa < n_queries; aa++) {
+                        per_active_cands[aa].assign(filtered.begin() + filtered_off[aa],
+                                                   filtered.begin() + filtered_off[aa + 1]);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     mode_b_drift_and_filter_candidates_batch(queries.data(), n_queries, neighbor_type_mask,
                                              Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
                                              per_active_cands);
+}
+
+/* Flat-scratch Mode-B pair evaluator.  Unlike the generic Mode-A reduction,
+ * this keeps one AccumData per lane in device global memory: no Kokkos team
+ * scratch is allocated, so large sink/hydro accumulators cannot overflow the
+ * shared-memory budget or spill a shared reduction object into LOCAL. */
+template <typename Spec, typename DeviceCtx>
+static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
+                                         const typename Spec::ActiveData *actives,
+                                         int N, const std::vector<int>& offsets,
+                                         const std::vector<int>& cands,
+                                         typename Spec::AccumData *accums,
+                                         const typename Spec::CallScalars& cs)
+{
+    using ActiveData = typename Spec::ActiveData;
+    using AccumData = typename Spec::AccumData;
+    using NeighborData = typename Spec::NeighborData;
+    using ScatterData = typename Spec::ScatterData;
+    if(!gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host() ||
+       N <= 0 || offsets.size() != (size_t)N + 1 || offsets.back() < 4096 ||
+       !gizmo_device_has_room((size_t)N * 32u * sizeof(AccumData) +
+                              (size_t)N * sizeof(ActiveData) + (size_t)offsets.size() * sizeof(int) +
+                              (size_t)cands.size() * sizeof(int), 0.5)) return false;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
+        using HActive = Kokkos::View<const ActiveData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using HInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        Kokkos::View<ActiveData*, Dev> d_active("modeb_pair_active", (size_t)N);
+        Kokkos::View<int*, Dev> d_off("modeb_pair_off", offsets.size());
+        Kokkos::View<int*, Dev> d_cands("modeb_pair_cands", cands.size());
+        Kokkos::View<AccumData*, Dev> d_out("modeb_pair_out", (size_t)N);
+        Kokkos::View<AccumData*, Dev> d_scratch("modeb_pair_flat_scratch", (size_t)N * 32u);
+        Kokkos::deep_copy(d_active, HActive(actives, (size_t)N));
+        Kokkos::deep_copy(d_off, HInt(offsets.data(), offsets.size()));
+        if(!cands.empty()) Kokkos::deep_copy(d_cands, HInt(cands.data(), cands.size()));
+        DeviceCtx dctx = ctx;
+        dctx.host_only = 0;
+        const struct GxMotionTargetSet targets = gx_motion_target_view();
+        Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace> policy(Kokkos::DefaultExecutionSpace(), N, 32);
+        Kokkos::parallel_for("modeb_pair_flat_team", policy,
+            KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>::member_type& team) {
+                const int aa = team.league_rank();
+                const int lane = team.team_rank();
+                AccumData &local = d_scratch((size_t)aa * 32u + (size_t)lane);
+                Spec::zero_accum(local);
+                ActiveData a = d_active(aa);
+                (void)dctx;
+                (void)targets;
+                if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) Spec::bind_active_to_eval_context(dctx, a);
+                ScatterData scatter{};
+                const int lo = d_off(aa), hi = d_off(aa + 1);
+                for(int k = lo + lane; k < hi; k += 32) {
+                    const int j = d_cands(k);
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) gx_motion_target_mark(targets, j);
+                    IdentitySidecar id{};
+                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                    Spec::pair_kernel(a, nb, local, scatter, cs);
+                }
+                team.team_barrier();
+                if(lane == 0) {
+                    Spec::zero_accum(d_out(aa));
+                    for(int t = 0; t < 32; t++) Spec::merge_accum(d_out(aa), d_scratch((size_t)aa * 32u + (size_t)t));
+                }
+            });
+        Kokkos::deep_copy(Kokkos::View<AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(accums, (size_t)N), d_out);
+        Kokkos::fence("modeb_pair_flat_done");
+        return true;
+    } catch(...) {return false;}
 }
 
 /* Evaluates pair_kernel POST-DRIFT for a precomputed ActiveData[] paired with
@@ -820,6 +970,27 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
     using NeighborData = typename Spec::NeighborData;
     using ScatterData  = typename Spec::ScatterData;
     const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+
+    if constexpr (Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+                  nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
+                  Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
+                  !nlr_spec_writes_neighbour_motion_v<Spec> &&
+                  nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce &&
+                  nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly &&
+                  !nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+        if(gizmo_particle_storage_is_device_resident() && N > 0) {
+            std::vector<int> d_off((size_t)N + 1, 0), d_cands;
+            bool valid = true;
+            for(int aa = 0; aa < N; aa++) {
+                const auto span = get_cands(aa);
+                if(span.second < 0 || (size_t)d_off[(size_t)aa] + (size_t)span.second > (size_t)INT_MAX) {valid = false; break;}
+                d_cands.insert(d_cands.end(), span.first, span.first + span.second);
+                d_off[(size_t)aa + 1] = (int)d_cands.size();
+            }
+            if(valid && d_cands.size() >= 4096 &&
+               evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs)) return;
+        }
+    }
 
     /* Per-active evaluation. Writes ONLY accums[aa] plus call-local scratch, so
      * distinct aa are independent — the invariant the BitwiseReadonly threading
@@ -2053,9 +2224,21 @@ static void mode_b_remote_evaluate_into_buffer(
                                              (double)actives[aa].pos[2]};
                         sink.clear_all();
                         scratch.clear();
-                        mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                                Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                                &scratch, topleaf_map, sink, jscale);
+                        if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                            if(gizmo_particle_storage_is_device_resident()) {
+                                mode_b_walk_and_export_raw(pos_arr, h_q, neighbor_type_mask,
+                                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                           &scratch, topleaf_map, sink, jscale);
+                            } else {
+                                mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                        &scratch, topleaf_map, sink, jscale);
+                            }
+                        } else {
+                            mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                    &scratch, topleaf_map, sink, jscale);
+                        }
                         if(!scratch.empty()) {
                             const size_t off = lcands.size();
                             lcands.insert(lcands.end(), scratch.begin(), scratch.end());
@@ -2119,9 +2302,21 @@ static void mode_b_remote_evaluate_into_buffer(
                                          (double)actives[aa].pos[2]};
                     export_sink.clear_all();
                     scratch.clear();
-                    mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                            &scratch, topleaf_map, export_sink, jscale);
+                    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                        if(gizmo_particle_storage_is_device_resident()) {
+                            mode_b_walk_and_export_raw(pos_arr, h_q, neighbor_type_mask,
+                                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                       &scratch, topleaf_map, export_sink, jscale);
+                        } else {
+                            mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                    &scratch, topleaf_map, export_sink, jscale);
+                        }
+                    } else {
+                        mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                &scratch, topleaf_map, export_sink, jscale);
+                    }
                     if(!scratch.empty()) {
                         const size_t off = lcands.size();
                         lcands.insert(lcands.end(), scratch.begin(), scratch.end());
@@ -2188,7 +2383,42 @@ static void mode_b_remote_evaluate_into_buffer(
                         queries[(size_t)mi * 4u + 2] = (double)actives[aa].pos[2];
                         queries[(size_t)mi * 4u + 3] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
                     }
-                    if(mode_b_drift_distinct_candidates(flat_self_cands) == 0) {
+                    bool gpu_filtered_self = false;
+                    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                        if(gizmo_particle_storage_is_device_resident() && total_cands >= 4096 && total_cands <= (size_t)INT_MAX) {
+                            std::vector<int> raw_off((size_t)n_miss + 1, 0), raw;
+                            raw.reserve(total_cands);
+                            std::vector<ModeBDeviceQuery> q((size_t)n_miss);
+                            for(int mi = 0; mi < n_miss; mi++) {
+                                q[(size_t)mi].pos[0] = queries[(size_t)mi * 4u + 0];
+                                q[(size_t)mi].pos[1] = queries[(size_t)mi * 4u + 1];
+                                q[(size_t)mi].pos[2] = queries[(size_t)mi * 4u + 2];
+                                q[(size_t)mi].h_search = queries[(size_t)mi * 4u + 3];
+                                const SelfCandRef &ref = flat_self_refs[mi];
+                                if(ref.len > 0) {
+                                    const int *ptr = flat_self_cands[(size_t)ref.tid].data() + ref.off;
+                                    raw.insert(raw.end(), ptr, ptr + ref.len);
+                                }
+                                raw_off[(size_t)mi + 1] = (int)raw.size();
+                            }
+                            std::vector<int> filtered_off, filtered;
+                            if(mode_b_gpu_filter_drift_filter(q.data(), n_miss, raw_off.data(), raw.data(),
+                                                              raw.size(), neighbor_type_mask, Spec::search_mode,
+                                                              rpol, jscale, filtered_off, filtered)) {
+                                flat_self_cands.resize(1);
+                                flat_self_cands[0].swap(filtered);
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    const int off0 = filtered_off[(size_t)mi];
+                                    const int len0 = filtered_off[(size_t)mi + 1] - off0;
+                                    flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                                }
+                                gpu_filtered_self = true;
+                            }
+                        }
+                    }
+                    if(gpu_filtered_self) {
+                        /* Already filtered & drifted in HBM3e; flat_self_cands[0] holds exact accepted lists. */
+                    } else if(mode_b_drift_distinct_candidates(flat_self_cands) == 0) {
                         const int nthr = std::max(1, gizmo_host_thread_count());
                         const int chunk = (n_miss < 4 * nthr) ? 1 : gizmo_omp_particle_chunk((long long)n_miss);
                         const bool filter_omp = (n_miss >= 2) &&

@@ -153,6 +153,14 @@ struct ModeBHostTreeView {
     int ntopleaves;
 };
 
+/* Compact query description shared by the host raw walk and the GPU leaf
+ * filter.  It deliberately contains no particle pointers: the canonical P /
+ * CellP storage is acquired by the GPU TU that consumes it. */
+struct ModeBDeviceQuery {
+    double pos[3];
+    double h_search;
+};
+
 struct ModeBHostTreeMutableView {
     ModeBHostNode *nodes;
     int *nextnode;
@@ -251,6 +259,26 @@ void mode_b_walk_and_export(const double pos[3],
                             ModeBExportSink& sink,
                             double j_reach_scale = 1.0);
 
+/* Raw-leaf variant for device-resident particles.  It has the same tree and
+ * export traversal as mode_b_walk_and_export(), but every local leaf is
+ * appended (in walk order) without reading P[]/CellP[] or applying the stale
+ * particle envelope predicate. */
+void mode_b_walk_and_export_raw(const double pos[3],
+                                double h_q,
+                                unsigned int type_mask,
+                                int search_mode,
+                                mode_b_radius_policy_t radius_policy,
+                                std::vector<int>* cand_out,
+                                const ModeBTopleafMap& topleaf_map,
+                                ModeBExportSink& sink,
+                                double j_reach_scale = 1.0);
+
+void mode_b_local_neighbor_walk_raw(const double pos[3], double h_q,
+                                    unsigned int type_mask, int search_mode,
+                                    mode_b_radius_policy_t radius_policy,
+                                    std::vector<int>& out,
+                                    double j_reach_scale = 1.0);
+
 /* Split symmetric pure-export walk: when `split_prep` is valid and the query lies inside an
  * owned top-leaf cube, splits r < max(h_q, s*h_j) into a narrow ONEWAY h_q top-tree walk plus a
  * direct scan of the query's SourceReachEntry list (gated by live node bounds), falling back to
@@ -281,6 +309,31 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   int n_nodes,
                                   std::vector<int>& out,
                                   double j_reach_scale = 1.0);
+
+void mode_b_walk_from_start_nodes_raw(const double pos[3],
+                                      double h_q,
+                                      unsigned int type_mask,
+                                      int search_mode,
+                                      mode_b_radius_policy_t radius_policy,
+                                      const int *node_list,
+                                      int n_nodes,
+                                      std::vector<int>& out,
+                                      double j_reach_scale = 1.0);
+
+/* GPU leaf filtering for a raw CSR.  Returns 1 and fills host CSR on success;
+ * returns 0 without mutating the output when the device path is unavailable,
+ * too small, or cannot reserve its bounded workspace. */
+int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host,
+                                   int n_queries,
+                                   const int *raw_row_off_host,
+                                   const int *raw_leaves_host,
+                                   size_t n_raw,
+                                   unsigned int type_mask,
+                                   int search_mode,
+                                   mode_b_radius_policy_t radius_policy,
+                                   double j_reach_scale,
+                                   std::vector<int>& out_row_off,
+                                   std::vector<int>& out_cands);
 
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes

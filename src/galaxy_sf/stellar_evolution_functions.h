@@ -31,6 +31,21 @@
 
 #ifdef GALSF
 
+#if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) || defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+/* stellar age in Gyr from the tracked formation time (pure device-safe helper used by
+ * both gravity-tree source evaluation and GPU timestep assignment). */
+KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, struct particle_data *pp)
+{
+    double tform_code = pp[i].StellarAge; // formation time as tracked in-code
+#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
+    if(pp[i].Type==4) {tform_code = pp[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
+#endif
+    double age = evaluate_time_since_t_initial_in_Gyr_core(tform_code);
+    age = DMAX(age, 1.e-5); // set a floor for some routines
+    return age;
+}
+#endif
+
 #if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
 
 /* function to say whether a given particle should be treated as a "single star" or as -eligible to become- a single star (if it is gas), or
@@ -117,19 +132,6 @@ KOKKOS_INLINE_FUNCTION double calculate_relative_light_to_mass_ratio_from_imf_co
     }
 #endif
     return 1; // Chabrier or Kroupa IMF //
-}
-
-
-/* stellar age in Gyr from the tracked formation time */
-KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, struct particle_data *pp)
-{
-    double tform_code = pp[i].StellarAge; // formation time as tracked in-code
-#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
-    if(pp[i].Type==4) {tform_code = pp[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
-#endif
-    double age = evaluate_time_since_t_initial_in_Gyr_core(tform_code);
-    age = DMAX(age, 1.e-5); // set a floor for some routines
-    return age;
 }
 
 

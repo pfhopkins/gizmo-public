@@ -731,7 +731,8 @@ static void mode_b_walk_impl(const double pos[3],
                              bool stop_at_toplevel,
                              std::vector<int>* cand_out,
                              const ModeBTopleafMap* topleaf_map,
-                             ModeBExportSink* export_out)
+                             ModeBExportSink* export_out,
+                             bool raw_leaves_only = false)
 {
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
     const int num_local = ghost_get_num_local();
@@ -759,7 +760,8 @@ static void mode_b_walk_impl(const double pos[3],
              * Recorded if it may be a neighbour once drifted; the exact test
              * waits for the drift. */
             if(cand_out && no < num_local &&
-               particle_may_pass(no, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, ti_now, &drift_tables)) {
+               (raw_leaves_only || particle_may_pass(no, pos, h_q, type_mask, search_mode,
+                                                     radius_policy, j_reach_scale, ti_now, &drift_tables))) {
                 cand_out->push_back(no);
             }
             no = hv ? hv->nextnode[no] : Nextnode[no];
@@ -903,6 +905,15 @@ void mode_b_local_neighbor_walk(const double pos[3],
                      &out, /*topleaf_map=*/nullptr, /*export_out=*/nullptr);
 }
 
+void mode_b_local_neighbor_walk_raw(const double pos[3], double h_q,
+                                    unsigned int type_mask, int search_mode,
+                                    mode_b_radius_policy_t radius_policy,
+                                    std::vector<int>& out, double j_reach_scale)
+{
+    mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                     All.TreeNodeIndexBase, false, &out, nullptr, nullptr, true);
+}
+
 /* SENDER walk: from root, record targeted exports at reached remote topleaves
  * / pseudo-nodes; optionally ALSO collect local candidates in the same
  * traversal (cand_out != nullptr = the FUSED legacy-mode==0 walk: one
@@ -922,6 +933,20 @@ void mode_b_walk_and_export(const double pos[3],
     mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                      /*start_no=*/All.TreeNodeIndexBase, /*stop_at_toplevel=*/false,
                      cand_out, &topleaf_map, &sink);
+}
+
+void mode_b_walk_and_export_raw(const double pos[3],
+                                double h_q,
+                                unsigned int type_mask,
+                                int search_mode,
+                                mode_b_radius_policy_t radius_policy,
+                                std::vector<int>* cand_out,
+                                const ModeBTopleafMap& topleaf_map,
+                                ModeBExportSink& sink,
+                                double j_reach_scale)
+{
+    mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                     All.TreeNodeIndexBase, false, cand_out, &topleaf_map, &sink, true);
 }
 
 /* Narrow ONEWAY top-tree walk collecting remote top-leaf indices overlapping (pos, h_q).
@@ -1071,6 +1096,32 @@ void mode_b_walk_from_start_nodes(const double pos[3],
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, /*stop_at_toplevel=*/true,
                          &out, /*topleaf_map=*/nullptr, /*export_out=*/nullptr);
+    }
+}
+
+void mode_b_walk_from_start_nodes_raw(const double pos[3],
+                                      double h_q,
+                                      unsigned int type_mask,
+                                      int search_mode,
+                                      mode_b_radius_policy_t radius_policy,
+                                      const int *node_list,
+                                      int n_nodes,
+                                      std::vector<int>& out,
+                                      double j_reach_scale)
+{
+    if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
+    const int tree_base = All.TreeNodeIndexBase;
+    const int foreign_start = tree_base + MaxNodes;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    for(int k = 0; k < n_nodes; k++) {
+        const int nl = node_list[k];
+        if(nl < 0) break;
+        if(nl < tree_base || nl >= foreign_start) continue;
+        const int nl_off = nl - tree_base;
+        const int start = (hv && nl_off >= 0 && nl_off < hv->num_nodes)
+                              ? hv->nodes[nl_off].nextnode : Nodes[nl].u.d.nextnode;
+        mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                         start, true, &out, nullptr, nullptr, true);
     }
 }
 

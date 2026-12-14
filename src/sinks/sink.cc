@@ -614,7 +614,9 @@ void sink_final_operations(void)
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
 
 #ifdef SINK_REPOSITION_ON_POTMIN
-    for (int n : ActiveParticleList)
+    for (int t_s = 0; t_s < N_active_loc_Sink; t_s++)
+    {
+        int n = (int) SinkTempInfo[t_s].index;
         if(sink_isactive(n))
             if(P[n].Sink_PotentialMinimumOfNeighbors < 0.5 * SINK_MINPOTVALUE_INIT)
             {
@@ -637,6 +639,7 @@ void sink_final_operations(void)
                 gizmo_mark_position_dirty_indices(&n, 1);
                 gravity_note_set_positions(&n, 1);
             }
+    }
 #endif
 
     for(n = 0; n < TIMEBINS; n++) {if(TimeBinActive[n]) {TimeBin_Sink_mass[n] = 0; TimeBin_Sink_dynamicalmass[n] = 0; TimeBin_Sink_Mdot[n] = 0; TimeBin_Sink_Medd[n] = 0;}}

@@ -2533,18 +2533,24 @@ bool nlr_build_active_list(ActivePredicate is_active,
                            int  *num_local_active_out,
                            const char *malloc_label)
 {
-    int num_local = 0;
-    for(int i : ActiveParticleList) { if(is_active(i)) num_local++; }
+    const long n_act = (long) ActiveParticleList.size();
+    const int *act = ActiveParticleList.data();
+    auto pred = [act, &is_active](long k) { return is_active(act[k]) != 0; };
+    GizmoOrderedSelection sel;
+    const int num_local = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, pred);
     int any_local = (num_local > 0) ? 1 : 0, any_global = 0;
     MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     *num_local_active_out = num_local;
     if(!any_global) { *list_out = nullptr; return false; }
 
     int alloc_n = (num_local > 0) ? num_local : 1;
-    *list_out = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
-    int slot = 0;
-    for(int i : ActiveParticleList) {
-        if(is_active(i)) { (*list_out)[slot++] = i; }
+    int *out_buf = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
+    *list_out = out_buf;
+    if(num_local > 0) {
+        sel.fill(pred, [act, out_buf](long k, long out) {
+            out_buf[out] = act[k];
+            return false;
+        });
     }
     return true;
 }

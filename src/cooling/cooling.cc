@@ -5764,8 +5764,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
         void *pin_slots[2] = {NULL, NULL};
         size_t pin_slot_bytes = 0;
         const size_t dyn_sz = sizeof(struct transport_substep_kick_dyn);
-        const bool flush_in_place_gpu = (gizmo_particle_storage_device_reads_in_place() != 0
-                                         && gizmo_gpu_default_space_is_host() == 0
+        const bool flush_in_place_gpu = (gizmo_particle_storage_is_device_resident() != 0
                                          && P_host == P && CellP_host == CellP
                                          && g_kick_dev_static != nullptr);
         const int can_stream_flush = !flush_in_place_gpu
@@ -6242,8 +6241,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     }
     const int check_exp = (NTask > 1 && send_status > 0 && stamp_span > 0) ? 1 : 0;
 
-    const bool in_place_gpu = (gizmo_particle_storage_device_reads_in_place() != 0
-                               && gizmo_gpu_default_space_is_host() == 0
+    const bool in_place_gpu = (gizmo_particle_storage_is_device_resident() != 0
                                && P_host == P && CellP_host == CellP);
 
     /* Fused pre-scan: populate compact g_kick_cell_idx (4 B/row), detect any operator-split

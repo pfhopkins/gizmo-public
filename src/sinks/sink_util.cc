@@ -30,6 +30,25 @@ void sink_start(void)
 {
     const long n_act = (long) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
+    int *gpu_sinks = NULL;
+    int gpu_n_sinks = 0;
+    const int used_gpu = (n_act > 0 && n_act <= (long)INT_MAX
+                          && gizmo_gpu_filter_active_sinks(act, (int)n_act, &gpu_sinks, &gpu_n_sinks)) ? 1 : 0;
+    if(used_gpu)
+    {
+        N_active_loc_Sink = gpu_n_sinks;
+        SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data));
+        memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
+        for(int out = 0; out < N_active_loc_Sink; out++)
+        {
+            const int i = gpu_sinks[out];
+            P[i].IndexMapToTempStruc = out;
+            SinkTempInfo[out].index = i;
+        }
+        free(gpu_sinks);
+        return;
+    }
+
     auto is_act_sink = [act](long k) { return sink_isactive(act[k]) != 0; };
     GizmoOrderedSelection sel;
     N_active_loc_Sink = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, is_act_sink);
@@ -58,6 +77,32 @@ void sink_start(void)
      }
      */
 
+}
+
+/* Filter active sinks directly from SinkTempInfo[0..N_active_loc_Sink-1] (already built in
+ * ActiveParticleList order by sink_start()) rather than rescanning all of ActiveParticleList
+ * on the host CPU twice per sink neighbor loop. */
+bool sink_build_active_list(bool (*is_active)(int), int **list_out,
+                            int *num_local_active_out, const char *malloc_label)
+{
+    int num_local = 0;
+    for(int t = 0; t < N_active_loc_Sink; t++) {
+        const int i = (int) SinkTempInfo[t].index;
+        if(is_active(i)) {num_local++;}
+    }
+    int any_local = (num_local > 0) ? 1 : 0, any_global = 0;
+    MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    *num_local_active_out = num_local;
+    if(!any_global) { *list_out = nullptr; return false; }
+
+    int alloc_n = (num_local > 0) ? num_local : 1;
+    *list_out = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
+    int slot = 0;
+    for(int t = 0; t < N_active_loc_Sink; t++) {
+        const int i = (int) SinkTempInfo[t].index;
+        if(is_active(i)) { (*list_out)[slot++] = i; }
+    }
+    return true;
 }
 
 /* P[i].IndexMapToTempStruc, checked against this step's SinkTempInfo. sink_start() assigns the index only to

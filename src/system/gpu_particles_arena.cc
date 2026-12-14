@@ -758,6 +758,18 @@ static cudaError_t cuda_memory_advise(void *p, size_t nbytes, cudaMemoryAdvise a
     return cudaMemAdvise(p, nbytes, advice, device);
 #endif
 }
+
+static cudaError_t cuda_memory_prefetch_async(const void *p, size_t nbytes, int device, cudaStream_t stream)
+{
+#if CUDART_VERSION >= 13000
+    cudaMemLocation location;
+    location.type = (device == cudaCpuDeviceId) ? cudaMemLocationTypeHost : cudaMemLocationTypeDevice;
+    location.id = (device == cudaCpuDeviceId) ? 0 : device;
+    return cudaMemPrefetchAsync(p, nbytes, location, 0, stream);
+#else
+    return cudaMemPrefetchAsync(p, nbytes, device, stream);
+#endif
+}
 #endif
 
 /*! Ask the driver for one placement on one managed buffer: a preferred location on one side and
@@ -933,8 +945,9 @@ static int system_particle_release(void *ptr)
 static int gpu_particles_uvm_zero_bytes_device(void *dst, size_t nbytes)
 {
     if(nbytes == 0) {return 1;}
-    if(!dst || gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(!dst || gizmo_gpu_default_space_is_host() || gizmo_particle_storage_is_host_resident()) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return 0;}
     int dev = 0;
     if(hipGetDevice(&dev) != hipSuccess) {(void)hipGetLastError(); return 0;}
     Kokkos::DefaultExecutionSpace exec;
@@ -957,6 +970,33 @@ static int gpu_particles_uvm_zero_bytes_device(void *dst, size_t nbytes)
         return 0;
     }
     if(hipStreamSynchronize(stream) != hipSuccess) {
+        gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: stream sync failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    return 1;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return 0;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) {(void)cudaGetLastError(); return 0;}
+    Kokkos::DefaultExecutionSpace exec;
+    cudaStream_t stream = exec.cuda_stream();
+    if(cuda_memory_prefetch_async(dst, nbytes, dev, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if(cudaStreamSynchronize(stream) != cudaSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: recovery sync failed after prefetch",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(cudaMemsetAsync(dst, 0, nbytes, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if(cudaStreamSynchronize(stream) != cudaSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: recovery sync failed after memset",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(cudaStreamSynchronize(stream) != cudaSuccess) {
         gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: stream sync failed",
                                        __FILE__, __LINE__, __FUNCTION__);
     }
@@ -999,10 +1039,11 @@ extern "C" int gpu_particles_uvm_copy_bytes(void *dst, const void *src, size_t n
 {
     if(nbytes == 0) {return 1;}
     if(!dst || !src || nbytes < (4ULL * 1024ULL * 1024ULL)) {return 0;}
-    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || gizmo_particle_storage_is_host_resident()) {return 0;}
     if(particle_storage_placement_of(dst) != PARTICLE_STORAGE_PLACEMENT_DEVICE
        || particle_storage_placement_of(src) != PARTICLE_STORAGE_PLACEMENT_DEVICE) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return 0;}
     int dev = 0;
     if(hipGetDevice(&dev) != hipSuccess) {(void)hipGetLastError(); return 0;}
     Kokkos::DefaultExecutionSpace exec;
@@ -1026,6 +1067,33 @@ extern "C" int gpu_particles_uvm_copy_bytes(void *dst, const void *src, size_t n
         return 0;
     }
     if(hipStreamSynchronize(stream) != hipSuccess) {
+        gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: stream sync failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    return 1;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return 0;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) {(void)cudaGetLastError(); return 0;}
+    Kokkos::DefaultExecutionSpace exec;
+    cudaStream_t stream = exec.cuda_stream();
+    if(cuda_memory_prefetch_async(dst, nbytes, dev, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if(cudaStreamSynchronize(stream) != cudaSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: recovery sync failed after prefetch",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if(cudaStreamSynchronize(stream) != cudaSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: recovery sync failed after memcpy",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(cudaStreamSynchronize(stream) != cudaSuccess) {
         gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: stream sync failed",
                                        __FILE__, __LINE__, __FUNCTION__);
     }
@@ -1189,6 +1257,20 @@ extern "C" int gizmo_particle_storage_is_host_resident(void)
 #else
     return 0;
 #endif
+}
+
+/* Whether bulk particle storage (P and CellP) is confirmed device-HBM resident (e.g. Frontier
+ * MI250X HBM, Horizon GB200 HBM3e under GPU_PARTICLE_STORAGE_PLACEMENT=2, or discrete PCIe GPUs),
+ * as opposed to coherent host system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1), host-preferred
+ * storage, or CPU builds. Use this predicate to gate GPU-side particle-record offloads that exist
+ * specifically to avoid crossing the host-device fabric into device-resident HBM. */
+extern "C" int gizmo_particle_storage_is_device_resident(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(gizmo_particle_storage_is_host_resident()) {return 0;}
+    const int p_on_device = (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+    const int cellp_on_device = !CellP || (particle_storage_placement_of(CellP) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+    return (p_on_device && cellp_on_device) ? 1 : 0;
 }
 
 /* Non-throwing allocation for the GPU transients, one entry point per memory space. Kokkos throws
@@ -2133,6 +2215,30 @@ static void hip_prefetch_checked(const void *ptr, size_t nbytes, int dev, hipStr
         }
     }
 }
+#elif defined(KOKKOS_ENABLE_CUDA)
+static void cuda_prefetch_checked(const void *ptr, size_t nbytes, int dev, cudaStream_t stream)
+{
+    if(!ptr || nbytes == 0) {return;}
+    size_t free_b = 0, total_b = 0;
+    if(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        const int rpg = (GizmoRanksPerGpu > 0) ? GizmoRanksPerGpu : 1;
+        const size_t share_b = total_b / (size_t)rpg;
+        if(nbytes > (size_t)(0.80 * (double)share_b)) {return;}
+    } else {
+        (void)cudaGetLastError();
+    }
+    const cudaError_t rc = cuda_memory_prefetch_async(ptr, nbytes, dev, stream);
+    if(rc != cudaSuccess) {
+        (void)cudaGetLastError();
+        static int reported_prefetch_err = 0;
+        if(!reported_prefetch_err && ThisTask == 0) {
+            reported_prefetch_err = 1;
+            printf("Particle storage: cudaMemPrefetchAsync returned '%s' (%zu bytes); continuing without prefetch.\n",
+                   cudaGetErrorString(rc), nbytes);
+            fflush(stdout);
+        }
+    }
+}
 #endif
 
 extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp)
@@ -2159,6 +2265,28 @@ extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int coun
         }
     }
     if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(count <= 0 || start < 0) {return;}
+    if(!gizmo_particle_storage_is_device_resident()) {return;}
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+    if(P && start < All.MaxPart) {
+        int n_p = count;
+        if(n_p > All.MaxPart - start) {n_p = All.MaxPart - start;}
+        if(n_p > 0) {
+            cuda_prefetch_checked(P + start, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+        }
+    }
+    if(include_cellp && CellP && start < All.MaxPartGas) {
+        int n_c = count;
+        if(n_c > All.MaxPartGas - start) {n_c = All.MaxPartGas - start;}
+        if(n_c > 0) {
+            cuda_prefetch_checked(CellP + start, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+        }
+    }
+    if(cudaStreamSynchronize(stream) != cudaSuccess) {(void)cudaGetLastError();}
 #else
     (void)start; (void)count; (void)include_cellp;
 #endif
@@ -2187,6 +2315,27 @@ extern "C" void gpu_particles_arena_prefetch_to_device(void)
         }
     }
     if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!gizmo_particle_storage_is_device_resident()) {return;}
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+    if(NumPart > 0 && P) {
+        int n_p = NumPart;
+        if(n_p > All.MaxPart) {n_p = All.MaxPart;}
+        if(n_p > 0) {
+            cuda_prefetch_checked(P, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+        }
+    }
+    if(N_gas > 0 && CellP) {
+        int n_c = N_gas;
+        if(n_c > All.MaxPartGas) {n_c = All.MaxPartGas;}
+        if(n_c > 0) {
+            cuda_prefetch_checked(CellP, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+        }
+    }
+    if(cudaStreamSynchronize(stream) != cudaSuccess) {(void)cudaGetLastError();}
 #endif
 }
 

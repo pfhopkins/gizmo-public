@@ -171,9 +171,7 @@ std::vector<int> density_build_active_list(void)
     if (n_act <= 0) { return active_list_concat; }
 
 #if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
-    if (gizmo_particle_storage_device_reads_in_place()
-        && !gizmo_gpu_default_space_is_host()
-        && !gizmo_gpu_memory_is_host_coherent()
+    if (gizmo_particle_storage_is_device_resident()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
     {
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
@@ -1064,8 +1062,7 @@ bool DensitySpec::device_iterative_writeback_enabled(const neighbor_loop_args& a
     return (num_active > 0)
         && (args.aux != nullptr)
         && (args.P != nullptr)
-        && gizmo_particle_storage_device_reads_in_place()
-        && !gizmo_gpu_default_space_is_host();
+        && gizmo_particle_storage_is_device_resident();
 #else
     (void)args; (void)num_active;
     return false;
@@ -1193,8 +1190,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
     if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
-    if (gizmo_particle_storage_device_reads_in_place()
-        && !gizmo_gpu_default_space_is_host()
+    if (gizmo_particle_storage_is_device_resident()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N))
     {
         const int nvt_size = (int)aux.per_active_final_nvt.size();
@@ -1817,8 +1813,7 @@ void density(void)
         const long n_act_pre = (long) active_list_concat.size();
         bool prepass_done_gpu = false;
         if (n_act_pre > 0
-            && gizmo_particle_storage_device_reads_in_place()
-            && !gizmo_gpu_default_space_is_host()
+            && gizmo_particle_storage_is_device_resident()
             && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre))
         {
             int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)n_act_pre * sizeof(int), "density_prepass_idx");

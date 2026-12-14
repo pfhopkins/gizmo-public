@@ -250,8 +250,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     int num_local  = ghost_get_num_local();
     if(num_ghosts > 0) {
         bool zero_done_gpu = false;
-        if(gizmo_particle_storage_device_reads_in_place()
-           && !gizmo_gpu_default_space_is_host()
+        if(gizmo_particle_storage_is_device_resident()
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))
         {
             struct particle_data *kp = P;
@@ -528,8 +527,7 @@ bool HydroForceSpec::device_writeback_enabled(const neighbor_loop_args& /*args*/
 {
 #if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     return (num_active > 0
-            && gizmo_particle_storage_device_reads_in_place()
-            && !gizmo_gpu_default_space_is_host());
+            && gizmo_particle_storage_is_device_resident());
 #else
     (void)num_active;
     return false;
@@ -713,8 +711,7 @@ int hydro_force_preloop_gpu(void)
 #if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     const int n_act = (int)ActiveParticleList.size();
     if(n_act <= 0) { return 1; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
+    if(!gizmo_particle_storage_is_device_resident()
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {
         return 0;
     }
@@ -817,8 +814,7 @@ int hydro_force_final_gpu(void)
 #if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     const int n_act = (int)ActiveParticleList.size();
     if(n_act <= 0) { return 1; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
+    if(!gizmo_particle_storage_is_device_resident()
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {
         return 0;
     }
@@ -1151,8 +1147,7 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
                                         long long *out_gas_all)
 {
     if(n_act <= 0 || !active_list || !out_gas_with_mass || !out_gas_all) { return 0; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
+    if(!gizmo_particle_storage_is_device_resident()
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {
         return 0;
     }
@@ -1186,9 +1181,7 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
                                           int n_rows, double safety, double *out_radii)
 {
     if(n_rows <= 0 || !out_radii || (!active_list && !dev_active)) { return 0; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
-       || gizmo_gpu_memory_is_host_coherent()
+    if(!gizmo_particle_storage_is_device_resident()
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_rows)) {
         return 0;
     }
@@ -1230,8 +1223,7 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct corridor_import_payload)
-       || !gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()) {
+       || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) { return 1; }
@@ -1270,8 +1262,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
                                   const int * /*h_slots*/, int /*class_id*/)
 {
     if(rb != sizeof(struct corridor_import_payload)
-       || !gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()) {
+       || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
     if(n == -2) { return 1; }
@@ -1611,7 +1602,7 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
 
 static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     const struct particle_data *P_d = P;
@@ -1636,7 +1627,7 @@ static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, in
 static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                                const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_is_device_resident()) {return 0;}
     if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}

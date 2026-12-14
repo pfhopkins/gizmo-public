@@ -126,6 +126,8 @@ void find_timesteps(void)
     {
         const long n_zoom = (long) ActiveParticleList.size();
         const int *act_zoom = ActiveParticleList.data();
+        if(!(n_zoom > 0 && n_zoom <= (long)INT_MAX && gpu_timestep_zoom_minmax((int)n_zoom, &ti_min, &ti_max)))
+        {
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) reduction(min:ti_min) reduction(max:ti_max) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_zoom))
 #endif
@@ -135,6 +137,7 @@ void find_timesteps(void)
             const integertime ts = (is_particle_a_special_zoom_target(iz) == 0) ? P[iz].dt_step : TIMEBASE;
             if(ts < ti_min) {ti_min = ts;}
             if(ts > ti_max) {ti_max = ts;}
+        }
         }
     }
 #else
@@ -174,20 +177,12 @@ void find_timesteps(void)
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
     const bool try_device = gpu_timestep_assignment_takes(n_steps);
-    std::vector<TimestepBinEntry> step_bin_arr;
-    int any_past_timeline_end = 0;
-    int any_ti_step_one = 0;
-    bool use_fused_parallel = steps_threaded || try_device;
-    if(use_fused_parallel)
-    {
-        try {
-            step_bin_arr.resize((size_t)n_steps);
-        } catch(const std::bad_alloc &) {
-            /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
-            std::vector<TimestepBinEntry>().swap(step_bin_arr);
-            use_fused_parallel = false;
-        }
-    }
+    const double dt_turb_drv =
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+        1.9 * st_return_dt_between_updates();
+#else
+        0.0;
+#endif
     auto compute_raw_step = [&](int idx) -> integertime {
 #ifdef FORCE_EQUAL_TIMESTEPS
         (void)idx;
@@ -205,8 +200,164 @@ void find_timesteps(void)
         return ts_loc;
 #endif
     };
+
+    TimestepChangeEvent *gpu_events = nullptr;
+    int gpu_n_events = 0;
+    int gpu_flags = 0;
+    const bool assigned_inplace = try_device && (n_steps <= (long)INT_MAX) &&
+        gpu_timestep_assign_inplace((int) n_steps, dt_displacement, dt_turb_drv,
+                                    &gpu_events, &gpu_n_events, &gpu_flags);
+
+    if(assigned_inplace)
+    {
+        int any_past_timeline_end = (gpu_flags & 2) ? 1 : 0;
+        int any_ti_step_one       = (gpu_flags & 1) ? 1 : 0;
+        /* Precompute any host-fallback timesteps in parallel so rare large fallback sets
+         * never serialize on the host CPU before the linked-list timebin update. */
+        std::vector<int> fb_pos;
+        std::vector<integertime> fb_raw;
+        for(int ev_k = 0; ev_k < gpu_n_events; ev_k++) {
+            if(gpu_events[ev_k].host_fallback != 0) {fb_pos.push_back(ev_k);}
+        }
+        const int n_fb = (int) fb_pos.size();
+        if(n_fb > 0) {
+            fb_raw.resize((size_t) n_fb);
+            const bool fb_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_fb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(fb_threaded)
+#endif
+            for(int k = 0; k < n_fb; k++) {
+                const TimestepChangeEvent &ev = gpu_events[fb_pos[k]];
+                if(ev.host_fallback == 1) {domain_record_step_work(ev.idx);}
+                fb_raw[k] = compute_raw_step(ev.idx);
+            }
+        }
+        int fb_cursor = 0;
+        for(int ev_k = 0; ev_k < gpu_n_events; ev_k++)
+        {
+            const TimestepChangeEvent &ev = gpu_events[ev_k];
+            i = ev.idx;
+            if(ev.host_fallback == 0)
+            {
+                binold = ev.binold;
+                bin    = ev.bin;
+                TimeBinCount[binold]--;
+                if(ev.type == 0)
+                {
+                    TimeBinCountGas[binold]--;
+#ifdef GALSF
+                    TimeBinSfr[binold] -= ev.sfr;
+                    TimeBinSfr[bin]    += ev.sfr;
+#endif
+                }
+                prev = PrevInTimeBin[i];
+                next = NextInTimeBin[i];
+                if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
+                if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
+                if(prev >= 0) {NextInTimeBin[prev] = next;}
+                if(next >= 0) {PrevInTimeBin[next] = prev;}
+                if(TimeBinCount[bin] > 0)
+                {
+                    PrevInTimeBin[i] = LastInTimeBin[bin];
+                    NextInTimeBin[LastInTimeBin[bin]] = i;
+                    NextInTimeBin[i] = -1;
+                    LastInTimeBin[bin] = i;
+                }
+                else
+                {
+                    FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
+                    PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+                }
+                TimeBinCount[bin]++;
+                if(ev.type == 0) {TimeBinCountGas[bin]++;}
+            }
+            else
+            {
+                ti_step = fb_raw[fb_cursor++];
+                resolve_step_and_bin(i, ti_step, &ti_step, &bin, &any_ti_step_one, &any_past_timeline_end);
+                binold = P[i].TimeBin;
+                if(bin != binold)
+                {
+                    TimeBinCount[binold]--;
+                    if(P[i].Type == 0)
+                    {
+                        TimeBinCountGas[binold]--;
+#ifdef GALSF
+                        TimeBinSfr[binold] -= CellP[i].Sfr;
+                        TimeBinSfr[bin]    += CellP[i].Sfr;
+#endif
+                    }
+#ifdef SINK_PARTICLES
+                    if(P[i].Type == 5)
+                    {
+                        TimeBin_Sink_mass[binold] -= P[i].Sink_Mass;
+                        TimeBin_Sink_dynamicalmass[binold] -= P[i].Mass;
+                        TimeBin_Sink_Mdot[binold] -= P[i].Sink_Mdot;
+                        if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[binold] -= P[i].Sink_Mdot / P[i].Sink_Mass;}
+                        TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
+                        TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
+                        TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
+                        if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
+                    }
+#endif
+                    prev = PrevInTimeBin[i];
+                    next = NextInTimeBin[i];
+                    if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
+                    if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
+                    if(prev >= 0) {NextInTimeBin[prev] = next;}
+                    if(next >= 0) {PrevInTimeBin[next] = prev;}
+                    if(TimeBinCount[bin] > 0)
+                    {
+                        PrevInTimeBin[i] = LastInTimeBin[bin];
+                        NextInTimeBin[LastInTimeBin[bin]] = i;
+                        NextInTimeBin[i] = -1;
+                        LastInTimeBin[bin] = i;
+                    }
+                    else
+                    {
+                        FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
+                        PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+                    }
+                    TimeBinCount[bin]++;
+                    if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
+                    P[i].TimeBin = bin;
+                }
+                ti_step_old = P[i].dt_step;
+                P[i].Ti_begstep += ti_step_old;
+                P[i].dt_step = ti_step;
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+                update_sink_gas_search_schedule(i);
+#endif
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+                if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;}
+#endif
+            }
+        }
+        free(gpu_events);
+        if(any_ti_step_one) {(void)get_timestep_bin(1);}
+        if(any_past_timeline_end) {
+            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
+            endrun(90001005);
+        }
+    }
+    else
+    {
+    std::vector<TimestepBinEntry> step_bin_arr;
+    int any_past_timeline_end = 0;
+    int any_ti_step_one = 0;
+    bool use_fused_parallel = steps_threaded || try_device;
+    if(use_fused_parallel)
+    {
+        try {
+            step_bin_arr.resize((size_t)n_steps);
+        } catch(const std::bad_alloc &) {
+            /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
+            std::vector<TimestepBinEntry>().swap(step_bin_arr);
+            use_fused_parallel = false;
+        }
+    }
     const bool assigned_on_device = use_fused_parallel && try_device &&
-        gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement);
+        gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement, dt_turb_drv);
     if(use_fused_parallel)
     {
         const int *act = ActiveParticleList.data();
@@ -329,6 +480,7 @@ void find_timesteps(void)
         if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;} // active on this processor, set
 #endif
         
+    }
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -1092,7 +1244,13 @@ double radiation_transport_dt(int p, double dt, double size, double csnd, double
 
 integertime get_timestep(int p, double *aphys, int flag)
 {
-    return timestep_raw_step(p, aphys, flag, dt_displacement, P, CellP);
+    const double dt_turb_drv =
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+        1.9 * st_return_dt_between_updates();
+#else
+        0.0;
+#endif
+    return timestep_raw_step(p, aphys, flag, dt_displacement, dt_turb_drv, P, CellP);
 }
 
 

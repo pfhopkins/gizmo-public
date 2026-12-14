@@ -46,6 +46,7 @@ static void gx_walk_drift_tables_refresh(void)
     g_walk_drift_tables_ok =
         (drift_kick_table_mirror_refresh(&g_walk_drift_storage, &g_walk_drift_tables) == 0);
 }
+
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* GizmoGpuEvent */
@@ -53,6 +54,7 @@ static void gx_walk_drift_tables_refresh(void)
 #include "sfc_tiles.h"
 #include "sfc_tiles_functions.h"
 #include "gpu_neighbor_list.h"
+#include "mode_b_local_walker.h"
 #include "gpu_dirty_tracker.h"
 #include "neighbor_list.h"
 #include "ghost_writeback.h"  /* ghost_write_detector_resnapshot_after_lazy_drift, ghost_get_num_local */
@@ -70,6 +72,187 @@ static void gx_walk_drift_tables_refresh(void)
 #include <type_traits>
 #include <cstdarg>
 #include <stdexcept>
+
+KOKKOS_INLINE_FUNCTION
+static int mode_b_gpu_raw_query(const int *off, int nq, size_t k)
+{
+    int lo = 0, hi = nq;
+    while(lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if(k < (size_t)off[mid]) hi = mid; else lo = mid;
+    }
+    return lo;
+}
+
+KOKKOS_INLINE_FUNCTION
+static int mode_b_gpu_leaf_accept(const ModeBDeviceQuery &q, int j,
+                                  unsigned int type_mask, int search_mode,
+                                  mode_b_radius_policy_t policy, double jscale,
+                                  double growth_fac, double min_kr,
+                                  const struct particle_data *pp,
+                                  const struct gas_cell_data *cell,
+                                  integertime ti_now,
+                                  const struct DriftKickTableView *tables,
+                                  int envelope)
+{
+    const struct particle_data &p = pp[j];
+    if(!(type_mask & (1u << p.Type)) || !(p.Mass > 0)) return 0;
+    if(envelope && !particle_is_current(j, pp, ti_now)) {
+        double center[3], hw = 0.0;
+        const int motion = particle_motion_envelope(j, pp, cell, ti_now, tables, center, &hw);
+        if(motion == PARTICLE_MOTION_UNBOUNDED) return 1;
+        double reach = q.h_search;
+        if(search_mode == MODE_B_SEARCH_SYMMETRIC) {
+            const double hj = nlr_particle_symmetric_radius_after_drift_P(
+                j, pp, growth_fac, min_kr, policy) * jscale;
+            if(hj > reach) reach = hj;
+        }
+        const double w = hw + motion_envelope_test_slack(center, q.pos, reach);
+        return gx_boxpair_overlap_wrap_and_test(center[0] - q.pos[0], center[1] - q.pos[1],
+                                                center[2] - q.pos[2], w, w, w, reach, reach * reach);
+    }
+    const double hj = (search_mode == MODE_B_SEARCH_SYMMETRIC)
+        ? nlr_particle_symmetric_radius(p, policy) * jscale : 0.0;
+    return gx_pair_accept_wrap_and_test((double)p.Pos[0] - q.pos[0],
+                                        (double)p.Pos[1] - q.pos[1],
+                                        (double)p.Pos[2] - q.pos[2], q.h_search, hj, search_mode);
+}
+
+int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_queries,
+                                   const int *raw_row_off_host, const int *raw_leaves_host,
+                                   size_t n_raw, unsigned int type_mask, int search_mode,
+                                   mode_b_radius_policy_t radius_policy, double j_reach_scale,
+                                   std::vector<int>& out_row_off, std::vector<int>& out_cands)
+{
+    if(!queries_host || !raw_row_off_host || !raw_leaves_host || n_queries <= 0 ||
+       n_raw < 4096 || n_raw > (256ULL * 1024ULL * 1024ULL / 16ULL) ||
+       !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) return 0;
+    const size_t need = (size_t)n_queries * sizeof(ModeBDeviceQuery) +
+                        (size_t)(n_queries + 1) * sizeof(int) + n_raw * sizeof(int) * 4;
+    if(!gizmo_device_has_room(need, 0.5)) return 0;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(!gpu_particles_arena_valid()) gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *pp = gpu_particles_arena_P();
+    struct gas_cell_data *cell = gpu_particles_arena_CellP();
+    if(!pp || (All.TotN_gas > 0 && !cell)) return 0;
+    gx_walk_drift_tables_refresh();
+    if(!g_walk_drift_tables_ok) return 0;
+    try {
+        using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
+        using HQ = Kokkos::View<const ModeBDeviceQuery*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using HI = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        Kokkos::View<ModeBDeviceQuery*, Dev> q("modeb_raw_q", (size_t)n_queries);
+        Kokkos::View<int*, Dev> ro("modeb_raw_ro", (size_t)n_queries + 1);
+        Kokkos::View<int*, Dev> leaves("modeb_raw_leaves", n_raw);
+        Kokkos::View<unsigned char*, Dev> keep("modeb_raw_keep", n_raw);
+        Kokkos::View<unsigned char*, Dev> stale_flag("modeb_raw_stale", n_raw);
+        const int compact_chunk = 256;
+        const int n_compact_chunks = (int)((n_raw + compact_chunk - 1) / compact_chunk);
+        Kokkos::View<int*, Dev> ccnt("modeb_raw_ccnt", (size_t)n_compact_chunks);
+        Kokkos::View<int*, Dev> coff("modeb_raw_coff", (size_t)n_compact_chunks + 1);
+        Kokkos::deep_copy(q, HQ(queries_host, (size_t)n_queries));
+        Kokkos::deep_copy(ro, HI(raw_row_off_host, (size_t)n_queries + 1));
+        Kokkos::deep_copy(leaves, HI(raw_leaves_host, n_raw));
+        const integertime ti_now = All.Ti_Current;
+        const double growth_fac = kernel_radius_drift_max_growth_factor();
+        const double min_kr = All.MinKernelRadius;
+        const DriftKickTableView tables = g_walk_drift_tables;
+        const int *d_ro = ro.data();
+        const ModeBDeviceQuery *d_q = q.data();
+        const int *d_leaves = leaves.data();
+        Kokkos::parallel_for("modeb_raw_filter", n_raw, KOKKOS_LAMBDA(size_t k) {
+            const int aa = mode_b_gpu_raw_query(d_ro, n_queries, k);
+            const int j = d_leaves[k];
+            keep[k] = (unsigned char)mode_b_gpu_leaf_accept(d_q[aa], j, type_mask, search_mode,
+                                                            radius_policy, j_reach_scale,
+                                                            growth_fac, min_kr, pp, cell,
+                                                            ti_now, &tables, 1);
+            stale_flag[k] = (unsigned char)(keep[k] && !particle_is_current(j, pp, ti_now));
+        });
+        Kokkos::parallel_for("modeb_raw_stale_chunk_count", n_compact_chunks,
+            KOKKOS_LAMBDA(int c) {
+                const size_t lo = (size_t)c * compact_chunk;
+                const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
+                int n = 0;
+                for(size_t k = lo; k < hi; k++) n += stale_flag[k] ? 1 : 0;
+                ccnt[c] = n;
+            });
+        auto h_ccnt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ccnt);
+        std::vector<int> h_coff((size_t)n_compact_chunks + 1, 0);
+        for(int c = 0; c < n_compact_chunks; c++) h_coff[(size_t)c + 1] = h_coff[(size_t)c] + h_ccnt(c);
+        const int n_stale = h_coff.back();
+        if(n_stale > 0) {
+            Kokkos::View<int*, Dev> stale("modeb_raw_stale_idx", (size_t)n_stale);
+            Kokkos::deep_copy(coff, HI(h_coff.data(), h_coff.size()));
+            Kokkos::parallel_for("modeb_raw_stale_chunk_place", n_compact_chunks,
+                KOKKOS_LAMBDA(int c) {
+                    const size_t lo = (size_t)c * compact_chunk;
+                    const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
+                    int w = coff(c);
+                    for(size_t k = lo; k < hi; k++) if(stale_flag[k]) stale(w++) = d_leaves[k];
+                });
+            std::vector<int> stale_h((size_t)n_stale), drifted((size_t)n_stale);
+            Kokkos::deep_copy(Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(stale_h.data(), stale_h.size()),
+                              stale);
+            Kokkos::fence("modeb_raw_filter_pre_drift");
+            std::sort(stale_h.begin(), stale_h.end());
+            stale_h.erase(std::unique(stale_h.begin(), stale_h.end()), stale_h.end());
+            int n_drifted = 0;
+            if(drift_particles_batch(stale_h.data(), (int)stale_h.size(), ti_now, drifted.data(), &n_drifted) != 0) return 0;
+            if(n_drifted > 0) gizmo_mark_kernel_radius_dirty_indices(drifted.data(), n_drifted);
+        }
+        Kokkos::parallel_for("modeb_raw_filter_post_drift", n_raw, KOKKOS_LAMBDA(size_t k) {
+            if(!keep[k]) return;
+            const int aa = mode_b_gpu_raw_query(d_ro, n_queries, k);
+            keep[k] = (unsigned char)mode_b_gpu_leaf_accept(d_q[aa], d_leaves[k], type_mask,
+                                                            search_mode, radius_policy,
+                                                            j_reach_scale, growth_fac, min_kr,
+                                                            pp, cell, ti_now, &tables, 0);
+        });
+        Kokkos::View<int*, Dev> counts("modeb_raw_counts", (size_t)n_queries);
+        using CountTeamPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+        Kokkos::parallel_for("modeb_raw_counts", CountTeamPol(n_queries, Kokkos::AUTO),
+            KOKKOS_LAMBDA(const CountTeamPol::member_type &team) {
+                const int aa = team.league_rank();
+                const int lo = d_ro[aa];
+                const int hi = d_ro[aa + 1];
+                int sum = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, lo, hi),
+                                        [&](const int k, int &acc) { acc += keep[k] ? 1 : 0; }, sum);
+                if(team.team_rank() == 0) counts(aa) = sum;
+            });
+        Kokkos::parallel_for("modeb_raw_keep_chunk_count", n_compact_chunks,
+            KOKKOS_LAMBDA(int c) {
+                const size_t lo = (size_t)c * compact_chunk;
+                const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
+                int n = 0;
+                for(size_t k = lo; k < hi; k++) n += keep[k] ? 1 : 0;
+                ccnt[c] = n;
+            });
+        auto hc = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), counts);
+        auto h_kcnt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ccnt);
+        out_row_off.assign((size_t)n_queries + 1, 0);
+        for(int aa = 0; aa < n_queries; aa++) out_row_off[(size_t)aa + 1] = out_row_off[(size_t)aa] + hc(aa);
+        const int n_out = out_row_off.back();
+        out_cands.resize((size_t)n_out);
+        if(n_out > 0) {
+            h_coff.assign((size_t)n_compact_chunks + 1, 0);
+            for(int c = 0; c < n_compact_chunks; c++) h_coff[(size_t)c + 1] = h_coff[(size_t)c] + h_kcnt(c);
+            Kokkos::deep_copy(coff, HI(h_coff.data(), h_coff.size()));
+            Kokkos::View<int*, Dev> out("modeb_raw_out", (size_t)n_out);
+            Kokkos::parallel_for("modeb_raw_keep_chunk_place", n_compact_chunks,
+                KOKKOS_LAMBDA(int c) {
+                    const size_t lo = (size_t)c * compact_chunk;
+                    const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
+                    int w = coff(c);
+                    for(size_t k = lo; k < hi; k++) if(keep[k]) out(w++) = d_leaves[k];
+                });
+            Kokkos::deep_copy(Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(out_cands.data(), out_cands.size()), out);
+            Kokkos::fence("modeb_raw_compact_done");
+        }
+        return 1;
+    } catch(...) {out_row_off.clear(); out_cands.clear(); return 0;}
+}
 
 /* TILE_PERIODIC_X/Y/Z defined in sfc_tiles.h (included via gpu_neighbor_list.h) */
 
@@ -5144,8 +5327,7 @@ int gizmo_gpu_build_supply_pool(int num_total, int type_bitmask, int **pool_out,
 {
     if(!pool_out || !j_to_pool_out || num_total <= 0 || !P) {return -1;}
     *pool_out = NULL;
-    if(gizmo_gpu_default_space_is_host() != 0 || gizmo_particle_storage_device_reads_in_place() == 0 ||
-       gizmo_gpu_memory_is_host_coherent() != 0 ||
+    if(!gizmo_particle_storage_is_device_resident() ||
        !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) num_total)) {return -1;}
     const size_t map_b = (size_t) num_total * sizeof(int);
     if(!gizmo_device_has_room(2 * map_b, 0.5)) {return -1;}   /* the map, and the pool at its largest */

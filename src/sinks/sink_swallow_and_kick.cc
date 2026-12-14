@@ -194,7 +194,7 @@ void sink_swallow_and_kick_loop(void)
     /* engine: build active list */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!nlr_build_active_list(SinkSwkSpec::is_active,
+    if(!sink_build_active_list(SinkSwkSpec::is_active,
                                &active_list, &num_active,
                                "sinkswk_active_list")) {
         cpu_charge(CPU_SINK_FEEDSWK, measure_time());
@@ -315,6 +315,12 @@ void spawn_sink_wind_feedback(void)
                 double r2 = MAX_REAL_NUMBER;
                 const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
                 const int ng = N_gas;
+                int gpu_best_j = -1;
+                if(gizmo_gpu_find_nearest_gas(px, py, pz, ng, &gpu_best_j))
+                {
+                    dummy_gas_tag = gpu_best_j;
+                }
+                else
 #ifdef _OPENMP
                 if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
                 {

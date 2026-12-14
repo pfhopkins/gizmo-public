@@ -2078,8 +2078,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     for(int b = 0; b < TIMEBINS; b++) {
         if(TimeBinActive[b]) {tb_active_mask |= (1ULL << b);}
     }
-    const bool in_place_gpu = (gizmo_particle_storage_device_reads_in_place() != 0
-                               && gizmo_gpu_default_space_is_host() == 0
+    const bool in_place_gpu = (gizmo_particle_storage_is_device_resident() != 0
                                && P_host == P && CellP_host == CellP);
 
     /* Sparse touched-slot fast path for medium steps (n_rows_all < n_gas_tot / 4):
@@ -2810,8 +2809,7 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
     const int max_slots = g_substep_dev_cells_slots;
     const size_t chunk_cap = (size_t)g_substep_dev_dyn_cap;
     const int *dirty = g_substep_direct_dirty_slots.slots.data();
-    const bool flush_in_place_gpu = (gizmo_particle_storage_device_reads_in_place() != 0
-                                     && gizmo_gpu_default_space_is_host() == 0
+    const bool flush_in_place_gpu = (gizmo_particle_storage_is_device_resident() != 0
                                      && CellP_host == CellP);
     if(flush_in_place_gpu) {
         const size_t idx_chunk_cap = ((size_t)g_substep_dev_dyn_cap * sizeof(struct transport_substep_cell_dyn)) / sizeof(int);
@@ -3390,8 +3388,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         hydro_substep_cells_release();
         return;
     }
-    const bool in_place_gpu = (gizmo_particle_storage_device_reads_in_place() != 0
-                               && gizmo_gpu_default_space_is_host() == 0
+    const bool in_place_gpu = (gizmo_particle_storage_is_device_resident() != 0
                                && P_host == P && CellP_host == CellP);
     if(!g_substep_dev_cells_packed) {
         if(!g_substep_allow_later_full_pack) {
@@ -3916,8 +3913,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghosts)
 {
     if(num_ghosts <= 0) {return;}
-    if(gizmo_particle_storage_device_reads_in_place() != 0
-       && gizmo_gpu_default_space_is_host() == 0
+    if(gizmo_particle_storage_is_device_resident() != 0
        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts)) {
         struct particle_data *P_d = P;
         const int base = num_local;
@@ -3963,8 +3959,7 @@ extern "C" int transport_subcycle_check_active_subseq_gpu(const int *act_data, i
                                                           const int *sym_act, int n_sym,
                                                           int *ok_out, int *pruned_out)
 {
-    if(gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0
+    if(gizmo_particle_storage_is_device_resident() == 0
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_list)
        || n_act_list <= 0 || !act_data || !ok_out || !pruned_out) {
         return 0;
@@ -4083,8 +4078,7 @@ extern "C" int transport_subcycle_check_active_subseq_gpu(const int *act_data, i
 int transport_restore_tier1_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct transport_restore_tier1_payload)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
@@ -4125,8 +4119,7 @@ int transport_restore_tier1_unpack_device(const int *d_slots, const char *d_buf,
                                           const int *h_slots, int /*class_id*/)
 {
     if(rb != sizeof(struct transport_restore_tier1_payload)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(n == -2) {return 1;}
@@ -4164,8 +4157,7 @@ int transport_restore_tier1_unpack_device(const int *d_slots, const char *d_buf,
 int transport_restore_tier2_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct transport_restore_tier2_payload)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
@@ -4207,8 +4199,7 @@ int transport_restore_tier2_unpack_device(const int *d_slots, const char *d_buf,
                                           const int *h_slots, int /*class_id*/)
 {
     if(rb != sizeof(struct transport_restore_tier2_payload)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(n == -2) {transport_subcycle_gpu_finish_setup(); return 1;}
@@ -4252,8 +4243,7 @@ using TsubTdtWireType = decltype(gas_cell_data::Transport_Dt_Subcycle);
 int transport_level_tdt_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(TsubTdtWireType)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
@@ -4296,8 +4286,7 @@ int transport_level_tdt_unpack_device(const int *d_slots, const char *d_buf, int
                                       const int *h_slots, int /*class_id*/)
 {
     if(rb != sizeof(TsubTdtWireType)
-       || gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+       || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
     if(n == -2) {transport_subcycle_gpu_finish_setup(); return 1;}
@@ -4497,8 +4486,8 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
                               int rows, int64_t pairs, int slots)
 {
     hydro_substep_dev_cache_clear_uploaded_csr();
-    if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
-       || !gizmo_particle_storage_device_reads_in_place()
+    if(rows <= 0 || slots <= 0
+       || !gizmo_particle_storage_is_device_resident()
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows)) {return 0;}
 
     int sends = 0;
@@ -4858,8 +4847,7 @@ extern "C" int gizmo_gpu_fill_iota(int *d_out, int n, int base, bool fence)
 
 extern "C" int gizmo_gpu_send_list_any_behind(const int *home_idx, int n_slots, integertime t_now, int *any_behind_out)
 {
-    if(gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0
+    if(gizmo_particle_storage_is_device_resident() == 0
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_slots)
        || n_slots <= 0 || !home_idx || !any_behind_out) {
         return 0;
@@ -4904,8 +4892,7 @@ extern "C" int gizmo_gpu_classify_corridor_slots(const int *send_home_idx, int s
     const int sc = (send_count > 0) ? send_count : 0;
     const int rc = (num_ghosts > 0) ? num_ghosts : 0;
     const int64_t n_tot64 = (int64_t)sc + (int64_t)rc;
-    if(gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0
+    if(gizmo_particle_storage_is_device_resident() == 0
        || n_tot64 <= 0 || n_tot64 > (int64_t)INT_MAX
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (int)n_tot64)
        || !bad_out || (sc > 0 && (!send_home_idx || !send_cls_out))
@@ -4986,9 +4973,7 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
                                                    struct gx_query_t **queries_out, int *n_queries_out,
                                                    int *q_bad_out)
 {
-    if(gizmo_particle_storage_device_reads_in_place() == 0
-       || gizmo_gpu_default_space_is_host() != 0
-       || gizmo_gpu_memory_is_host_coherent() != 0
+    if(gizmo_particle_storage_is_device_resident() == 0
        || n_act <= 0 || !active_list || !queries_out || !n_queries_out || !q_bad_out
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act)) {
         return 0;

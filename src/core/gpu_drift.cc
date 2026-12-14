@@ -375,8 +375,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
      * eliminates host reads of P[i].Ti_current (which would cross Infinity Fabric / trigger
      * XNACK faults on discrete HIP) while preserving exact input order for out_drifted and
      * routing tiny survivor sets back to host OpenMP. */
-    if(gizmo_particle_storage_device_reads_in_place()
-       && !gizmo_gpu_default_space_is_host()
+    if(gizmo_particle_storage_is_device_resident()
        && Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible
        && gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx))
     {
@@ -868,9 +867,7 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
     if(n_candidates_out) {*n_candidates_out = 0;}
 #if defined(GALSF) && !defined(GALSF_SUBGRID_WINDS)
     if(!active_list || n_active <= 0 || !candidates_out || !n_candidates_out || !P || !CellP) {return 0;}
-    if(gizmo_gpu_default_space_is_host()) {return 0;}
-    if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
-    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
 
     int *d_in = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_in");
@@ -963,6 +960,170 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
     return 1;
 #else
     (void)active_list; (void)n_active;
+    return 0;
+#endif
+}
+
+/* =========================================================================
+ * gizmo_gpu_filter_active_sinks — GPU active-sink filter for sink_start().
+ *
+ * When P[] lives in device HBM, evaluates the exact sink_isactive() predicate
+ * on GPU and stably compacts the small subset of active sinks in exact
+ * ActiveParticleList order, avoiding host-fabric sweeps over millions of P[].
+ * ========================================================================= */
+int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out)
+{
+    if(sinks_out) {*sinks_out = NULL;}
+    if(n_sinks_out) {*n_sinks_out = 0;}
+#ifdef SINK_PARTICLES
+    if(!active_list || n_active <= 0 || !sinks_out || !n_sinks_out || !P) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+
+    int *d_in = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sink_filt_in");
+    int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sink_filt_out") : NULL;
+    unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sink_filt_flags") : NULL;
+    int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sink_filt_cnt") : NULL;
+    if(!d_count) {
+        if(d_flags) {gizmo_gpu_free_device(d_flags);}
+        if(d_out)   {gizmo_gpu_free_device(d_out);}
+        if(d_in)    {gizmo_gpu_free_device(d_in);}
+        return 0;
+    }
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    int *h_sinks = NULL;
+    int h_count = 0;
+    bool ok = false;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t) n_active),
+                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+        Kokkos::parallel_for("gpu_sink_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_active),
+                             KOKKOS_LAMBDA(const int k) {
+            const int i = d_in[k];
+            unsigned char keep = 0;
+            if(kp[i].Type == 5 && kp[i].KernelRadius > 0 && kp[i].Mass > 0
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+               && kp[i].do_gas_search_this_timestep
+#endif
+              ) {
+                keep = 1;
+            }
+            d_flags[k] = keep;
+        });
+        Kokkos::parallel_scan("gpu_sink_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_active),
+                              KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+            const int f = (int) d_flags[k];
+            if(final_pass) {
+                if(f) {d_out[before] = d_in[k];}
+                if(k == n_active - 1) {d_count[0] = before + f;}
+            }
+            before += f;
+        });
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
+                          Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+        exec.fence("gpu_sink_filter_count");
+        if(h_count >= 0 && h_count <= n_active) {
+            if(h_count > 0) {
+                h_sinks = (int *) malloc((size_t) h_count * sizeof(int));
+                if(h_sinks) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sinks, (size_t) h_count),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t) h_count));
+                    exec.fence("gpu_sink_filter_d2h");
+                    if(!gizmo_gpu_check_last_error("gpu_sink_filter", n_active, 0)) {
+                        ok = true;
+                    }
+                }
+            } else if(!gizmo_gpu_check_last_error("gpu_sink_filter", n_active, 0)) {
+                ok = true;
+            }
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_sink_filter_err"); }
+        catch(const std::exception &) {}
+        ok = false;
+    }
+
+    gizmo_gpu_free_device(d_count);
+    gizmo_gpu_free_device(d_flags);
+    gizmo_gpu_free_device(d_out);
+    gizmo_gpu_free_device(d_in);
+
+    if(!ok) {
+        free(h_sinks);
+        return 0;
+    }
+    *sinks_out = h_sinks;
+    *n_sinks_out = h_count;
+    return 1;
+#else
+    (void)active_list; (void)n_active;
+    return 0;
+#endif
+}
+
+struct NearestGasMinLoc {
+    double r2;
+    int idx;
+};
+
+struct NearestGasMinReducer {
+    using reducer = NearestGasMinReducer;
+    using value_type = NearestGasMinLoc;
+    using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace>;
+    value_type *val;
+    KOKKOS_INLINE_FUNCTION NearestGasMinReducer(value_type &v) : val(&v) {}
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
+        if(src.idx >= 0 && (dst.idx < 0 || src.r2 < dst.r2 || (src.r2 == dst.r2 && src.idx < dst.idx))) {
+            dst = src;
+        }
+    }
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v.r2 = MAX_REAL_NUMBER; v.idx = -1; }
+    KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
+    KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
+};
+
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out)
+{
+#ifdef SINK_WIND_SPAWN
+    if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    const struct gas_cell_data *kc = CellP;
+    NearestGasMinLoc res = {MAX_REAL_NUMBER, -1};
+    bool ok = false;
+    try {
+        Kokkos::parallel_reduce("gpu_find_nearest_gas", Kokkos::RangePolicy<>(exec, 0, n_gas),
+                                KOKKOS_LAMBDA(const int j, NearestGasMinLoc &best) {
+            if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0) {
+                const double dx = kp[j].Pos[0] - px, dy = kp[j].Pos[1] - py, dz = kp[j].Pos[2] - pz;
+                const double dx2 = dx * dx + dy * dy + dz * dz;
+                if(best.idx < 0 || dx2 < best.r2 || (dx2 == best.r2 && j < best.idx)) {
+                    best.r2 = dx2;
+                    best.idx = j;
+                }
+            }
+        }, NearestGasMinReducer(res));
+        if(!gizmo_gpu_check_last_error("gpu_find_nearest_gas", n_gas, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_find_nearest_gas_err"); }
+        catch(const std::exception &) {}
+        ok = false;
+    }
+    if(!ok) {return 0;}
+    *best_j_out = res.idx;
+    return 1;
+#else
+    (void)px; (void)py; (void)pz; (void)n_gas; (void)best_j_out;
     return 0;
 #endif
 }

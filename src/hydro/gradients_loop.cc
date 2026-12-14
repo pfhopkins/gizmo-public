@@ -1453,7 +1453,7 @@ static void mhd_cg_iter_ghost_unpack(int index, const char *src)
 
 static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     const struct particle_data *P_d = P;
@@ -1478,7 +1478,7 @@ static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n,
 static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                            const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_is_device_resident()) {return 0;}
     if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
@@ -1505,17 +1505,18 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                                              GradDevPoolLease & /*lease*/,
                                              const std::vector<int> &zero_mass_gas)
 {
-    struct temporary_data_topass *d_passer = g_grad_dev_pool.d_passer;
-    GradCompactIn                *d_in     = g_grad_dev_pool.d_in;
-    GradCompactOut               *d_out    = g_grad_dev_pool.d_out;
+    struct temporary_data_topass *d_passer = (n_act > 0) ? g_grad_dev_pool.d_passer : nullptr;
+    GradCompactIn                *d_in     = (n_act > 0) ? g_grad_dev_pool.d_in     : nullptr;
+    GradCompactOut               *d_out    = (n_act > 0) ? g_grad_dev_pool.d_out    : nullptr;
 #ifdef MHD_CONSTRAINED_GRADIENT
-    GradCgSync                   *d_cg_sync = g_grad_dev_pool.d_cg_sync;
+    GradCgSync                   *d_cg_sync = (n_act > 0) ? g_grad_dev_pool.d_cg_sync : nullptr;
 #endif
-    int                          *d_act    = g_grad_dev_pool.d_act;
-    const int *act_host = corridor_csr_init->active_indices;
+    int                          *d_act    = (n_act > 0) ? g_grad_dev_pool.d_act    : nullptr;
+    const int *act_host = (n_act > 0 && corridor_csr_init != nullptr) ? corridor_csr_init->active_indices : nullptr;
 
     struct particle_data *P_canon = P;
     struct gas_cell_data *CellP_canon = CellP;
+    if(n_act > 0) {
     if(in_place) {
         gpu_particles_arena_acquire(NumPart, P, CellP);
         if(gpu_particles_arena_P() != nullptr)     { P_canon     = gpu_particles_arena_P(); }
@@ -1626,11 +1627,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         };
         (void) grad_stream_h2d_gather(d_in, act_host, n_act, pack_in);
     }
+    }
 
     /* Zero d_passer[0..n_act) + output gradients on GPU (matches host zeroing verbatim:
      * preserves Gradients.B under MHD_CONSTRAINED_GRADIENT and Gradients.Phi under
      * MHD_CONSTRAINED_GRADIENT_MIDPOINT before grad_iter == 0!). */
-    if(gizmo_controlled_stop_local_reason() == NULL) {
+    if(n_act > 0 && gizmo_controlled_stop_local_reason() == NULL) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         try {
             Kokkos::DefaultExecutionSpace exec;
@@ -1733,14 +1735,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     aux.d_passer          = d_passer;
     aux.d_grad_in         = in_place ? nullptr : (void *)d_in;
     aux.d_grad_out        = in_place ? nullptr : (void *)d_out;
-    aux.use_gpu_writeback = 1;
+    aux.use_gpu_writeback = (n_act > 0) ? 1 : 0;
     aux.gpu_in_place      = in_place ? 1 : 0;
     aux.gpu_num_active    = n_act;
 
     for(int grad_iter = 0; grad_iter < NUMBER_OF_GRADIENT_ITERATIONS; grad_iter++) {
         aux.grad_iter = grad_iter;
 
-        if(grad_iter > 0 && gizmo_controlled_stop_local_reason() == NULL) {
+        if(grad_iter > 0 && n_act > 0 && gizmo_controlled_stop_local_reason() == NULL) {
 #ifdef MHD_CONSTRAINED_GRADIENT
             GIZMO_GPU_ENSURE_ALL_FRESH();
             try {
@@ -1792,6 +1794,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
 #ifdef MHD_CONSTRAINED_GRADIENT
         if(gizmo_controlled_stop_local_reason() == NULL) {
+            if(n_act > 0) {
             const int ip = in_place ? 1 : 0;
             const int need_cg_sync = (!in_place && (grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS)) ? 1 : 0;
             GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1854,6 +1857,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 (void) grad_stream_d2h_scatter(d_cg_sync, act_host, n_act, unpack_cg);
                 gpu_particles_arena_invalidate();
             }
+            }
 
             for(size_t z = 0; z < zero_mass_gas.size(); z++) {
                 const int i = zero_mass_gas[z];
@@ -1884,7 +1888,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     /* Post-iter Finalize GPU Kernel (construct_gradient + conduction/viscosity +
      * slope limiters + turb_diff + RT kappas & flux limiters) using the shared
      * single-source-of-truth helpers in gradient_functions.h / rt_functions.h. */
-    if(gizmo_controlled_stop_local_reason() == NULL) {
+    if(n_act > 0 && gizmo_controlled_stop_local_reason() == NULL) {
         const int ip = in_place ? 1 : 0;
         GIZMO_GPU_ENSURE_ALL_FRESH();
         try {
@@ -2226,27 +2230,44 @@ void hydro_gradient_calc(void)
     }
 
 #if GIZMO_GRADIENTS_GPU_PIPELINE
-    if(corridor_built_csr
+    /* Collective entry gate: all ranks must agree before entering hydro_gradient_calc_gpu_pipeline()
+     * so MHD-CG inter-iteration ghost exchanges never mix host and device pack_device callbacks
+     * across ranks when one rank falls below GPU_OFFLOAD_PARTICLE_LOOP (e.g. STARFORGE Step 83).
+     * Mode A + gizmo_sym_any_active_global is already collective (Mode B tiny-N skips with zero MPI). */
+    if(corridor_mode == GizmoHydroCorridorMode::MODE_A
+       && gizmo_sym_any_active_global
        && !gizmo_gpu_default_space_is_host()
        && !gizmo_hydro_corridor_mg_step()) {
-        const nlr_external_csr *corridor_csr_init = gizmo_hydro_corridor_external_csr();
-        if(corridor_csr_init != nullptr
-           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, corridor_csr_init->num_active)) {
-            const int n_act = corridor_csr_init->num_active;
-            const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
-            bool staging_ok = in_place;
-            if(!in_place) {
-                void *s0 = nullptr, *s1 = nullptr;
-                size_t sb = 0;
-                staging_ok = (gizmo_gpu_copy_staging_get_slots(&s0, &s1, &sb) != 0
-                              && sb >= sizeof(GradCompactIn) && sb >= sizeof(GradCompactOut));
-            }
+        const nlr_external_csr *corridor_csr_init = corridor_built_csr ? gizmo_hydro_corridor_external_csr() : nullptr;
+        const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
+        const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
+        int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
+        bool staging_ok = in_place;
+        if(local_ready && n_act > 0 && !in_place) {
+            void *s0 = nullptr, *s1 = nullptr;
+            size_t sb = 0;
+            staging_ok = (gizmo_gpu_copy_staging_get_slots(&s0, &s1, &sb) != 0
+                          && sb >= sizeof(GradCompactIn) && sb >= sizeof(GradCompactOut));
+        }
+        GradDevPoolLease lease;
+        if(local_ready && n_act > 0) {
             const size_t d_accums_est = (size_t)n_act * sizeof(struct GasGraddata_out_);
-            GradDevPoolLease lease;
-            if(staging_ok && grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
+            if(!staging_ok || !grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
+                local_ready = 0;
+            }
+        }
+        int gate_in[2]  = { local_ready, -n_act };
+        int gate_out[2] = { local_ready, -n_act };
+        if(NTask > 1) {
+            MPI_Allreduce(gate_in, gate_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+        const int all_ready = gate_out[0];
+        const int max_n_act = -gate_out[1];
+        if(all_ready && max_n_act > 0
+           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act)) {
                 std::vector<int> zero_mass_gas;
                 bool zm_done_gpu = false;
-                if(in_place && n_active_list > 0) {
+                if(in_place && n_active_list > 0 && gizmo_particle_storage_is_device_resident()) {
                     int *d_act = (int *) gizmo_gpu_alloc_device((size_t)n_active_list * sizeof(int), "grad_zm_act");
                     int *d_zm  = d_act ? (int *) gizmo_gpu_alloc_device((size_t)n_active_list * sizeof(int), "grad_zm_out") : nullptr;
                     int *d_cnt = d_zm  ? (int *) gizmo_gpu_alloc_device(sizeof(int), "grad_zm_cnt") : nullptr;
@@ -2303,7 +2324,6 @@ void hydro_gradient_calc(void)
                 cpu_chain_sync(t1);
                 (void)t0; (void)t1;
                 return;
-            }
         }
     }
 #endif

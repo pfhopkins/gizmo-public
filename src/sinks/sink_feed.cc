@@ -150,7 +150,7 @@ void sink_feed_loop(void)
     /* ---------- engine: build active list ---------- */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!nlr_build_active_list(SinkFeedSpec::is_active,
+    if(!sink_build_active_list(SinkFeedSpec::is_active,
                                &active_list, &num_active,
                                "sinkfeed_active_list")) {
         cpu_charge(CPU_SINK_FEEDSWK, measure_time());

@@ -199,6 +199,8 @@ struct gpu_rt_walk_data_t {
     double  *src_lum_ion;         /* [NumPart * CHIMES_LOCAL_UV_NBINS] */
 #endif
 };
+#elif defined(RT_USE_TREECOL_FOR_NH)
+#include "../eos/eos_functions.h"
 #endif
 
 /* Sink radiation payload.  Pre-computed on CPU before the kernel
@@ -403,6 +405,92 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
     if(!gravity_last_ninter_is_enabled() || !active_list || !grav_work_start || n_active <= 0) {return;}
     long long bin_sum[TIMEBINS] = {0};
     long long bin_cnt[TIMEBINS] = {0};
+    bool reduced_on_gpu = false;
+    if(gizmo_particle_storage_is_device_resident()
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))
+    {
+        const size_t idx_b = (size_t) n_active * sizeof(int);
+        const size_t wrk_b = (size_t) n_active * sizeof(float);
+        const size_t red_b = (size_t) (2 * TIMEBINS) * sizeof(unsigned long long);
+        if(gizmo_device_has_room(idx_b + wrk_b + red_b + 64u, 0.5)) {
+            int *d_idx = (int *) gizmo_gpu_alloc_device(idx_b, "grav_means_idx");
+            float *d_wrk = d_idx ? (float *) gizmo_gpu_alloc_device(wrk_b, "grav_means_wrk") : nullptr;
+            unsigned long long *d_red = d_wrk ? (unsigned long long *) gizmo_gpu_alloc_device(red_b, "grav_means_red") : nullptr;
+            if(d_red) {
+                const Kokkos::DefaultExecutionSpace exec;
+                unsigned long long h_red[2 * TIMEBINS] = {0};
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t) n_active),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<float*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wrk, (size_t) n_active),
+                                      Kokkos::View<const float*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_start, (size_t) n_active));
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)),
+                                      0ULL);
+                    const struct particle_data *kp = P;
+                    const int team_sz = gizmo_gpu_default_space_is_host() ? 1 : 256;
+                    const int n_teams = (n_active > 65536) ? 256 : ((n_active + 255) / 256);
+                    using TeamPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+                    using ScratchView = Kokkos::View<unsigned long long*,
+                        Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                        Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    const size_t shmem_b = ScratchView::shmem_size(2 * TIMEBINS);
+                    TeamPol pol(exec, n_teams, team_sz);
+                    pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
+                    Kokkos::parallel_for("gpu_grav_note_active_means", pol,
+                                         KOKKOS_LAMBDA(const TeamPol::member_type &team) {
+                        ScratchView s_red(team.team_scratch(0), 2 * TIMEBINS);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                             [&](const int k) { s_red(k) = 0ULL; });
+                        team.team_barrier();
+                        const int tid = team.league_rank();
+                        const int ntm = team.league_size();
+                        const int lo = (int) (((long long) tid * (long long) n_active) / (long long) ntm);
+                        const int hi = (int) (((long long) (tid + 1) * (long long) n_active) / (long long) ntm);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lo, hi),
+                                             [&](const int ii) {
+                            const int i = d_idx[ii];
+                            const double dw = (double) kp[i].GravWork - (double) d_wrk[ii];
+                            if(dw > 0.0) {
+                                const int tb = (int) kp[i].TimeBin;
+                                if(tb >= 0 && tb < TIMEBINS) {
+                                    Kokkos::atomic_add(&s_red(tb), (unsigned long long) (dw + 0.5));
+                                    Kokkos::atomic_add(&s_red(TIMEBINS + tb), 1ULL);
+                                }
+                            }
+                        });
+                        team.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                             [&](const int k) {
+                            const unsigned long long v = s_red(k);
+                            if(v) {Kokkos::atomic_add(&d_red[k], v);}
+                        });
+                    });
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<unsigned long long*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
+                                      Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
+                    exec.fence("gpu_grav_note_active_means");
+                    if(!gizmo_gpu_check_last_error("gpu_grav_note_active_means", n_active, 0)) {
+                        for(int tb = 0; tb < TIMEBINS; tb++) {
+                            bin_sum[tb] = (long long) h_red[tb];
+                            bin_cnt[tb] = (long long) h_red[TIMEBINS + tb];
+                        }
+                        reduced_on_gpu = true;
+                    }
+                } catch(const std::exception &) {
+                    try {exec.fence("gpu_grav_note_active_means_err");} catch(...) {}
+                }
+            }
+            if(d_red) {gizmo_gpu_free_device(d_red);}
+            if(d_wrk) {gizmo_gpu_free_device(d_wrk);}
+            if(d_idx) {gizmo_gpu_free_device(d_idx);}
+        }
+    }
+    if(!reduced_on_gpu)
+    {
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active)) {
 #pragma omp parallel
@@ -446,6 +534,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
             }
         }
     }
+    }
     long long max_mean = 0;
     for(int tb = 0; tb < TIMEBINS; tb++) {
         if(bin_cnt[tb] > 0) {
@@ -487,21 +576,24 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
 {
     if(!gravity_last_ninter_is_enabled() || !idx || n_active <= 0) {return 0;}
     const long long per_part_cap = (long long) All.GravityHostWalkMaxWork;
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-    /* On coherent system-memory GPUs, small cooperative walks (1-4 teams reading lazy
-     * sources over C2C) run 2-5x slower than host OpenMP threads below ~25-40M interactions;
-     * require >= 64 active elements and ~29.5M estimated interactions (1800x default 16384),
-     * or a truly extreme recorded single-element walk (>= 1024x, ~16.8M interactions). */
-    static constexpr long long GRAV_HOST_WALK_RANK_WORK_MULT = 1800LL;
-    static constexpr long long GRAV_HOST_WALK_SINGLE_MULT    = 1024LL;
-    static constexpr int       GRAV_HOST_WALK_MIN_ACTIVE     = 64;
-    const long long rank_work_cap = per_part_cap * GRAV_HOST_WALK_RANK_WORK_MULT;
-    const long long single_cap    = per_part_cap * GRAV_HOST_WALK_SINGLE_MULT;
-    unsigned int max_known = 0u;
-    const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
-    return ((long long) max_known >= single_cap ||
-            (n_active >= GRAV_HOST_WALK_MIN_ACTIVE && est_total >= rank_work_cap)) ? 1 : 0;
-#else
+    if(gizmo_gpu_memory_is_host_coherent()) {
+        /* On coherent CPU+GPU machines (Grace-Hopper/Blackwell), tiny-N cooperative GPU
+         * walks (< 64 actives) pay full-tree device node-drift + low-occupancy walk overhead
+         * and run much slower than host OpenMP threads; keep MIN_ACTIVE=64 and high single_cap
+         * for both system-memory and HBM modes. Under HBM residency, scale the rank-work
+         * crossover with GizmoRanksPerGpu (256x at 1 rank/GPU; 512x at 2 ranks/GPU so shared
+         * GPUs do not oversubscribe mid-N walks). */
+        const long long rpg = (GizmoRanksPerGpu > 1) ? (long long) GizmoRanksPerGpu : 1LL;
+        const long long rank_mult = gizmo_particle_storage_is_device_resident() ? (256LL * rpg) : 1800LL;
+        static constexpr long long GRAV_HOST_WALK_SINGLE_MULT = 1024LL;
+        static constexpr int       GRAV_HOST_WALK_MIN_ACTIVE  = 64;
+        const long long rank_work_cap = per_part_cap * rank_mult;
+        const long long single_cap    = per_part_cap * GRAV_HOST_WALK_SINGLE_MULT;
+        unsigned int max_known = 0u;
+        const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
+        return ((long long) max_known >= single_cap ||
+                (n_active >= GRAV_HOST_WALK_MIN_ACTIVE && est_total >= rank_work_cap)) ? 1 : 0;
+    }
     /* Discrete-GPU rank-local work cap: 576 * GravityHostWalkMaxWork (~9.4M interactions at
      * default 16384), plus 4x recorded single-element straggler override. */
     static constexpr long long GRAV_HOST_WALK_RANK_WORK_MULT = 576LL;
@@ -511,7 +603,6 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
     unsigned int max_known = 0u;
     const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
     return ((long long) max_known >= single_cap || est_total >= rank_work_cap) ? 1 : 0;
-#endif
 }
 
 /* Compact device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf().
@@ -3359,63 +3450,198 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * order stays strictly ascending in ActiveParticleList position `a`. */
     int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
     int num_active = 0;
-    int cand_pos_ok = 1;
-#ifdef _OPENMP
-    const int use_omp_cand = (num_active_total >= 8192) &&
-        gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_active_total);
-    if(use_omp_cand) {
-        const int nthr = omp_get_max_threads();
-        std::vector<std::vector<int>> thr_pos;
-        try {
-            thr_pos.resize((size_t) nthr);
-            int omp_oom = 0;
-            #pragma omp parallel
-            {
-                const int tid = omp_get_thread_num();
-                const int nt  = omp_get_num_threads();
-                const int lo  = (int) (((long long) tid * num_active_total) / nt);
-                const int hi  = (int) (((long long) (tid + 1) * num_active_total) / nt);
-                auto &local = thr_pos[(size_t) tid];
+    int cand_pos_ok = 0;
+    /* Fast HBM-resident GPU candidate pre-filter: avoids host-fabric scans over P[]
+     * (and TreeforceCandidateFrozen) on large active sets when P[] lives in device HBM.
+     * Invariant: gravtree.cc zeroes ProcessedFlag[ActiveParticleList[a]] immediately before
+     * calling gpu_gravtree_walk_primary() at Ewald_iter==0. */
+    if(gizmo_particle_storage_is_device_resident()
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) num_active_total))
+    {
+        int frozen_n = 0;
+        const unsigned char *h_frozen = gravity_treeforce_candidate_frozen_data(&frozen_n);
+        const bool have_frozen = (h_frozen != nullptr && frozen_n >= num_active_total);
+        const size_t act_b = (size_t) num_active_total * sizeof(int);
+        const size_t frz_b = have_frozen ? ((size_t) num_active_total * sizeof(unsigned char)) : 0u;
+        const size_t flg_b = (size_t) num_active_total * sizeof(unsigned char);
+        if(gizmo_device_has_room(3u * act_b + frz_b + flg_b + 64u, 0.5)) {
+            int *d_act = (int *) gizmo_gpu_alloc_device(act_b, "grav_cand_act");
+            int *d_out_idx = nullptr;
+            int *d_out_pos = nullptr;
+            int *d_ccnt = nullptr;
+            int *d_coff = nullptr;
+            unsigned char *d_keep = d_act ? (unsigned char *) gizmo_gpu_alloc_device(flg_b, "grav_cand_keep") : nullptr;
+            unsigned char *d_frz = (d_keep && have_frozen) ? (unsigned char *) gizmo_gpu_alloc_device(frz_b, "grav_cand_frz") : nullptr;
+            if(d_keep && (!have_frozen || d_frz)) {
+                const Kokkos::DefaultExecutionSpace exec;
+                int h_cnt = 0;
                 try {
-                    for(int a = lo; a < hi; a++) {
-                        const int i = ActiveParticleList[a];
-                        if(ProcessedFlag[i]) {continue;}
-                        if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
-                        local.push_back(a);
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, (size_t) num_active_total),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t) num_active_total));
+                    if(have_frozen) {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_frz, (size_t) num_active_total),
+                                          Kokkos::View<const unsigned char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_frozen, (size_t) num_active_total));
                     }
-                } catch(const std::bad_alloc &) {
-                    #pragma omp atomic write
-                    omp_oom = 1;
+                    struct particle_data *kp = P;
+                    const int k_hermite =
+#ifdef HERMITE_INTEGRATION
+                        HermiteOnlyFlag ? 1 : 0;
+#else
+                        0;
+#endif
+                    const bool k_have_frz = have_frozen;
+                    Kokkos::parallel_reduce("gpu_grav_cand_mark", Kokkos::RangePolicy<>(exec, 0, num_active_total),
+                                         KOKKOS_LAMBDA(const int a, int &kept) {
+                        const int i = d_act[a];
+                        unsigned char keep = 1u;
+                        if(kp[i].Mass <= 0) {keep = 0u;}
+#ifdef HERMITE_INTEGRATION
+                        if(keep && k_hermite && !eligible_for_hermite(i, kp)) {keep = 0u;}
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                        if(keep && k_have_frz && !d_frz[a]) {keep = 0u;}
+#else
+                        (void) k_have_frz;
+#endif
+                        d_keep[a] = keep;
+                        kept += (int)keep;
+                    }, h_cnt);
+                    exec.fence("gpu_grav_cand_mark");
+                    if(!gizmo_gpu_check_last_error("gpu_grav_cand_mark", num_active_total, 0)
+                       && h_cnt >= 0 && h_cnt <= num_active_total)
+                    {
+                        bool compact_ok = true;
+                        num_active = h_cnt;
+                        if(num_active == num_active_total) {
+                            memcpy(idx_host, ActiveParticleList.data(), (size_t)num_active * sizeof(int));
+                            if(gravity_walk_route_to_host(num_active)) {
+                                g_grav_host_cand_pos.resize((size_t)num_active);
+                                for(int a = 0; a < num_active; a++) g_grav_host_cand_pos[(size_t)a] = a;
+                            }
+                        } else if(num_active > 0) {
+                            const int chunk = 256;
+                            const int n_chunks = (num_active_total + chunk - 1) / chunk;
+                            d_ccnt = (int *)gizmo_gpu_alloc_device((size_t)n_chunks * sizeof(int), "grav_cand_ccnt");
+                            d_coff = d_ccnt ? (int *)gizmo_gpu_alloc_device((size_t)(n_chunks + 1) * sizeof(int), "grav_cand_coff") : nullptr;
+                            d_out_idx = d_coff ? (int *)gizmo_gpu_alloc_device(act_b, "grav_cand_idx") : nullptr;
+                            d_out_pos = d_out_idx ? (int *)gizmo_gpu_alloc_device(act_b, "grav_cand_pos") : nullptr;
+                            if(!d_out_pos) {
+                                num_active = 0; compact_ok = false;
+                            } else {
+                                Kokkos::parallel_for("gpu_grav_cand_chunk_count", Kokkos::RangePolicy<>(exec, 0, n_chunks), KOKKOS_LAMBDA(const int c) {
+                                    int n = 0;
+                                    const int lo = c * chunk;
+                                    const int hi = (lo + chunk < num_active_total) ? lo + chunk : num_active_total;
+                                    for(int a = lo; a < hi; a++) n += (int)d_keep[a];
+                                    d_ccnt[c] = n;
+                                });
+                                std::vector<int> h_ccnt((size_t)n_chunks), h_coff((size_t)n_chunks + 1, 0);
+                                Kokkos::deep_copy(exec,
+                                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_ccnt.data(), h_ccnt.size()),
+                                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ccnt, h_ccnt.size()));
+                                exec.fence("gpu_grav_cand_chunk_counts");
+                                for(int c = 0; c < n_chunks; c++) h_coff[(size_t)c + 1] = h_coff[(size_t)c] + h_ccnt[(size_t)c];
+                                Kokkos::deep_copy(exec,
+                                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_coff, h_coff.size()),
+                                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_coff.data(), h_coff.size()));
+                                Kokkos::parallel_for("gpu_grav_cand_chunk_place", Kokkos::RangePolicy<>(exec, 0, n_chunks), KOKKOS_LAMBDA(const int c) {
+                                    int w = d_coff[c];
+                                    const int lo = c * chunk;
+                                    const int hi = (lo + chunk < num_active_total) ? lo + chunk : num_active_total;
+                                    for(int a = lo; a < hi; a++) if(d_keep[a]) {d_out_idx[w] = d_act[a]; d_out_pos[w++] = a;}
+                                });
+                                Kokkos::deep_copy(exec,
+                                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(idx_host, (size_t)num_active),
+                                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out_idx, (size_t)num_active));
+                                if(gravity_walk_route_to_host(num_active)) {
+                                    g_grav_host_cand_pos.resize((size_t)num_active);
+                                    Kokkos::deep_copy(exec,
+                                        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_grav_host_cand_pos.data(), (size_t)num_active),
+                                        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out_pos, (size_t)num_active));
+                                }
+                                exec.fence("gpu_grav_cand_chunked");
+                                if(gizmo_gpu_check_last_error("gpu_grav_cand_chunked", num_active_total, 0)) {
+                                    num_active = 0; compact_ok = false;
+                                }
+                            }
+                        }
+                        if(compact_ok) {cand_pos_ok = 1;}
+                    }
+                } catch(const std::exception &) {
+                    try {exec.fence("gpu_grav_cand_err");} catch(...) {}
+                    g_grav_host_cand_pos.clear();
+                    num_active = 0;
+                    cand_pos_ok = 0;
                 }
             }
-            if(omp_oom) {
-                cand_pos_ok = 0;
-            } else {
-                std::vector<int> offsets((size_t) nthr + 1, 0);
-                for(int t = 0; t < nthr; t++) {offsets[(size_t) t + 1] = offsets[(size_t) t] + (int) thr_pos[(size_t) t].size();}
-                num_active = offsets[(size_t) nthr];
-                if(num_active > 0) {
-                    g_grav_host_cand_pos.resize((size_t) num_active);
-                    #pragma omp parallel for schedule(static)
-                    for(int t = 0; t < nthr; t++) {
-                        const auto &local = thr_pos[(size_t) t];
-                        const int base = offsets[(size_t) t];
-                        for(size_t k = 0; k < local.size(); k++) {
-                            const int a = local[k];
-                            g_grav_host_cand_pos[(size_t) (base + (int) k)] = a;
-                            idx_host[base + (int) k] = ActiveParticleList[a];
+            if(d_frz)     {gizmo_gpu_free_device(d_frz);}
+            if(d_keep)    {gizmo_gpu_free_device(d_keep);}
+            if(d_coff)    {gizmo_gpu_free_device(d_coff);}
+            if(d_ccnt)    {gizmo_gpu_free_device(d_ccnt);}
+            if(d_out_pos) {gizmo_gpu_free_device(d_out_pos);}
+            if(d_out_idx) {gizmo_gpu_free_device(d_out_idx);}
+            if(d_act)     {gizmo_gpu_free_device(d_act);}
+        }
+    }
+#ifdef _OPENMP
+    if(!cand_pos_ok) {
+        const int use_omp_cand = (num_active_total >= 8192) &&
+            gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_active_total);
+        if(use_omp_cand) {
+            cand_pos_ok = 1;
+            const int nthr = omp_get_max_threads();
+            std::vector<std::vector<int>> thr_pos;
+            try {
+                thr_pos.resize((size_t) nthr);
+                int omp_oom = 0;
+                #pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    const int nt  = omp_get_num_threads();
+                    const int lo  = (int) (((long long) tid * num_active_total) / nt);
+                    const int hi  = (int) (((long long) (tid + 1) * num_active_total) / nt);
+                    auto &local = thr_pos[(size_t) tid];
+                    try {
+                        for(int a = lo; a < hi; a++) {
+                            const int i = ActiveParticleList[a];
+                            if(ProcessedFlag[i]) {continue;}
+                            if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
+                            local.push_back(a);
+                        }
+                    } catch(const std::bad_alloc &) {
+                        #pragma omp atomic write
+                        omp_oom = 1;
+                    }
+                }
+                if(omp_oom) {
+                    cand_pos_ok = 0;
+                } else {
+                    std::vector<int> offsets((size_t) nthr + 1, 0);
+                    for(int t = 0; t < nthr; t++) {offsets[(size_t) t + 1] = offsets[(size_t) t] + (int) thr_pos[(size_t) t].size();}
+                    num_active = offsets[(size_t) nthr];
+                    if(num_active > 0) {
+                        g_grav_host_cand_pos.resize((size_t) num_active);
+                        #pragma omp parallel for schedule(static)
+                        for(int t = 0; t < nthr; t++) {
+                            const auto &local = thr_pos[(size_t) t];
+                            const int base = offsets[(size_t) t];
+                            for(size_t k = 0; k < local.size(); k++) {
+                                const int a = local[k];
+                                g_grav_host_cand_pos[(size_t) (base + (int) k)] = a;
+                                idx_host[base + (int) k] = ActiveParticleList[a];
+                            }
                         }
                     }
                 }
+            } catch(const std::bad_alloc &) {
+                cand_pos_ok = 0;
             }
-        } catch(const std::bad_alloc &) {
-            cand_pos_ok = 0;
         }
-    } else
-#endif
-    {
-        cand_pos_ok = 0;
     }
+#endif
     if(!cand_pos_ok) {
         g_grav_host_cand_pos.clear();
         num_active = 0;
@@ -4574,5 +4800,418 @@ extern "C" int gpu_ewald_walk_primary(void)
 extern "C" int gpu_ewald_walk_primary(void) {return 0;}
 
 #endif
+
+/* =========================================================================
+ * HBM-resident gravity bookkeeping & finalization kernels
+ * ========================================================================= */
+extern "C" int gpu_refresh_old_acc(void)
+{
+    const int n = NumPart;
+    if(n <= 0) {return 1;}
+    if(!P || !gizmo_particle_storage_is_device_resident()
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n)) {return 0;}
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        struct particle_data *kp = P;
+        Kokkos::parallel_for("gpu_refresh_old_acc", Kokkos::RangePolicy<>(exec, 0, n),
+                             KOKKOS_LAMBDA(const int i) {
+            kp[i].OldAcc = kp[i].OldAcc_LatestWalk;
+        });
+        exec.fence("gpu_refresh_old_acc");
+        return gizmo_gpu_check_last_error("gpu_refresh_old_acc", n, 0) == 0 ? 1 : 0;
+    } catch(const std::exception &) {
+        try {exec.fence("gpu_refresh_old_acc_err");} catch(...) {}
+        return 0;
+    }
+}
+
+extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, int hermite_only,
+                                         unsigned char *frozen_cand_out,
+                                         float *grav_work_out, signed char *grav_work_bin_out,
+                                         MyFloat *feedback_time_out,
+                                         MyFloat *stellar_r_out, MyFloat *stellar_cand_out)
+{
+    (void) hermite_only;
+    if(n_active <= 0) {return 1;}
+    if(!active_list || !P) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident()
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+
+    const bool want_frz = (frozen_cand_out != nullptr);
+    const bool want_wrk = (grav_work_out != nullptr && grav_work_bin_out != nullptr);
+    const bool want_fb  = (feedback_time_out != nullptr);
+    const bool want_st  = (stellar_r_out != nullptr && stellar_cand_out != nullptr);
+    const size_t n = (size_t) n_active;
+    const size_t need_b = n * (sizeof(int)
+                               + (want_frz ? sizeof(unsigned char) : 0u)
+                               + (want_wrk ? (sizeof(float) + sizeof(signed char)) : 0u)
+                               + (want_fb ? sizeof(MyFloat) : 0u)
+                               + (want_st ? (2u * sizeof(MyFloat)) : 0u)) + 64u;
+    if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
+
+    int *d_act = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_pre_act");
+    unsigned char *d_frz = (d_act && want_frz) ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_pre_frz") : nullptr;
+    float *d_wrk = (d_act && want_wrk) ? (float *) gizmo_gpu_alloc_device(n * sizeof(float), "grav_pre_wrk") : nullptr;
+    signed char *d_bin = (d_wrk && want_wrk) ? (signed char *) gizmo_gpu_alloc_device(n * sizeof(signed char), "grav_pre_bin") : nullptr;
+    MyFloat *d_fb = (d_act && want_fb) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_fb") : nullptr;
+    MyFloat *d_sr = (d_act && want_st) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sr") : nullptr;
+    MyFloat *d_sc = (d_sr && want_st) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sc") : nullptr;
+    const bool alloc_ok = (d_act != nullptr)
+        && (!want_frz || d_frz != nullptr)
+        && (!want_wrk || (d_wrk != nullptr && d_bin != nullptr))
+        && (!want_fb  || d_fb  != nullptr)
+        && (!want_st  || (d_sr != nullptr && d_sc != nullptr));
+
+    int ok = 0;
+    if(alloc_ok) {
+        const Kokkos::DefaultExecutionSpace exec;
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, n),
+                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            struct particle_data *kp = P;
+            Kokkos::parallel_for("gpu_gravtree_prewalk_init", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                 KOKKOS_LAMBDA(const int ii) {
+                const int i = d_act[ii];
+                if(want_wrk) {
+                    d_wrk[ii] = kp[i].GravWork;
+                    d_bin[ii] = kp[i].MinGravWorkBin;
+                }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                if(want_frz) {
+                    unsigned char need = 0u;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    if(kp[i].Type == 4
+#ifdef HERMITE_INTEGRATION
+                       && !eligible_for_hermite(i, kp)
+#endif
+                       && (timestep_dilation_factor(i, kp) < 1. || kp[i].StellarDilationCandidate < 1.)) {need = 1u;}
+#endif
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+                    if(!need && kp[i].Type == 5) {need = 1u;}
+#endif
+                    if(!need && kp[i].time_since_last_treeforce >= kp[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE) {need = 1u;}
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                    else if(!need && kp[i].Type == 0 && kp[i].time_since_last_treeforce >= kp[i].Min_Sink_FeedbackTime) {need = 1u;}
+#endif
+                    d_frz[ii] = need;
+                }
+#if defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+                if(want_fb) {d_fb[ii] = kp[i].Min_Sink_FeedbackTime;}
+#endif
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                if(want_st) {
+                    d_sr[ii] = kp[i].StellarDilationRadius;
+                    d_sc[ii] = kp[i].StellarDilationCandidate;
+                }
+#endif
+            });
+            if(want_frz) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<unsigned char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(frozen_cand_out, n),
+                                  Kokkos::View<const unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_frz, n));
+            }
+            if(want_wrk) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<float*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_out, n),
+                                  Kokkos::View<const float*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wrk, n));
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<signed char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_bin_out, n),
+                                  Kokkos::View<const signed char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bin, n));
+            }
+            if(want_fb) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(feedback_time_out, n),
+                                  Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_fb, n));
+            }
+            if(want_st) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(stellar_r_out, n),
+                                  Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sr, n));
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(stellar_cand_out, n),
+                                  Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sc, n));
+            }
+            exec.fence("gpu_gravtree_prewalk_init");
+            if(!gizmo_gpu_check_last_error("gpu_gravtree_prewalk_init", n_active, 0)) {ok = 1;}
+        } catch(const std::exception &) {
+            try {exec.fence("gpu_gravtree_prewalk_init_err");} catch(...) {}
+            ok = 0;
+        }
+    }
+    if(d_sc)  {gizmo_gpu_free_device(d_sc);}
+    if(d_sr)  {gizmo_gpu_free_device(d_sr);}
+    if(d_fb)  {gizmo_gpu_free_device(d_fb);}
+    if(d_bin) {gizmo_gpu_free_device(d_bin);}
+    if(d_wrk) {gizmo_gpu_free_device(d_wrk);}
+    if(d_frz) {gizmo_gpu_free_device(d_frz);}
+    if(d_act) {gizmo_gpu_free_device(d_act);}
+    return ok;
+}
+
+extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int hermite_only,
+                                     int update_old_acc, const unsigned char *frozen_cand,
+                                     int *binary_replay_ii_out, int binary_replay_cap,
+                                     int *n_binary_replay_out)
+{
+    if(n_binary_replay_out) {*n_binary_replay_out = 0;}
+#if defined(SELFGRAVITY_OFF) || defined(COUNT_MASS_IN_GRAVTREE) || defined(SPECIAL_POINT_WEIGHTED_MOTION) \
+    || (defined(COSMIC_RAY_SUBGRID_LEBRON) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+    (void) active_list; (void) n_active; (void) hermite_only; (void) update_old_acc;
+    (void) frozen_cand; (void) binary_replay_ii_out; (void) binary_replay_cap;
+    return 0;
+#else
+    if(n_active <= 0) {return 1;}
+    if(!active_list || !P) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident()
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    if(!binary_replay_ii_out || binary_replay_cap <= 0 || !n_binary_replay_out) {return 0;}
+#else
+    (void) binary_replay_ii_out; (void) binary_replay_cap;
+#endif
+    const bool have_frz = (frozen_cand != nullptr);
+    const size_t n = (size_t) n_active;
+    const size_t need_b = n * sizeof(int) + (have_frz ? n * sizeof(unsigned char) : 0u)
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        + (size_t) (binary_replay_cap + 1) * sizeof(int)
+#endif
+        + 64u;
+    if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
+
+    int *d_act = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_fin_act");
+    unsigned char *d_frz = (d_act && have_frz) ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_fin_frz") : nullptr;
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    int *d_bin_ii = (d_act && (!have_frz || d_frz)) ? (int *) gizmo_gpu_alloc_device((size_t) binary_replay_cap * sizeof(int), "grav_fin_bin") : nullptr;
+    int *d_bin_cnt = d_bin_ii ? (int *) gizmo_gpu_alloc_device(sizeof(int), "grav_fin_bcnt") : nullptr;
+    const bool alloc_ok = (d_bin_cnt != nullptr);
+#else
+    const bool alloc_ok = (d_act != nullptr) && (!have_frz || d_frz != nullptr);
+#endif
+    int ok = 0;
+    if(alloc_ok) {
+        const Kokkos::DefaultExecutionSpace exec;
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, n),
+                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            if(have_frz) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_frz, n),
+                                  Kokkos::View<const unsigned char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(frozen_cand, n));
+            }
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bin_cnt, 1),
+                              0);
+#endif
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int k_hermite = hermite_only;
+            const int k_upd_old = update_old_acc;
+            const bool k_have_frz = have_frz;
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+            const int k_bin_cap = binary_replay_cap;
+#endif
+            Kokkos::parallel_for("gpu_gravtree_finalize", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                 KOKKOS_LAMBDA(const int ii) {
+                const int i = d_act[ii];
+#ifdef HERMITE_INTEGRATION
+                if(k_hermite && !eligible_for_hermite(i, kp)) {return;}
+#else
+                (void) k_hermite;
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+                if(kp[i].Type == 5 && kp[i].is_in_a_binary == 1) {
+                    const int slot = Kokkos::atomic_fetch_add(d_bin_cnt, 1);
+                    if(slot < k_bin_cap) {d_bin_ii[slot] = ii;}
+                    return;
+                }
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                const double dt = get_particle_timestep_in_physical(i, kp);
+                if(k_have_frz && !d_frz[ii]) {
+#ifdef HERMITE_INTEGRATION
+                    if(k_hermite) {return;}
+#endif
+#ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
+                    kp[i].GravAccel_Retained += kp[i].GravJerk * (dt * All.cf_a2inv);
+                    kp[i].GravAccel = kp[i].GravAccel_Retained;
+#else
+                    kp[i].GravAccel += kp[i].GravJerk * (dt * All.cf_a2inv);
+#endif
+                    kp[i].time_since_last_treeforce += dt;
+                    return;
+                } else {
+                    kp[i].time_since_last_treeforce = dt;
+                }
+#else
+                (void) k_have_frz;
+#endif
+                kp[i].GravAccel *= All.G;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                if(kp[i].Type == 4) {kp[i].acc_of_nearest_special *= All.G;}
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+                kp[i].COM_GravAccel *= All.G;
+#endif
+#ifdef EVALPOTENTIAL
+                kp[i].Potential *= All.G;
+#ifdef BOX_PERIODIC
+                if(All.ComovingIntegrationOn) {
+                    kp[i].Potential -= All.G * 2.8372975 * pow(kp[i].Mass, 2.0 / 3)
+                        * pow(All.OmegaMatter * 3 * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits / (8 * M_PI * All.G), 1.0 / 3);
+                } else if(All.OmegaLambda > 0) {
+                    kp[i].Potential -= 0.5 * All.OmegaLambda * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits * (kp[i].Pos.norm_sq());
+                }
+#endif
+#ifdef PMGRID
+                kp[i].Potential += kp[i].PM_Potential;
+#endif
+#endif
+                if(k_upd_old) {
+                    auto accel_for_opening = kp[i].GravAccel;
+#ifdef PMGRID
+                    accel_for_opening += kp[i].GravPM;
+#endif
+                    kp[i].OldAcc_LatestWalk = accel_for_opening.norm() / All.G;
+                }
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                kp[i].tidal_tensorps *= All.G;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+                kp[i].GravJerk *= All.G;
+#endif
+#if defined(PMGRID) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+                kp[i].tidal_tensorps += kp[i].tidal_tensorpsPM;
+#endif
+#endif
+#if defined(RT_OTVET)
+                if(kp[i].Type == 0) {
+                    for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+                        const double trace = kc[i].ET[k_freq].trace();
+                        if(!(trace != trace) && (trace > 0)) {kc[i].ET[k_freq] /= trace;}
+                        else {kc[i].ET[k_freq].set_isotropic(1. / 3.);}
+                    }
+                }
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+                if(kp[i].Type == 0) {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        kc[i].Rad_E_gamma[kf] *= kp[i].Mass / (kc[i].Density * All.cf_a3inv * C_LIGHT_CODE_REDUCED);
+                    }
+                }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+                if(kp[i].Type == 0) {kc[i].SubGrid_CosmicRayEnergyDensity *= cr_get_source_shieldfac(i, kp, kc);}
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+                if(kp[i].Type == 0) {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        kc[i].Rad_Flux[kf] *= kp[i].Mass / (kc[i].Density * All.cf_a3inv);
+                    }
+                }
+#if !defined(RT_DISABLE_RAD_PRESSURE)
+                if((kp[i].Type == 0) && (kp[i].Mass > 0)
+#ifdef HYDRO_MULTIFLUID_DM
+                   && (kp[i].FluidType != FLUID_DM)
+#endif
+                  )
+                {
+                    const double vol_inv = kc[i].Density * All.cf_a3inv / kp[i].Mass;
+                    const double h_i = kp[i].Get_Particle_Size() * All.cf_atime;
+                    const double sigma_eff_i = kp[i].Mass / (h_i * h_i);
+                    Vec3<double> radacc = {};
+                    for(int kfreq = 0; kfreq < N_RT_FREQ_BINS; kfreq++) {
+                        double f_slab = 1.0, erad_i = 0.0;
+                        const double kappa_rad = rt_kappa(i, kfreq, kp, kc);
+                        const double tau_eff = kappa_rad * sigma_eff_i;
+                        if(tau_eff > 1.e-4) {f_slab = (1. - exp(-tau_eff)) / tau_eff;}
+                        double acc_norm = kappa_rad * f_slab / C_LIGHT_CODE_REDUCED;
+#if defined(RT_LEBRON)
+                        acc_norm *= All.PhotonMomentum_Coupled_Fraction;
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+                        erad_i = kc[i].Rad_E_gamma_Pred[kfreq] * vol_inv;
+#endif
+                        const Vec3<double> flux_i = kc[i].Rad_Flux_Pred[kfreq] * vol_inv;
+                        const Vec3<double> vel_i = kc[i].VelPred * (1.0 / All.cf_atime);
+                        const double flux_mag2 = flux_i.norm_sq() + MIN_REAL_NUMBER;
+                        const double vdotflux = dot(vel_i, flux_i);
+                        const Vec3<double> vdot_h = (vel_i + flux_i * (vdotflux / flux_mag2)) * erad_i;
+                        radacc += (flux_i - vdot_h) * acc_norm;
+                    }
+#if defined(RT_RAD_PRESSURE_OUTPUT)
+                    kc[i].Rad_Accel = radacc;
+#else
+                    kp[i].GravAccel += radacc * (1.0 / All.cf_a2inv);
+#endif
+                }
+#endif
+#endif
+#ifdef RT_USE_TREECOL_FOR_NH
+                {
+                    double attenuation = 0.0, minimum_column = MAX_REAL_NUMBER;
+                    const double kappa_photoelectric = 500. * DMAX(1e-4, (kp[i].Metallicity[0] / All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(i, 0, kp, kc));
+                    for(int kbin = 0; kbin < RT_USE_TREECOL_FOR_NH; kbin++) {
+                        attenuation += exp(DMAX(-kp[i].ColumnDensityBins[kbin] * UNIT_SURFDEN_IN_CGS * kappa_photoelectric, -100));
+                        minimum_column = DMIN(minimum_column, kp[i].ColumnDensityBins[kbin]);
+                    }
+                    kp[i].SigmaEff = -log(attenuation / RT_USE_TREECOL_FOR_NH) / (kappa_photoelectric * UNIT_SURFDEN_IN_CGS);
+                    if(kp[i].SigmaEff < minimum_column) {kp[i].SigmaEff = minimum_column;}
+                }
+#endif
+#if !defined(BOX_PERIODIC) && !defined(PMGRID)
+                if(All.ComovingIntegrationOn) {kp[i].GravAccel += kp[i].Pos * (0.5 * All.OmegaMatter * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits);}
+                if(All.ComovingIntegrationOn == 0) {kp[i].GravAccel += kp[i].Pos * (All.OmegaLambda * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits);}
+#ifdef EVALPOTENTIAL
+                if(All.ComovingIntegrationOn) {kp[i].Potential -= 0.5 * All.OmegaMatter * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits * kp[i].Pos.norm_sq();}
+#endif
+#endif
+            });
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+            int h_bin_cnt = 0;
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_bin_cnt, 1),
+                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bin_cnt, 1));
+            exec.fence("gpu_gravtree_finalize_bcnt");
+            if(!gizmo_gpu_check_last_error("gpu_gravtree_finalize", n_active, 0)) {
+                if(h_bin_cnt > 0 && h_bin_cnt <= binary_replay_cap) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(binary_replay_ii_out, (size_t) h_bin_cnt),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bin_ii, (size_t) h_bin_cnt));
+                    exec.fence("gpu_gravtree_finalize_bin");
+                    *n_binary_replay_out = h_bin_cnt;
+                    ok = 1;
+                } else if(h_bin_cnt == 0) {
+                    *n_binary_replay_out = 0;
+                    ok = 1;
+                } else {
+                    /* Overflow: binary sinks > binary_replay_cap; signal host to replay all Type==5 binaries. */
+                    *n_binary_replay_out = -1;
+                    ok = 1;
+                }
+            }
+#else
+            exec.fence("gpu_gravtree_finalize");
+            if(!gizmo_gpu_check_last_error("gpu_gravtree_finalize", n_active, 0)) {ok = 1;}
+#endif
+        } catch(const std::exception &) {
+            try {exec.fence("gpu_gravtree_finalize_err");} catch(...) {}
+            ok = 0;
+        }
+    }
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    if(d_bin_cnt) {gizmo_gpu_free_device(d_bin_cnt);}
+    if(d_bin_ii)  {gizmo_gpu_free_device(d_bin_ii);}
+#endif
+    if(d_frz) {gizmo_gpu_free_device(d_frz);}
+    if(d_act) {gizmo_gpu_free_device(d_act);}
+    return ok;
+#endif
+}
 
 

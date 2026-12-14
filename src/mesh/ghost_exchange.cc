@@ -2524,9 +2524,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     int any_behind = 0;
     const bool skip_ti_cert = (gizmo_full_drift_ti() == ti_now_cert);
     const bool try_gpu_ti_cert = (!skip_ti_cert
-        && gizmo_particle_storage_device_reads_in_place() != 0
-        && gizmo_gpu_is_host_backend() == 0
-        && gizmo_gpu_memory_is_host_coherent() == 0
+        && gizmo_particle_storage_is_device_resident() != 0
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)total_send));
     if(skip_ti_cert || try_gpu_ti_cert) {
 #ifdef _OPENMP
@@ -4380,7 +4378,7 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
             int used_gpu_cls = 0;
             const int64_t tot_cls_slots = (int64_t)(ghost_send_home_count > 0 ? ghost_send_home_count : 0)
                                         + (int64_t)(NumGhostParticles > 0 ? NumGhostParticles : 0);
-            if(gizmo_particle_storage_device_reads_in_place() != 0
+            if(gizmo_particle_storage_is_device_resident() != 0
                && tot_cls_slots > 0 && tot_cls_slots <= (int64_t)INT_MAX
                && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (int)tot_cls_slots)) {
                 gpu_send_cls.resize((size_t)(ghost_send_home_count > 0 ? ghost_send_home_count : 0));
