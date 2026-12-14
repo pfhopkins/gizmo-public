@@ -906,13 +906,14 @@ double find_abundances_and_rates(double logT, double rho, int target, double shi
     if(!isfinite(logT)) {logT=Tmin;}    /* nan trap (just in case) */
     if(!isfinite(rho)) {logT=Tmin;}
 
-    if(logT <= Tmin)		/* everything neutral */
+    if(!isfinite(logT_input) || !isfinite(rho))		/* non-finite input: everything neutral */
     {
         nH0 = 1.0; nHe0 = yhelium(target, pp); nHp = 0; nHep = 0; nHepp = 0; n_elec = 1.e-22;
         *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
         *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 0, target, pp, cell);
         return 0;
     }
+    if(logT <= Tmin) {logT = Tmin + 0.5 * deltaT;} /* at or below the tables' edge: solve with the edge's rates, as CoolingRate does, not forced neutral */
     if(logT >= Tmax)		/* everything is ionized */
     {
         nH0 = 0; nHe0 = 0; nHp = 1.0; nHep = 0; nHepp = yhelium(target, pp); n_elec = nHp + 2.0 * nHepp;
