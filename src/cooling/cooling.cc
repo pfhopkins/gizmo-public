@@ -112,11 +112,16 @@ static KOKKOS_INLINE_FUNCTION void cr_shock_finish_cooling(int i, struct particl
 #endif
 #ifdef TRANSPORT_SUBCYCLE
 #include "../hydro/hydro_pair_types.h"
+static void transport_substep_kick_cr_gpu_release(void);
+#if defined(COSMIC_RAY_FLUID)
+void transport_subcycle_cr_gpu_buffers_release(void);
+#endif
 extern void hydro_substep_dev_cache_set_defer_out_dl(int);
 extern int  hydro_substep_dev_cache_note_stream_fenced(void);
 extern void hydro_substep_dev_cache_get_kick_views(int *, int **, void **, int *, void **, int *, int *, int *);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick(void);
+extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern int  hydro_substep_dev_cache_check_deferred_error(void);
 extern int  hydro_substep_dev_cache_pack_ghosts_device_enqueue(const Kokkos::DefaultExecutionSpace &exec,
                                                                const int *d_slots, char *d_buf, int n, size_t rb);
@@ -5040,6 +5045,9 @@ void gizmo_kokkos_finalize(void)
     transport_substep_geom_pool_release_all();
     hydro_substep_host_cache_release();
 #endif
+#if defined(GIZMO_GPU_COMPILER) && defined(COSMIC_RAY_FLUID) && defined(TRANSPORT_SUBCYCLE)
+    transport_subcycle_cr_gpu_buffers_release();
+#endif
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif
@@ -5154,6 +5162,92 @@ struct PhysicsTablesView gizmo_physics_tables_view(void)
  * downloads ONLY MPI-exported boundary rows between sub-steps, and flushes all
  * final active state back to P/CellP ONCE at the end of the step.
  * ============================================================================ */
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+static int *g_tsub_cr_active_device = nullptr;
+static int g_tsub_cr_active_cap = 0;
+
+static void transport_substep_kick_cr_gpu_release(void)
+{
+    if(g_tsub_cr_active_device) {gizmo_gpu_free_device(g_tsub_cr_active_device);}
+    g_tsub_cr_active_device = nullptr; g_tsub_cr_active_cap = 0;
+}
+
+int transport_substep_kick_cr_gpu_prepare(const int *active, int n_act)
+{
+    if(n_act <= 0 || !active || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_particle_storage_is_host_resident()
+       || gizmo_gpu_default_space_is_host()
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)
+       || hydro_substep_dev_cache_is_cells_active()) {return 0;}
+    if(n_act > g_tsub_cr_active_cap) {
+        int *next = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "tsub_cr_active");
+        if(!next) {return 0;}
+        if(g_tsub_cr_active_device) {gizmo_gpu_free_device(g_tsub_cr_active_device);}
+        g_tsub_cr_active_device = next; g_tsub_cr_active_cap = n_act;
+    }
+    /* The host list is reused and transport_level_sort_rows may permute it in
+     * place between macro-steps; prepare() is called once at sub-step 0, so
+     * this is exactly one H2D copy per macro-step. */
+    gizmo_gpu_copy_to_device(g_tsub_cr_active_device, active, (size_t)n_act * sizeof(int));
+    return 1;
+}
+
+int transport_subcycle_kick_cr_gpu(int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels)
+{
+    if(n_act <= 0 || n_act > g_tsub_cr_active_cap || !g_tsub_cr_active_device
+       || hydro_substep_dev_cache_is_cells_active()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place() || gizmo_particle_storage_is_host_resident()
+       || gizmo_gpu_default_space_is_host()
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int *active_d = g_tsub_cr_active_device;
+    const int use_levels_d = use_levels;
+    Kokkos::DefaultExecutionSpace exec;
+    try {
+        Kokkos::parallel_for("transport_substep_cr_kick", Kokkos::RangePolicy<>(exec, 0, n_act),
+            KOKKOS_LAMBDA(const int aa) {
+                const int i = active_d[aa];
+                if(P_d[i].Type != 0 || !(P_d[i].Mass > 0)) {return;}
+                const int span = use_levels_d ? transport_level_span_of_row(levels_now, aa) : 1;
+                const double dt = get_particle_timestep_in_physical(i, P_d) * sub_frac;
+                if(!(dt > 0)) {return;}
+                for(int s = 0; s < span; s++) {
+                    CosmicRay_Update_DriftKick(i, dt, 0, P_d, C_d);
+                    for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+                        C_d[i].CosmicRayEnergyPred[kb] = C_d[i].CosmicRayEnergy[kb];
+                        C_d[i].CosmicRayFluxPred[kb] = C_d[i].CosmicRayFlux[kb];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                        for(int ka = 0; ka < 2; ka++) {
+                            C_d[i].CosmicRayAlfvenEnergyPred[kb][ka] = C_d[i].CosmicRayAlfvenEnergy[kb][ka];
+                        }
+#endif
+                    }
+                }
+            });
+        exec.fence("transport_substep_cr_kick_fence");
+    } catch(...) {
+        gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_cr_gpu: kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("transport_substep_cr_kick", n_act, 0) != 0) {
+        gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_cr_gpu: post-launch GPU error", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 1;
+}
+#endif
+
+#if defined(COSMIC_RAY_FLUID)
+void transport_subcycle_cr_gpu_buffers_release(void)
+{
+#if !defined(RADTRANSFER)
+    transport_substep_kick_cr_gpu_release();
+#endif
+}
+#endif
+
 #ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
     && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))

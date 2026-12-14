@@ -13,6 +13,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../mesh/kernel.h"
 #include "../mesh/neighbor_list.h"
 #include "../mesh/sfc_tiles.h"
@@ -1256,8 +1257,160 @@ static int mg_solve_backend(double *x)
 /* ==================================================================================== */
 
 /* An accepted solve replaces the coefficients, the piece tokens and the envelopes together; anything else leaves the last accepted set. */
+struct mg_pre_mg_ghost_payload {
+    Mat3<MyDouble> grad_B;
+    int flag_cg;
+};
+
+static void mg_pre_mg_device_callback_failure(const char *reason)
+{
+    try {
+        Kokkos::fence("mg_pre_mg_callback_recover");
+    } catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "mg_pre_mg device callback: recovery fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009001, "mg_pre_mg device callback: recovery fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __FUNCTION__);
+}
+
+static void mg_pre_mg_pack(int index, char *dst)
+{
+    mg_pre_mg_ghost_payload p = {};
+    if(index < N_gas && P[index].Type == 0) {
+        p.grad_B = CellP[index].Gradients.B;
+        p.flag_cg = CellP[index].FlagForConstrainedGradients;
+    }
+    memcpy(dst, &p, sizeof(p));
+}
+
+static void mg_pre_mg_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    mg_pre_mg_ghost_payload p;
+    memcpy(&p, src, sizeof(p));
+    CellP[index].Gradients.B = p.grad_B;
+    CellP[index].FlagForConstrainedGradients = p.flag_cg;
+}
+
+static inline int mg_particle_storage_is_device_resident(void)
+{
+    return (gizmo_particle_storage_device_reads_in_place() && !gizmo_particle_storage_is_host_resident()) ? 1 : 0;
+}
+
+static int mg_pre_mg_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(rb != sizeof(mg_pre_mg_ghost_payload) || !mg_particle_storage_is_device_resident()) {return 0;}
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    const struct gas_cell_data *C_d = CellP;
+    const int n_gas = N_gas;
+    mg_pre_mg_ghost_payload *dst_arr = reinterpret_cast<mg_pre_mg_ghost_payload *>(d_buf);
+    try {
+        Kokkos::parallel_for("mg_pre_mg_pack_device", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(const int k) {
+            const int i = d_slots[k];
+            dst_arr[k] = {};
+            if(i >= 0 && i < n_gas && P_d[i].Type == 0) {
+                dst_arr[k].grad_B = C_d[i].Gradients.B;
+                dst_arr[k].flag_cg = C_d[i].FlagForConstrainedGradients;
+            }
+        });
+        Kokkos::fence("mg_pre_mg_pack_fence");
+    } catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "mg_pre_mg_pack_device: kernel launch/fence failed: %s", e.what());
+        mg_pre_mg_device_callback_failure(msg);
+        return -1;
+    } catch(...) {
+        mg_pre_mg_device_callback_failure("mg_pre_mg_pack_device: kernel launch/fence failed");
+        return -1;
+    }
+    return 1;
+}
+
+static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                   const int *, int)
+{
+    if(rb != sizeof(mg_pre_mg_ghost_payload) || !mg_particle_storage_is_device_resident()) {return 0;}
+    if(n == -2) {
+        try {
+            Kokkos::fence("mg_pre_mg_unpack_drain");
+        } catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "mg_pre_mg_unpack_device: drain fence failed: %s", e.what());
+            mg_pre_mg_device_callback_failure(msg);
+            return 0;
+        } catch(...) {
+            mg_pre_mg_device_callback_failure("mg_pre_mg_unpack_device: drain fence failed");
+            return 0;
+        }
+        return 1;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const mg_pre_mg_ghost_payload *src = reinterpret_cast<const mg_pre_mg_ghost_payload *>(d_buf);
+    try {
+        Kokkos::parallel_for("mg_pre_mg_unpack_device", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(const int k) {
+            const int i = d_slots[k];
+            if(i >= 0 && P_d[i].Type == 0) {
+                C_d[i].Gradients.B = src[k].grad_B;
+                C_d[i].FlagForConstrainedGradients = src[k].flag_cg;
+            }
+        });
+        Kokkos::fence("mg_pre_mg_unpack_fence");
+    } catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "mg_pre_mg_unpack_device: kernel launch/fence failed: %s", e.what());
+        mg_pre_mg_device_callback_failure(msg);
+        return 0;
+    } catch(...) {
+        mg_pre_mg_device_callback_failure("mg_pre_mg_unpack_device: kernel launch/fence failed");
+        return 0;
+    }
+    return 1;
+}
+
 static void mg_commit_solution(const double *x, const double *envelope)
 {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
+        double *dx = mg_device_alloc<double>((size_t)N_gas, "mg_commit_x");
+        double *de = mg_device_alloc<double>((size_t)N_gas, "mg_commit_envelope");
+        long long *dp = mg_device_alloc<long long>((size_t)N_gas, "mg_commit_piece");
+        int gpu_committed = 0;
+        if(dx && de && dp) {
+            std::vector<long long> piece((size_t)N_gas);
+            for(int i = 0; i < N_gas; i++) {piece[i] = MG_Rows[i].piece + 1;}
+            gizmo_gpu_copy_to_device(dx, x, (size_t)N_gas * sizeof(double));
+            gizmo_gpu_copy_to_device(de, envelope, (size_t)N_gas * sizeof(double));
+            gizmo_gpu_copy_to_device(dp, piece.data(), (size_t)N_gas * sizeof(long long));
+            struct particle_data *P_d = P; struct gas_cell_data *C_d = CellP;
+            Kokkos::parallel_for("mg_commit_solution_gpu", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
+                const bool in_graph = mg_cell_in_graph(P_d[i], C_d[i]);
+                C_d[i].MG_cgcoeff = in_graph ? dx[i] : 0;
+                C_d[i].MG_piece_token = in_graph ? dp[i] : 0;
+                C_d[i].MG_envelope = in_graph ? de[i] : 0;
+            });
+            Kokkos::fence("mg_commit_solution_gpu_fence");
+            gpu_committed = 1;
+            mg_device_free(dx); mg_device_free(de); mg_device_free(dp);
+        } else {mg_device_free(dx); mg_device_free(de); mg_device_free(dp);}
+        if(gpu_committed) {
+#ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT
+            All.MG_RelativeFieldInvMeanB2 = MG_CandidateInvMeanB2;
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+#endif
+            return;
+        }
+    }
+#endif
     for(int i = 0; i < N_gas; i++) {
         bool in_graph = mg_cell_in_graph(P[i], CellP[i]);
         CellP[i].MG_cgcoeff = in_graph ? x[i] : 0;
@@ -1275,7 +1428,11 @@ void mg_gradient_correction_calc(void)
     if(ThisTask == 0) PRINT_STATUS("Computing MG gradient correction (exact div(B)=0) ...");
 
     /* the right-hand side reads neighbour gradients, which ghosts carry only after this refresh */
-    gizmo_hydro_corridor_refresh_ghost_values("pre_mg");
+    static const struct ghost_compact_record pre_mg_rec = {
+        sizeof(mg_pre_mg_ghost_payload), mg_pre_mg_pack, mg_pre_mg_unpack, NULL, NULL,
+        mg_pre_mg_pack_device, mg_pre_mg_unpack_device
+    };
+    gizmo_hydro_corridor_refresh_ghost_values_compact("pre_mg", &pre_mg_rec);
     if(NTask > 1 && !ghost_pool_is_live()) {
         PRINT_WARNING("MG solve reached without a ghost pool: the matrix would be missing every cross-task face");
         endrun(8804);
@@ -1293,7 +1450,16 @@ void mg_gradient_correction_calc(void)
        step); otherwise build one over every local gas cell on the corridor's all-gas pool. The
        device reads the device copy each builder keeps beside the host list. */
     int n_eligible = 0;
-    for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {n_eligible++;}}
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
+        struct particle_data *P_d = P;
+        Kokkos::parallel_reduce("mg_count_eligible", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i, int &count) {
+            if(P_d[i].Type == 0 && P_d[i].Mass > 0) {count++;}
+        }, n_eligible);
+    } else
+#endif
+    {for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {n_eligible++;}}}
     struct mg_csr csr = {NULL, NULL, NULL, 0, NULL, NULL, NULL};
     const gpu_neighbor_list_t *corridor_device = NULL;
     int reuse = (gizmo_hydro_corridor_csr_arrays(&csr.rows, &csr.n_rows, &csr.offsets, &csr.neighbors, &corridor_device) && csr.n_rows == n_eligible) ? 1 : 0, reuse_all = 0;
@@ -1465,6 +1631,16 @@ void mg_gradient_correction_calc(void)
             if(improves) {mg_commit_solution(x.data(), envelope.data());}
 #ifdef DIVBCLEANING_DEDNER
             if(converged && improves) {   /* the face divergence is now zero, so the cleaning potential it sourced is spurious */
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
+                   && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
+                    struct particle_data *P_d = P; struct gas_cell_data *C_d = CellP;
+                    Kokkos::parallel_for("mg_reset_dedner_phi", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
+                        if(P_d[i].Type == 0) {C_d[i].Phi = C_d[i].PhiPred = C_d[i].DtPhi = 0;}
+                    });
+                    Kokkos::fence("mg_reset_dedner_phi_fence");
+                } else
+#endif
                 for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0) {CellP[i].Phi = CellP[i].PhiPred = CellP[i].DtPhi = 0;}}
             }
 #endif

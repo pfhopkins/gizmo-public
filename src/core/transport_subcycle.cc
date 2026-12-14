@@ -80,6 +80,10 @@ extern int  transport_substep_kick_prepare_round(int, int, int, const struct tra
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+extern int transport_substep_kick_cr_gpu_prepare(const int *, int);
+extern int transport_subcycle_kick_cr_gpu(int, double, struct transport_level_rows, int);
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -2078,6 +2082,18 @@ void transport_subcycle_kick(int transport_sub)
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+    if(!was_hbm_active && transport_sub == 0) {
+        (void)transport_substep_kick_cr_gpu_prepare(gizmo_sym_active_indices, gizmo_sym_num_active);
+    }
+    if(!was_hbm_active && transport_subcycle_kick_cr_gpu(n_act, sub_frac, levels_now, 1)) {
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_act);
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+        if(is_last) {transport_substep_cache_release(); transport_level_clear_strides();}
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
+#endif
     if(was_hbm_active) {
         const int overlap_c_max = transport_level_overlap_class(transport_sub);
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
@@ -2128,6 +2144,21 @@ void transport_subcycle_kick(int transport_sub)
             }
         }
     }
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+    if(!was_hbm_active && transport_sub == 0) {
+        (void)transport_substep_kick_cr_gpu_prepare(ActiveParticleList.data(), n_act);
+    }
+    if(!was_hbm_active) {
+        const struct transport_level_rows no_levels = {0, 1, {0}};
+        if(transport_subcycle_kick_cr_gpu(n_act, sub_frac, no_levels, 0)) {
+            tsub_hbm_mirror_mark_dirty_list(ActiveParticleList.data(), n_act);
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+            if(is_last) {transport_substep_cache_release();}
+            cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+            return;
+        }
+    }
+#endif
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
     const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
 #else
