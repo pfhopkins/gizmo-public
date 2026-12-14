@@ -60,11 +60,10 @@ def _load_gmc_data(f):
         }
 
 
-# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12 with the line-cooling bath at the IR
-# field's energy-density temperature: the temperature statistic is up to 31% below the previous reference, the other
-# statistics within 5% of it. Three rank/thread layouts agree with it to 2.2%. Versioned so older checkouts keep
-# their reference.
-BENCHMARK = "gmc_cooling_rt_exact_2026-12b.hdf5"
+# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12 with the pre-2024 MFM face-weight
+# limiter: urad_FUV is 2.2-3.5x and T 1.2-1.5x the previous reference (2026-12b) across the n_H bins. Four rank/thread
+# layouts agree with it to 1.7%. Versioned so older checkouts keep their reference.
+BENCHMARK = "gmc_cooling_rt_exact_2026-12c.hdf5"
 
 
 def _render_combined_gmc_plots(test_dir):

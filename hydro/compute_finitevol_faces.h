@@ -15,7 +15,17 @@
     double wt_i,wt_j; wt_i=V_i; wt_j=V_j;
     /* note the 'default' formulation from Lanson and Vila takes wt_i=V_i, wt_j=V_j; but this assumes negligible variation in h between particles;
      it is more accurate to use a centered wt (centered face area), which we get by linear interpolation, in extreme discontinuities of particle separation */
-    if((fabs(V_i-V_j)/DMIN(V_i,V_j))/NUMDIMS > 1.25) {wt_i=wt_j=V_i*V_j*(kernel.wk_i+kernel.wk_j)/(V_i*kernel.wk_i+V_j*kernel.wk_j);} else {wt_i=V_i; wt_j=V_j;} //wt_i=wt_j = 2.*V_i*V_j / (V_i + V_j); // more conservatively, could use DMIN(V_i,V_j), but that is less accurate
+    /* do not apply a kernel-weighted wt=V_i V_j (W_i+W_j)/(V_i W_i+V_j W_j) from moderate volume ratios: for pairs inside only one kernel
+       (W_small=0) it collapses to wt=V_small and shrinks the face by V_small/V_big */
+#if (SLOPE_LIMITER_TOLERANCE != 2) && !((defined(HYDRO_FACE_AREA_LIMITER) || !defined(PROTECT_FROZEN_FIRE)) && (HYDRO_FIX_MESH_MOTION >= 5)) // unless using the most aggressive reconstruction, limit face-area disparity here
+#if defined(COOLING) || (SLOPE_LIMITER_TOLERANCE==0)
+    if((fabs(V_i-V_j)/DMIN(V_i,V_j))/NUMDIMS > 1.25) {wt_i=wt_j=2.*V_i*V_j/(V_i+V_j);} else {wt_i=V_i; wt_j=V_j;}
+#else
+    if((fabs(V_i-V_j)/DMIN(V_i,V_j))/NUMDIMS > 1.50) {wt_i=wt_j=(V_i*Particle_Size_j+V_j*Particle_Size_i)/(Particle_Size_i+Particle_Size_j);} else {wt_i=V_i; wt_j=V_j;}
+#endif
+#elif defined(GALSF)
+    if( (fabs(log(V_i/V_j)/NUMDIMS) > 1.25) && (kernel.r > kernel.h_i || kernel.r > P[j].KernelRadius) ) {wt_i=wt_j=(V_i*Particle_Size_j+V_j*Particle_Size_i)/(Particle_Size_i+Particle_Size_j);}
+#endif
     Face_Area_Vec = (kernel.wk_i * wt_i * local.NV_T.matvec(kernel.dp) + kernel.wk_j * wt_j * CellP[j].NV_T.matvec(kernel.dp)) * (All.cf_atime*All.cf_atime); /* Face_Area_Norm has units of area, need to convert to physical */
     Face_Area_Norm = Face_Area_Vec.norm_sq();
     double facenormal_dot_dp = dot(Face_Area_Vec, kernel.dp); /* check that face points same direction as vector normal: should be true for positive-definite (well-conditioned) NV_T */
