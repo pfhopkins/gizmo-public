@@ -58,7 +58,7 @@ TreeDomainUpdateFrequency   0.005
 
 %---- Initial hydro temperature & temperature floor (in Kelvin)
 InitGasTemp     1e2
-MinGasTemp      2.73
+MinGasTemp      500
 
 %---- Hydro reconstruction (kernel) parameters
 DesNumNgb               32
