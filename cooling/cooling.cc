@@ -1314,6 +1314,26 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         /* get ionization states for H and He with associated ionization, collision, recombination, and free-free heating/cooling */
         Lambda += find_abundances_and_rates(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell); /* adds all of these to our running total for cooling */
         *n_elec_eval = n_elec; /* save this value for the output cycle */
+#if defined(RT_PHOTOION_FRONT_LINE_MASKING) && defined(RT_CHEM_PHOTOION)
+        /* unresolved ionization fronts: the electrons from hydrogen photoionized by the local radiation belong to the ionized phase, whose
+           metal cooling is the nebular term below, not to the neutral gas the tables and the low-temperature coolants describe */
+        double front_other_electron_fac = 1; /* share of the free electrons not owed to hydrogen photoionized by the local radiation */
+        if(target >= 0 && n_elec > 0) {
+            double t_tab = (logT - Tmin) / deltaT; int j_tab = (int)t_tab; if(j_tab < 0) {j_tab = 0;} if(j_tab > NCOOLTAB - 1) {j_tab = NCOOLTAB - 1;}
+            double f_tab = DMIN(1., DMAX(0., t_tab - j_tab)), rate_local = rt_local_HI_photoionization_rate(target, cell);
+            double rate_other = n_elec * nHcgs * ((1.-f_tab) * GammaeH0[j_tab] + f_tab * GammaeH0[j_tab+1]);
+#if !defined(RT_DISABLE_UV_BACKGROUND)
+            if(J_UV != 0) {rate_other += gJH0 * shieldfac; rate_local += gJH0 * (local_gammamultiplier - 1.) * shieldfac;}
+#endif
+            front_other_electron_fac = 1. - DMIN(1., DMAX(0., nHp) / n_elec) * rate_local / (rate_local + rate_other + MIN_REAL_NUMBER);
+            { /* a steady front is 17.7 / (sigma n_H) wide (x_HII 0.9 -> 0.1): only the part of the cell it cannot fill is treated as unmixed */
+                double nH_code = HYDROGEN_MASSFRAC * cell[target].Density * All.cf_a3inv / (PROTONMASS_CGS / UNIT_MASS_IN_CGS);
+                double tau_cell = rt_ion_sigma_HI[RT_FREQ_BIN_H0] * nH_code * pp[target].Get_Particle_Size() * All.cf_atime;
+                double f_mixed = DMIN(1., 17.7 / (tau_cell + MIN_REAL_NUMBER));
+                front_other_electron_fac = 1. - (1. - f_mixed) * (1. - front_other_electron_fac);
+            }
+        }
+#endif
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */
         if(LambdaCompton > 0) {Lambda += LambdaCompton;}
 
@@ -1371,6 +1391,9 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
             LambdaMetal *= n_elec;
             /* (modified now to correct out tabulated ne so that calculated ne can be inserted; ni not used b/c it should vary species-to-species */
             LambdaMetal *= metal_table_weight;
+#if defined(RT_PHOTOION_FRONT_LINE_MASKING) && defined(RT_CHEM_PHOTOION)
+            if(metal_table_weight > front_other_electron_fac) {LambdaMetal *= front_other_electron_fac / metal_table_weight;} /* the stronger of the two handovers */
+#endif
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
             if(logT<2) {LambdaMetal *= exp(-DMIN((2.-logT)*(2.-logT)/0.1,40.));}
             if(LambdaMetal > 0) {LambdaMetal *= ((T-T_cmb_radeff)/(T+T_cmb_radeff));}
@@ -1408,6 +1431,10 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #if defined(COOL_METAL_LINES_BY_SPECIES) && ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
             double column = evaluate_NH_from_GradRho(cell[target].Gradients.Density,pp[target].KernelRadius,cell[target].Density,pp[target].NumNgb,1,target,pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
             double Z_C = DMAX(1.e-6, Z[2]/All.SolarAbundances[2]), sqrt_T=sqrt(T), ncrit_CO=1.9e4*sqrt_T, Sigma_crit_CO=3.0e-5*T/Z_C, T3=T/1.e3, EXPmax=90.; // carbon abundance (relative to solar and 1/2 factor for original assumed 0.5 depletion), critical density and column
+            double n_elec_lowT = n_elec, nHp_lowT = nHp; /* electrons and protons exciting the coolants of neutral gas */
+#if defined(RT_PHOTOION_FRONT_LINE_MASKING) && defined(RT_CHEM_PHOTOION)
+            n_elec_lowT *= front_other_electron_fac; nHp_lowT *= front_other_electron_fac;
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
             Z_C = DMAX(1.e-6, Z[2]/(0.5*All.SolarAbundances[2])); // gas-phase carbon abundance (relative to solar/2, usual assumption implicitly)
 #endif
@@ -1416,7 +1443,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 // #endif
             double f_Cplus_CCO=1./(1.+nHcgs/3.e3); // very crude estimate used to transition between C+ cooling curve and C/CO [nearly-identical] cooling curves above C+ critical density, where C+ rate rapidly declines        
             double photoelec=get_FUV_G0(target, shieldfac, 0, pp, cell); f_Cplus_CCO = (nHcgs/(340.*DMAX(0.1,photoelec))); f_Cplus_CCO=1./(1.+f_Cplus_CCO*f_Cplus_CCO/sqrt_T); // fco/(1-fco) ~ 0.0022 * ((n/50 cm^-3)/G0)^2 * (100K/T)^(1/2) from Tielens
-            double Lambda_Cplus = Z_C * (4.7e-28 * (pow(T,0.15) + 1.04e4*n_elec/sqrt_T) * exp(-DMIN(91.211/T,EXPmax)) + 2.08e-29*exp(-DMIN(23.6/T,EXPmax))); // fit from Barinovs et al., ApJ, 620, 537, 2005, and Wilson & Bell MNRAS 337 1027 2002; assuming factor of 0.5 depletion factor in ISM; rate per C+ relative to solar; + plus [CI]-609 µm line cooling from Hocuk⋆ et al. 2016MNRAS.456.2586H
+            double Lambda_Cplus = Z_C * (4.7e-28 * (pow(T,0.15) + 1.04e4*n_elec_lowT/sqrt_T) * exp(-DMIN(91.211/T,EXPmax)) + 2.08e-29*exp(-DMIN(23.6/T,EXPmax))); // fit from Barinovs et al., ApJ, 620, 537, 2005, and Wilson & Bell MNRAS 337 1027 2002; assuming factor of 0.5 depletion factor in ISM; rate per C+ relative to solar; + plus [CI]-609 µm line cooling from Hocuk⋆ et al. 2016MNRAS.456.2586H
             double Lambda_CCO = Z_C * T*sqrt_T * 2.73e-31 / (1. + (nHcgs/ncrit_CO)*(1.+1.*DMAX(column,0.017)/Sigma_crit_CO)); // fit from Hollenbach & McKee 1979 for CO (+CH/OH/HCN/OH/HCl/H20/etc., but those don't matter), with slight re-calibration of normalization (factor ~1.4 or so) to better fit the results from the full Glover+Clark network. As Glover+Clark show, if you shift gas out of CO into C+ and O, you have almost no effect on the integrated cooling rate, so this is a surprisingly good approximation without knowing anything about the detailed chemical/molecular state of the gas. uncertainties in e.g. ambient radiation are -much- larger. also note this rate is really carbon-dominated as the limiting abundance, so should probably use that.
             
             /* Large-velocity-gradient limiter for the CO cooling rate from Whitworth & Jaffa arXiv:1811.06814; compute Lambda_HI and use this as an upper bound */
@@ -1434,10 +1461,10 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
             double Lambda_H2_thin = DMAX(nH0-2.*f_molec,0) * X_Hfrac * pow(10., DMAX(-103. + 97.59*logT - 48.05*logT*logT + 10.8*logT*logT*logT - 0.9032*logT*logT*logT*logT , -50.)); // sub-critical H2 cooling rate from H2-H collisions [per H2 molecule]; this from Galli & Palla 1998
             Lambda_H2_thin += Y_Hefrac * pow(10., DMAX(-23.6892 + 2.18924*q -0.815204*q*q + 0.290363*q*q*q -0.165962*q*q*q*q + 0.191914*q*q*q*q*q, -50.)); // H2-He; often more efficient than H2-H at very low temperatures (<100 K); this and other H2-x terms below from Glover & Abel 2008
             Lambda_H2_thin += f_molec * X_Hfrac * pow(10., DMAX(-23.9621 + 2.09434*q -0.771514*q*q + 0.436934*q*q*q -0.149132*q*q*q*q -0.0336383*q*q*q*q*q, -50.)); // H2-H2; can be more efficient than H2-H when H2 fraction is order-unity
-            Lambda_H2_thin += nHp * X_Hfrac * pow(10., DMAX(-21.7167 + 1.38658*q -0.379153*q*q + 0.114537*q*q*q -0.232142*q*q*q*q + 0.0585389*q*q*q*q*q, -50.)); // H2-H+; very efficient if somehow appreciable H+ fraction remains
+            Lambda_H2_thin += nHp_lowT * X_Hfrac * pow(10., DMAX(-21.7167 + 1.38658*q -0.379153*q*q + 0.114537*q*q*q -0.232142*q*q*q*q + 0.0585389*q*q*q*q*q, -50.)); // H2-H+; very efficient if somehow appreciable H+ fraction remains
             double logLambdaH2_e = -34.2862 -48.5372*q -77.1212*q*q -51.3525*q*q*q -15.1692*q*q*q*q -0.981203*q*q*q*q*q; // H2-e [generally sub-dominant to H2-H+; can dominate if free e- largely from other sources (e.g. Mg, etc.), but in those conditions essentially impossible for H2 cooling to dominate
             if(logT>2.30103) {logLambdaH2_e = -22.1903 + 1.5729*q -0.213351*q*q + 0.961498*q*q*q -0.910232*q*q*q*q + 0.137497*q*q*q*q*q;}
-            Lambda_H2_thin += n_elec * X_Hfrac * pow(10., DMAX(logLambdaH2_e, -50.));
+            Lambda_H2_thin += n_elec_lowT * X_Hfrac * pow(10., DMAX(logLambdaH2_e, -50.));
 
             double f_HD = DMIN(0.00126*f_molec , 4.0e-5*nH0); // ratio of HD molecules to H2 molecules: in low limit, HD easier to form so saturates at about 0.13% of H2 molecules, following Galli & Palla 1998, but obviously cannot exceed the cosmic ratio of D/H=4e-5
             double nH_over_ncrit = Lambda_H2_thin / Lambda_H2_thick , Lambda_HD = f_HD * Lambda_HD_thin / (1. + (f_HD/(f_molec+MIN_REAL_NUMBER))*nH_over_ncrit), Lambda_H2 = f_molec * Lambda_H2_thin / (1. + nH_over_ncrit); // correct cooling rates for densities above critical
