@@ -404,6 +404,7 @@
 #RT_SOURCES=1+16+32                     # source types for radiation given by bitflag (1=2^0=gas,16=2^4=new stars,32=2^5=BH)
 #RT_XRAY=3                              # x-rays: 1=soft (0.5-2 keV), 2=hard (>2 keV), 3=soft+hard; used for Compton-heating
 #RT_CHEM_PHOTOION=2                     # ionizing photons: 1=H-only [single-band], 2=H+He [four-band]
+#RT_PHOTOION_RECOMB_CASEB               # H recombination case B for the share of the ionization owed to the transported radiation, case A for the rest (default with SINGLE_STAR_RT_DEFAULTS)
 #RT_LYMAN_WERNER                        # lyman-werner [narrow H2 dissociating] band
 #RT_PHOTOELECTRIC                       # far-uv (8-13.6eV): track photo-electric heating photons + their dust interactions
 #RT_NUV                                 # near-UV: 1550-3600 Angstrom (where direct stellar emission dominates)

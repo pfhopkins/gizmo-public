@@ -957,6 +957,9 @@ double find_abundances_and_rates(double logT, double rho, int target, double shi
 
 #if defined(RT_CHEM_PHOTOION)
     double c_light_ne=0;
+#ifdef RT_PHOTOION_RECOMB_CASEB
+    double gJH0ne_rt_B = 0; /* hydrogen photoionization by the transported radiation, per electron */
+#endif
     if(target >= 0)
     {
         nH0 = cell[target].HI; // need to initialize a value for the iteration below
@@ -1021,6 +1024,9 @@ double find_abundances_and_rates(double logT, double rho, int target, double shi
         if(target >= 0)
         {
             int k;
+#ifdef RT_PHOTOION_RECOMB_CASEB
+            gJH0ne_rt_B = 0;
+#endif
             c_light_ne = C_LIGHT_CGS / ((MIN_REAL_NUMBER + necgs) * UNIT_LENGTH_IN_CGS); // want physical cgs units for quantities below
             double gJH0ne_0=gJH0 * local_gammamultiplier / (MIN_REAL_NUMBER + necgs), gJHe0ne_0=gJHe0 * local_gammamultiplier / (MIN_REAL_NUMBER + necgs), gJHepne_0=gJHep * local_gammamultiplier / (MIN_REAL_NUMBER + necgs); // need a baseline, so we don't over-shoot below
             gJH0ne = DMAX(gJH0ne, EPSILON_SMALL); if(!isfinite(gJH0ne)) {gJH0ne=0;} // need traps here b/c very small numbers assigned in some newer TREECOOL versions cause a nan underflow
@@ -1048,6 +1054,9 @@ double find_abundances_and_rates(double logT, double rho, int target, double shi
                         dummy = rt_ion_sigma_HI[k] * c_ne_time_n_photons_vol;// egy per photon x cross section x photon flux (w attenuation factors already included in flux/energy update:) * slab_averaging_function(cross_section_ion * Sigma_particle); // * slab_averaging_function(cross_section_ion * abs_per_kappa_dt); // commented-out terms not appropriate here based on how we treat RSOL terms
                         //if(dummy > thold*gJH0ne_0) {dummy = thold*gJH0ne_0;}
                         gJH0ne += dummy;
+#ifdef RT_PHOTOION_RECOMB_CASEB
+                        gJH0ne_rt_B += dummy;
+#endif
                     }
 #if 1 //def RT_CHEM_PHOTOION_HE
                     if(rt_ion_G_HeI[k] > 0)
@@ -1070,6 +1079,13 @@ double find_abundances_and_rates(double logT, double rho, int target, double shi
         }
 #endif
 
+#if defined(RT_CHEM_PHOTOION) && defined(RT_PHOTOION_RECOMB_CASEB)
+        { /* case B (Hui & Gnedin 1997) for the share of the hydrogen ionization owed to the transported radiation, case A for the rest */
+            double lam_B = 315614. / pow(10., logT), aHp_B = 2.753e-14 * pow(lam_B, 1.5) / pow(1. + pow(lam_B / 2.740, 0.407), 2.242);
+            double w_B = gJH0ne_rt_B / (MIN_REAL_NUMBER + gJH0ne + geH0);
+            if(aHp_B < aHp) {aHp += w_B * (aHp_B - aHp);}
+        }
+#endif
 
         nH0 = aHp / (MIN_REAL_NUMBER + aHp + geH0 + gJH0ne);	/* eqn (33) */
 #if defined(RT_CHEM_PHOTOION)
