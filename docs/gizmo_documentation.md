@@ -1446,6 +1446,13 @@ Also note that the default code implementations allow the PIC particles to be ar
 <a name="config-cosmicray-mhd"></a>
 ### _Continuum Cosmic Ray-MHD Simulations_
 
+For magnetic cosmic-ray fluids, the gas-force update bounds unresolved CR
+pressure slopes on the local physical cell scale. The update retains the
+scattering contribution and moves a limited pressure correction toward the
+isotropic pressure force from the Riemann solver. The pressure correction is
+cell-local, so its contribution to the discrete momentum budget depends on the
+resolved pressure profile and face fluxes.
+
 
 These flags enable and control simulations of a mixed fluid of 'regular' background fluid (which obeys whatever the desired equations-of-motion are, e.g. hydrodynamics, MHD, radiation-MHD, cooling/heating, elasto-dynamics) and populations of cosmic rays. The cosmic rays are assumed to be in the continuum limit -- i.e. we evolve the distribution function of cosmic rays, as opposed to the trajectories of individual cosmic rays (for which you should use the MHD-PIC formulation). The formal derivation and justification of these methods is presented in Hopkins et al., arXiv:2103.10443. Essentially, the methods here evolve the exact equations for a gyrotropic population of cosmic rays, including all the leading-order terms in $|{\bf u}|/c$, where ${\bf u}$ is the characteristic background/MHD fluid velocity (i.e. the CRs can be arbitrarily relativistic, but we assume the background fluid is non-relativistic) and $r_{\rm gyro}/\ell_{\rm macro}$, the ratio of the gyro radius of the CRs to the macroscopic simulated scales. For e.g. a galaxy simulation with ~GeV CRs, both of these are excellent approximations (${\bf u}$ is $\sim 10^{-3}$c and $r_{\rm gyro}$ is $\sim 0.1$ au). But of course there are some processes they cannot capture, like micro-scale plasma/kinetic processes and first-order CR acceleration. These are represented instead via some effective scattering rate and injection (in e.g. supernova remnants or shocks). Importantly, however, as shown in Hopkins et al., arXiv:2103.10443, the full two-moment formalism in GIZMO does *not* require or assume that the CR scattering mean-free path is short compared to other scales in the system (this is an important difference from some historical CR transport models). The scattering mean-free path can be arbitrarily long, i.e. the CRs can be free-streaming, with these modules turned on and treated appropriately -- like with kinetic MHD, the key scale is their gyro-radii keeping them confined perpendicular to fields, not their mean-free-path.
 
@@ -1936,7 +1943,7 @@ You must choose one of the two following modules, depending on whether you just 
 <a name="config-galsf-fire"></a>
 ### _FIRE Project Explicit Feedback Models_ 
 
-With FIRE defaults, `FIRE_MHD` enables magnetic fields, Spitzer conduction, and
+When enabled with FIRE defaults, `FIRE_MHD` selects magnetic fields, Spitzer conduction, and
 Braginskii viscosity. The transport coefficients include saturation limits on a
 scale of twenty physical cell sizes. The resolved temperature and velocity
 gradients can impose shorter saturation scales.
