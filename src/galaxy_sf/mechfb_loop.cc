@@ -483,6 +483,7 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
             mech_fb_apply_aws_out(&accum, i, mode);
         } else if (accum.M_coupled > 0) {
             mech_fb_apply_source_mass_out(P, CellP, i, accum.M_coupled);
+            host_walk_shadow_update_particle(i);
         }
     }
 }

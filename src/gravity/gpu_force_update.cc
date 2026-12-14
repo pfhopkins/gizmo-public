@@ -1402,7 +1402,9 @@ int gpu_compute_all_force_softening(int mode)
             try {Kokkos::fence();} catch(...) {}
             return 0;
         }
-        return gizmo_gpu_check_last_error("gpu_compute_all_force_softening_all", n) == 0 ? 1 : 0;
+        if(gizmo_gpu_check_last_error("gpu_compute_all_force_softening_all", n) != 0) {return 0;}
+        host_walk_shadow_update_device_indices(nullptr, n);
+        return 1;
     }
 
     const size_t bytes = (size_t) n * sizeof(int);
@@ -1454,8 +1456,10 @@ int gpu_compute_all_force_softening(int mode)
         cleanup();
         return 0;
     }
+    const bool ok = gizmo_gpu_check_last_error("gpu_compute_all_force_softening_active", n) == 0;
+    if(ok) {host_walk_shadow_update_device_indices(d_idx, n);}
     cleanup();
-    return gizmo_gpu_check_last_error("gpu_compute_all_force_softening_active", n) == 0 ? 1 : 0;
+    return ok;
 }
 
 #if defined(PMGRID)
@@ -2688,6 +2692,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         catch(const std::exception &) {}
         ok = false;
     }
+    if(ok) {host_walk_shadow_update_device_indices(d_act, n_active);}
     gizmo_gpu_free_device(d_act);
     if(!ok && launched) {
         gizmo_request_controlled_stop(90009001, "gpu_gravaccel_special_nuclear_zoom: kernel failed after launch",

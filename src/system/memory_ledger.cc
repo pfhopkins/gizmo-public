@@ -415,6 +415,8 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     trimmed |= gpu_let_install_ring_trim_if_idle();
     trimmed |= gpu_gravtree_hbm_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
+    trimmed |= gx_device_receiver_trim_if_idle();
+    trimmed |= ghost_device_staging_trim_if_idle();
     if(trimmed) {
         free_bytes = 0; total_bytes = 0;
         if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}

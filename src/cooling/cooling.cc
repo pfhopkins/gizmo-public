@@ -4972,6 +4972,7 @@ static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
 static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
 
 extern void density_hbm_gas_mirror_release(void);
+extern void gx_device_receiver_release(void);
 extern "C" void gpu_let_install_ring_release(void);
 void gizmo_kokkos_finalize(void)
 {
@@ -5016,12 +5017,14 @@ void gizmo_kokkos_finalize(void)
     timing_breakdown_release();   /* its callbacks off and its timing events destroyed first */
 #endif
     gx_touched_set_release();
+    gx_device_receiver_release();
     gx_mode_d_staging_release();
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
     nlr_mode_a_hbm_mirror_release();
     extern void mode_b_host_tree_free(void);
     mode_b_host_tree_free();
+    host_walk_shadow_release();
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
     density_hbm_gas_mirror_release();

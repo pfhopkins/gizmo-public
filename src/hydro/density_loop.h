@@ -385,7 +385,6 @@ struct DensityActiveState {
     && !defined(HYDRO_SPH) \
     && !defined(HYDRO_MULTIFLUID) \
     && !defined(KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE) \
-    && !(defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6)))
 #define GIZMO_DENSITY_MODE_D_HBM_MIRROR 1
 #endif
@@ -394,6 +393,9 @@ struct DensityHbmGasMirror {
     double Pos[3];
     double Mass;
     double VelPred[3];
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)
+    double KernelRadius;
+#endif
 #ifdef SINGLE_STAR_TIMESTEPPING
     double part_size;
 #endif
@@ -1372,7 +1374,13 @@ struct DensitySpec {
         if (r2 >= h2) return;
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
         {Vec3<double> pos_i = {(double)i_active.pos[0], (double)i_active.pos[1], (double)i_active.pos[2]};
-         if(gr_pair_crosses_excised_hole(pos_i, h, dp, (double)Pj_ptr->KernelRadius)) return;} /* a black hole lies between i and j */
+         if(gr_pair_crosses_excised_hole(pos_i, h, dp,
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+                                         gm ? gm->KernelRadius : (double)Pj_ptr->KernelRadius
+#else
+                                         (double)Pj_ptr->KernelRadius
+#endif
+                                         )) return;} /* a black hole lies between i and j */
 #endif
 
         /* Kernel evaluation (legacy line 200-204). */

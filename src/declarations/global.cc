@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
 
 #include "allvars.h"
 #include "../core/proto.h"
@@ -18,11 +19,9 @@
 
 void compute_global_quantities_of_system(void)
 {
-  int i, j, n;
-  struct state_of_system sys;
+  int i, j;
+  struct state_of_system sys_sum = {};
   double a1, a2, a3;
-  double entr = 0, egyspec; Vec3<double> vel;
-  double dt_entr, dt_gravkick, dt_hydrokick;
 
   if(All.ComovingIntegrationOn)
     {
@@ -36,23 +35,46 @@ void compute_global_quantities_of_system(void)
     }
 
 
-  for(n = 0; n < 6; n++)
-    {
-      sys.MassComp[n] = sys.EnergyKinComp[n] = sys.EnergyPotComp[n] = sys.EnergyIntComp[n] = 0;
-      for(j = 0; j < 4; j++) {sys.CenterOfMassComp[n][j] = sys.MomentumComp[n][j] = sys.AngMomentumComp[n][j] = 0;}
+  const auto add_block = [&sys_sum](const struct state_of_system &sys) {
+    for(int n = 0; n < 6; n++) {
+      sys_sum.MassComp[n] += sys.MassComp[n];
+      sys_sum.EnergyKinComp[n] += sys.EnergyKinComp[n];
+      sys_sum.EnergyPotComp[n] += sys.EnergyPotComp[n];
+      sys_sum.EnergyIntComp[n] += sys.EnergyIntComp[n];
+      for(int j = 0; j < 4; j++) {
+        sys_sum.CenterOfMassComp[n][j] += sys.CenterOfMassComp[n][j];
+        sys_sum.MomentumComp[n][j] += sys.MomentumComp[n][j];
+        sys_sum.AngMomentumComp[n][j] += sys.AngMomentumComp[n][j];
+      }
     }
+  };
 
-  for(i = 0; i < NumPart; i++)
+  const int block_size = 4096;
+  const int nblocks = ((long long)NumPart + block_size - 1) / block_size;
+  struct state_of_system *block_sys = nullptr;
+#ifdef _OPENMP
+  const bool use_bookkeeping_threads = nblocks > 1 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart);
+  if(use_bookkeeping_threads) {block_sys = new (std::nothrow) struct state_of_system[nblocks];}
+  const bool run_parallel = (block_sys != nullptr);
+#pragma omp parallel for schedule(static) if(run_parallel)
+#endif
+  for(int b = 0; b < nblocks; b++) {
+    struct state_of_system sys = {};
+    const int begin = b * block_size;
+    const int end = begin + DMIN(block_size, NumPart - begin);
+    for(int i = begin; i < end; i++)
     {
         sys.MassComp[P[i].Type] += P[i].Mass;
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY)
         sys.EnergyPotComp[P[i].Type] += 0.5 * P[i].Mass * P[i].Potential / a1;
 #endif
         integertime dt_integerstep = P[i].integertime_step();
-        dt_entr = dt_hydrokick = (All.Ti_Current - (P[i].Ti_begstep + dt_integerstep / 2)) * unit_integertime_in_physical(i, P);
-        dt_gravkick = get_gravkick_factor((P[i].Ti_begstep + dt_integerstep / 2), All.Ti_Current, i, 0);
+        double dt_entr = (All.Ti_Current - (P[i].Ti_begstep + dt_integerstep / 2)) * unit_integertime_in_physical(i, P);
+        double dt_hydrokick = dt_entr;
+        double dt_gravkick = get_gravkick_factor((P[i].Ti_begstep + dt_integerstep / 2), All.Ti_Current, i, 0);
 
-        vel = P[i].Vel + P[i].GravAccel * dt_gravkick;
+        Vec3<double> vel = P[i].Vel + P[i].GravAccel * dt_gravkick;
+        double entr = 0;
         if(P[i].Type == 0) {vel += CellP[i].HydroAccel * (dt_hydrokick * All.cf_atime);} /* convert from physical to code vel */
         if(P[i].Type == 0) {entr = DMAX(0.1*CellP[i].InternalEnergy, CellP[i].InternalEnergy + CellP[i].DtInternalEnergy * dt_entr);}
 
@@ -76,7 +98,7 @@ void compute_global_quantities_of_system(void)
         else
 #endif
         sys.EnergyKinComp[P[i].Type] += 0.5 * P[i].Mass * vel.norm_sq() / a2;
-        if(P[i].Type == 0) {egyspec = entr; sys.EnergyIntComp[0] += P[i].Mass * egyspec;}
+        if(P[i].Type == 0) {double egyspec = entr; sys.EnergyIntComp[0] += P[i].Mass * egyspec;}
         
         /* Both of the quantities below are measured from the origin, so they are reported in the
            frame the initial conditions were written in, as the snapshots are: otherwise the centre
@@ -84,25 +106,33 @@ void compute_global_quantities_of_system(void)
            different point after every shift. */
         Vec3<double> pos_reported = gizmo_reported_position(P[i].Pos);
 
-        for(j = 0; j < 3; j++)
+        for(int k = 0; k < 3; k++)
         {
-            sys.MomentumComp[P[i].Type][j] += P[i].Mass * vel[j];
-            sys.CenterOfMassComp[P[i].Type][j] += P[i].Mass * pos_reported[j];
+            sys.MomentumComp[P[i].Type][k] += P[i].Mass * vel[k];
+            sys.CenterOfMassComp[P[i].Type][k] += P[i].Mass * pos_reported[k];
         }
 
         sys.AngMomentumComp[P[i].Type][0] += P[i].Mass * (pos_reported[1] * vel[2] - pos_reported[2] * vel[1]);
         sys.AngMomentumComp[P[i].Type][1] += P[i].Mass * (pos_reported[2] * vel[0] - pos_reported[0] * vel[2]);
         sys.AngMomentumComp[P[i].Type][2] += P[i].Mass * (pos_reported[0] * vel[1] - pos_reported[1] * vel[0]);
     }
+    if(block_sys) {block_sys[b] = sys;}
+    else {add_block(sys);}
+  }
+
+  if(block_sys) {
+    for(int b = 0; b < nblocks; b++) {add_block(block_sys[b]);}
+    delete[] block_sys;
+  }
   
   /* some the stuff over all processors */
-  MPI_Reduce(&sys.MassComp[0], &SysState.MassComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-  MPI_Reduce(&sys.EnergyPotComp[0], &SysState.EnergyPotComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-  MPI_Reduce(&sys.EnergyIntComp[0], &SysState.EnergyIntComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-  MPI_Reduce(&sys.EnergyKinComp[0], &SysState.EnergyKinComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-  MPI_Reduce(&sys.MomentumComp[0][0], &SysState.MomentumComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
-  MPI_Reduce(&sys.AngMomentumComp[0][0], &SysState.AngMomentumComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
-  MPI_Reduce(&sys.CenterOfMassComp[0][0], &SysState.CenterOfMassComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.MassComp[0], &SysState.MassComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.EnergyPotComp[0], &SysState.EnergyPotComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.EnergyIntComp[0], &SysState.EnergyIntComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.EnergyKinComp[0], &SysState.EnergyKinComp[0], 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.MomentumComp[0][0], &SysState.MomentumComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.AngMomentumComp[0][0], &SysState.AngMomentumComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
+  MPI_Reduce(&sys_sum.CenterOfMassComp[0][0], &SysState.CenterOfMassComp[0][0], 6 * 4, MPI_DOUBLE, MPI_SUM, 0,MPI_COMM_WORLD);
 
 
   if(ThisTask == 0)

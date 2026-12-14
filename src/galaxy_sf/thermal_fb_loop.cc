@@ -127,6 +127,7 @@ ThermalFBSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
                                              DeviceContext& ctx)
 {
+    ctx.shadow_targets = gx_motion_target_tracks_shadow() ? gx_motion_target_view() : GxMotionTargetSet{};
     ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup. Set before the num_active<=0 early return so the field is never uninitialized. */
 
     Aux *aux = nlr_aux<ThermalFBSpec>(args);
@@ -193,6 +194,7 @@ void ThermalFBSpec::apply_active_writeback(const neighbor_loop_args& args,
     }
     P[i].Mass -= (MyDouble)M_coupled;
     if (P[i].Mass < 0 || P[i].Mass != P[i].Mass) P[i].Mass = 0;
+    host_walk_shadow_update_particle(i);
 }
 
 /* ============================================================================

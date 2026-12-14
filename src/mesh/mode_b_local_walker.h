@@ -41,6 +41,55 @@
  * docstring there for the full audit table + per-Spec policy assignments. */
 #include "nlr_radius_policy.h"
 
+enum : uint16_t {
+    HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK       = 1u << 0,
+    HOST_WALK_SHADOW_FLAG_MODEB_FALLBACK      = 1u << 1,
+    HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH = 1u << 2,
+    HOST_WALK_SHADOW_FLAG_RT_SOURCE           = 1u << 3
+};
+
+struct HostWalkShadowParticle {
+    double Pos[3];
+    double Mass;
+    double Softening;
+    double KernelRadius;
+    integertime Ti_current;
+    MyFloat AgsZeta;
+    int16_t Type;
+    uint16_t Flags;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    double AgsKernelRadius;  /* Mode B radius policies can read this independently of Softening. */
+#endif
+};
+static_assert(sizeof(HostWalkShadowParticle) <= 96, "Host walk shadow must remain compact");
+
+const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out);
+HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out);
+int host_walk_shadow_is_populated(void);
+void host_walk_shadow_rebuild_all(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_device_indices(const int *idx, int n);
+
+inline double host_walk_shadow_symmetric_radius(const HostWalkShadowParticle &p,
+                                                 mode_b_radius_policy_t policy)
+{
+    double ags = 0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    ags = p.AgsKernelRadius;
+#endif
+    return nlr_symmetric_radius_from_fields(p.Type, p.KernelRadius, ags, p.Softening, policy);
+}
+
+inline const HostWalkShadowParticle *host_walk_shadow_mode_b_leaf(
+    const HostWalkShadowParticle *shadow, int n, int j, mode_b_radius_policy_t policy = 0)
+{
+    if(!shadow || j < 0 || j >= n) {return nullptr;}
+    const uint16_t f = shadow[j].Flags;
+    if(f & HOST_WALK_SHADOW_FLAG_MODEB_FALLBACK) {return nullptr;}
+    if((policy & MODE_B_RADIUS_FORCE_SOFTENING) && (f & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH)) {return nullptr;}
+    return &shadow[j];
+}
+
 /* Returns the per-j symmetric radius to use under the given policy.
  * Returns 0 when SYMMETRIC should degenerate to ONEWAY for this j's type. */
 double mode_b_neighbor_symmetric_radius(int j, mode_b_radius_policy_t policy);
@@ -181,7 +230,7 @@ const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
  * standing-tree pointer maintenance (TreeRearrangeBatch); otherwise returns 0. */
 int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
 /* Lifecycle & incremental coherency hooks (all O(1) no-ops when the view is not active). */
-void mode_b_host_tree_invalidate(void);
+void mode_b_host_tree_invalidate(bool invalidate_particles = true);
 void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
 void mode_b_host_tree_sync_nodes(const int *nodes, int n);

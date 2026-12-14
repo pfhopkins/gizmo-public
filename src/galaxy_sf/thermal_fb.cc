@@ -103,7 +103,10 @@ void thermal_fb_calc(void)
     args.active_list = active_list;
     args.num_active  = num_active;
     args.aux         = &aux;
+    const bool track_shadow = host_walk_shadow_ptr(nullptr) != nullptr;
+    if(track_shadow) {gx_motion_target_begin_call(true);}
     run_neighbor_loop<ThermalFBSpec>(args);
+    if(track_shadow) {gx_motion_target_consume(0, false);}
 
     /* Any source active globally means some receiver got a positive-wakeup
      * write via atomic_max in the pair kernel. Set the host-side

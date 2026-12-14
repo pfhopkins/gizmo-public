@@ -422,8 +422,12 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-        for(int a = 0; a < num_active; a++)
+        for(int a = 0; a < num_active; a++) {
             grain_drag_kernel(active_indices[a], P_host, CellP_host);
+#ifdef GRAIN_EVOLUTION
+            if(P_host == P) {host_walk_shadow_update_particle(active_indices[a]);}
+#endif
+        }
         return;
     }
 
@@ -465,6 +469,9 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
         gizmo_gpu_kernel_launch("grain_drag", num_active, KOKKOS_LAMBDA(int jslot) {
             grain_drag_kernel(kmap[jslot], kp, nullptr);
         });
+#ifdef GRAIN_EVOLUTION
+        host_walk_shadow_update_indices(active_indices, num_active);
+#endif
         gpu_particles_arena_invalidate();
         return;
     }
@@ -541,6 +548,7 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #endif
 #ifdef GRAIN_EVOLUTION
             P_host[ii].Mass       = compact_P[j].Mass;
+            if(P_host == P) {host_walk_shadow_update_particle(ii);}
             P_host[ii].Grain_Size = compact_P[j].Grain_Size;
 #if (GRAIN_EVOLUTION & (32|64))
 #ifdef GRAIN_BACKREACTION
@@ -642,6 +650,7 @@ void cbe_dust_gas_drag(void)
                 for(int k=0;k<NUMDIMS;k++) gas_velocity[k]=(gas_mass_old*gas_velocity[k]-(dust_p_after[k]-dust_p_before[k]))/gas_mass_new;
                 double kinetic=0; for(int k=0;k<NUMDIMS;k++) kinetic+=0.5*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
                 P[i].Mass=CellP[i].Mass=gas_mass_new;
+                host_walk_shadow_update_particle(i);
                 P[i].Vel={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
                 CellP[i].VelPred={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME

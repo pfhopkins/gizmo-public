@@ -1662,6 +1662,7 @@ void fof_make_sink_particles(void)
 #ifdef SINK_INCREASE_DYNAMIC_MASS
         P[import_indices[n]].Mass *= SINK_INCREASE_DYNAMIC_MASS;
 #endif
+        host_walk_shadow_update_particle(import_indices[n]);
 #ifdef SINK_ALPHADISK_ACCRETION
         P[import_indices[n]].Sink_Mass_Reservoir = All.SeedReservoirMass;
 #endif

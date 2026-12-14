@@ -74,7 +74,7 @@ void check_boundary(int target)
 #if (GR_METRIC==1)
     double a[3] = {0, 0, All.MetricParams[1]}, M = All.MetricParams[0];
     double r_kerr = sqrt(gr_kerr_radius_sq(gr_hole_displacement(P[target].Pos), a[2]*a[2]*M*M));
-    if(r_kerr < GR_EXCISION_RADIUS*GR_HORIZON_RADIUS(M, a)) {P[target].Mass = 0;}
+    if(r_kerr < GR_EXCISION_RADIUS*GR_HORIZON_RADIUS(M, a)) {P[target].Mass = 0; host_walk_shadow_update_particle(target);}
 #endif
 }
 

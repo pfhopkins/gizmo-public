@@ -237,8 +237,7 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
-#if !defined(GENERAL_RELATIVITY) && \
-    !defined(HYDRO_SPH) && \
+#if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
     !defined(TURB_DIFF_DYNAMIC) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
@@ -285,6 +284,9 @@ struct corridor_import_payload {
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
     decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
     decltype(gas_cell_data::Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(gas_cell_data::gr) gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     decltype(gas_cell_data::FaceClosureError) FaceClosureError;
 #endif
@@ -446,6 +448,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.ConditionNumber = c.ConditionNumber;
     dst.MaxSignalVel    = c.MaxSignalVel;
     memcpy(&dst.Gradients, &c.Gradients, sizeof(dst.Gradients));
+#ifdef GENERAL_RELATIVITY
+    dst.gr = c.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     dst.FaceClosureError = c.FaceClosureError;
 #endif
@@ -608,6 +613,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.ConditionNumber = src.ConditionNumber;
     c.MaxSignalVel    = src.MaxSignalVel;
     memcpy(&c.Gradients, &src.Gradients, sizeof(c.Gradients));
+#ifdef GENERAL_RELATIVITY
+    c.gr = src.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     c.FaceClosureError = src.FaceClosureError;
 #endif

@@ -492,6 +492,7 @@ void set_sink_new_mass(int i, int n, double dt)
     if(dm_reservoir < -P[n].Sink_Mass_Reservoir) {dm_reservoir=-P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir=0;} else {P[n].Sink_Mass_Reservoir += dm_reservoir;}
     if(P[n].Sink_Mass_Reservoir<0) {P[n].Sink_Mass_Reservoir=0;}
     if(P[n].Mass<0) {P[n].Mass=0;} if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+    host_walk_shadow_update_particle(n);
     dMSINK_continuous_accretion += dm_reservoir;
 #else // #ifdef SINK_ALPHADISK_ACCRETION
 #if defined(SINK_WIND_SPAWN)
@@ -743,6 +744,7 @@ void sink_final_operations(void)
         if(All.SinkRadiativeEfficiency > 0 && All.SinkRadiativeEfficiency < 1 && P[n].ProtoStellarStage != 7) {radiation_loss = 0;} // negligible radiation loss term unless the object is actually a compact relic
 #endif
         P[n].dp -= P[n].Vel * radiation_loss; P[n].Mass -= radiation_loss; P[n].Sink_Mass -= radiation_loss; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+        host_walk_shadow_update_particle(n);
 
 
 #if defined(SINGLE_STAR_TIMESTEPPING)

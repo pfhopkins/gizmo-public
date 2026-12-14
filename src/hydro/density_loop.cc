@@ -460,6 +460,9 @@ static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
     gm.VelPred[0] = (double)c.VelPred[0];
     gm.VelPred[1] = (double)c.VelPred[1];
     gm.VelPred[2] = (double)c.VelPred[2];
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)
+    gm.KernelRadius = (double)p.KernelRadius;
+#endif
 #ifdef GALSF_SUBGRID_WINDS
     gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
 #else
@@ -1912,6 +1915,8 @@ void density(void)
         }
     }
 
+    host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
+
     /* (3) Persistent Aux state: host per_active_final_* buffers are allocated lazily in
      *     DensitySpec::prepare_host_writeback() only when host writeback actually runs. On the
      *     Mode-D zero-round-trip device-finalize path they are never allocated or zero-filled. */
@@ -1961,6 +1966,7 @@ void density(void)
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. Skip on finalize failure so unconditioned state is not published. */
     if (runner_completed && finalize_ok) {
+        host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
         gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
     }
 

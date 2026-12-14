@@ -626,6 +626,9 @@ struct AgsForceSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    static constexpr bool writes_neighbour_mass = true;
+#endif
     static constexpr bool writes_neighbour_motion = true;   /* the self-interaction scatter kicks the neighbour */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "ags_force"). */

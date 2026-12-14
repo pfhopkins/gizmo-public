@@ -798,6 +798,11 @@ void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
 int io_compare_P_GrNr_SubNr(const void *a, const void *b);
+void host_walk_shadow_invalidate(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_particle(int i);
+void host_walk_shadow_update_indices(const int *idx, int n);
+void host_walk_shadow_release(void);
 void drift_particle(int i, integertime time1);
 /* Drift a list of particles to time1, or the contiguous range [0, n_idx) when idx is
    null. Compacts to those not already there and runs them on the device when there
@@ -840,6 +845,8 @@ extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
+extern "C" int ghost_device_staging_trim_if_idle(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */

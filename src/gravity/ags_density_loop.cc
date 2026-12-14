@@ -328,7 +328,9 @@ void ags_density(void)
             uint64_t mask = 0;
             for(size_t k = b0; k < b1; k++) {
                 const int i = act_ptr[k];
-                if(ags_density_isactive(i)) {
+                const int solves = ags_density_isactive(i);
+                host_walk_shadow_update_particle(i);
+                if(solves) {
                     const MyFloat prev_h = P[i].AGS_KernelRadius;
                     P[i].AGS_vsig   = 0;
                     P[i].wakeup     = 0;
@@ -357,7 +359,9 @@ void ags_density(void)
 #endif
     {
         for (int i : ActiveParticleList) {
-            if(ags_density_isactive(i)) {
+            const int solves = ags_density_isactive(i);
+            host_walk_shadow_update_particle(i);
+            if(solves) {
                 ags_all_active.push_back({i, P[i].AGS_KernelRadius});
                 P[i].AGS_vsig   = 0;
                 P[i].wakeup     = 0;
@@ -486,6 +490,8 @@ void ags_density(void)
             }
         }
     }
+
+    host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
 
     /* (6) Timing accounting. */
     double t1 = my_second(); cpu_chain_sync(t1);

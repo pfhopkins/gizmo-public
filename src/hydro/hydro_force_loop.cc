@@ -515,8 +515,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if !defined(CHIMES_TURB_DIFF_IONS) \
     && !defined(GALSF_ISMDUSTCHEM_MODEL) \
     && !defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
-    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
-    && !defined(GENERAL_RELATIVITY)
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 1
 #else
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 0
@@ -617,6 +616,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 
         kc[i].HydroAccel       += out.Acc;
         kc[i].DtInternalEnergy += out.DtInternalEnergy;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtVolume         += out.DtVolume;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
 #endif
@@ -760,6 +762,11 @@ int hydro_force_preloop_gpu(void)
         kc[i].MaxKineticEnergyNgb = MIN_REAL_NUMBER;
 #endif
         kc[i].DtInternalEnergy = 0;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = {};
+        kc[i].DtEnergy = 0;
+        kc[i].DtVolume = 0;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction = 0;
 #endif
@@ -865,8 +872,14 @@ int hydro_force_final_gpu(void)
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         {
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel *= kc[i].gr.alpha;
+#endif
             double v2_p = kc[i].MaxSignalVel * kc[i].MaxSignalVel + (kc[i].VelPred - kc[i].ParticleVel).norm_sq();
             kc[i].MaxSignalVel = sqrt(v2_p);
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel /= kc[i].gr.alpha;
+#endif
         }
 #endif
 
@@ -915,6 +928,10 @@ int hydro_force_final_gpu(void)
 #endif
 #endif /* MAGNETIC */
 
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = kc[i].HydroAccel;
+        kc[i].DtEnergy = kc[i].DtInternalEnergy;
+#else
         {
             Vec3<double> vel_phys = kc[i].VelPred / All.cf_atime;
             kc[i].DtInternalEnergy -= dot(vel_phys, kc[i].HydroAccel);
@@ -936,6 +953,7 @@ int hydro_force_final_gpu(void)
         kc[i].DtInternalEnergy /= kp[i].Mass;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction /= kp[i].Mass;
+#endif
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].GravWorkTerm /= kp[i].Mass;
@@ -1133,6 +1151,11 @@ int hydro_force_final_gpu(void)
 
 #ifdef BOX_BND_PARTICLES
         if(kp[i].ID == 0) {
+#ifdef GENERAL_RELATIVITY
+            kc[i].DtMomentum = {};
+            kc[i].DtEnergy = 0;
+            kc[i].DtVolume = 0;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
@@ -1386,6 +1409,9 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
 #define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
 struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(CellP[0].gr) gr;
+#endif
     MyFloat MaxSignalVel;
     int     wakeup;
 #ifdef EOS_ELASTIC
@@ -1480,6 +1506,9 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
         p = {};
     } else {
         p.Gradients    = C_d[index].Gradients;
+#ifdef GENERAL_RELATIVITY
+        p.gr           = C_d[index].gr;
+#endif
         p.MaxSignalVel = C_d[index].MaxSignalVel;
         p.wakeup       = P_d[index].wakeup;
 #ifdef EOS_ELASTIC
@@ -1573,6 +1602,9 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
 {
     if(index < 0 || index >= max_gas || P_d[index].Type != 0) { return; }
     C_d[index].Gradients    = p.Gradients;
+#ifdef GENERAL_RELATIVITY
+    C_d[index].gr           = p.gr;
+#endif
     C_d[index].MaxSignalVel = p.MaxSignalVel;
     P_d[index].wakeup       = p.wakeup;
 #ifdef EOS_ELASTIC

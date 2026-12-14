@@ -586,6 +586,7 @@ gravity_walk_attempt:
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
             if(NextParticle < GravPrimaryLoopLen) {
+                host_walk_shadow_ensure_built();
 #ifdef _OPENMP
 #pragma omp parallel
 #endif

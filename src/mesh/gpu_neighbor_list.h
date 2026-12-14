@@ -367,6 +367,7 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
    when the set could not take the slots; it is then failed, and the caller stops
    emitting and reports the failure rather than trying another backend. */
 struct ghost_send_set;
+bool gx_send_set_can_decline(const struct ghost_send_set *send_set);
 int gx_send_set_emit(struct ghost_send_set *send_set, int peer, const int *pool_slots, int n);
 
 /* One received envelope's candidates: the local particles (P[] indices) its walk
@@ -432,6 +433,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set);
+void gx_device_receiver_release(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
 
 /* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
    reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
@@ -597,10 +600,11 @@ void gpu_step_sidx_finish_motion_raise(void);
  * by the runner around a loop's reverse writeback so the apply loop knows to
  * mark the deltas' targets. */
 int  gx_motion_target_ensure(int local_particle_slots);
-void gx_motion_target_begin_call(void);
+void gx_motion_target_begin_call(bool refresh_shadow = false);
+bool gx_motion_target_tracks_shadow(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(int need_device_fence = 1);
+void gx_motion_target_consume(int need_device_fence = 1, bool raise_motion = true);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);

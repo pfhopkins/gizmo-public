@@ -720,6 +720,13 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
 
+/* Whether the existing motion-target list must also refresh shadow masses. */
+template <typename Spec, typename = void>
+struct nlr_spec_writes_neighbour_mass : std::false_type {};
+template <typename Spec>
+struct nlr_spec_writes_neighbour_mass<Spec, std::void_t<decltype(Spec::writes_neighbour_mass)>>
+    : std::integral_constant<bool, Spec::writes_neighbour_mass> {};
+
 /* Optional Spec::marks_motion_targets_inline: when true alongside
  * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only
  * on neighbours whose velocity actually changed, so the runner skips blind

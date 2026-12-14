@@ -471,6 +471,7 @@ void star_formation_parent_routine(void)
 #endif
                         P[i].Sink_Mdot = 0;
                         P[i].DensityAroundParticle = CellP[i].Density;
+                        host_walk_shadow_update_particle(i);
                     } else {
 #endif /* closes ifdef(SINK_SEED_FROM_LOCALGAS) */
 
@@ -864,6 +865,7 @@ void star_formation_parent_routine(void)
         if(ThisTask==0) printf("SFR: spawned %lld stars, converted %lld gas particles into stars\n", tot_spawned, tot_converted);
         All.TotNumPart += tot_spawned;
         All.TotN_gas -= tot_converted;
+        if(stars_spawned) {host_walk_shadow_invalidate();}
         NumPart += stars_spawned;
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */

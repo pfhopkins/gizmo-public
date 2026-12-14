@@ -49,6 +49,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "drift_particle_functions.h"
 #include "kick_functions.h"
+#include "../mesh/mode_b_local_walker.h"
 
 /* Device-visible copy of the drift and gravkick tables for this translation unit.
    Per-TU because a device symbol cannot be shared across TUs without relocatable
@@ -118,6 +119,7 @@ static void drift_particles_host_impl_(const int *idx, int n_idx, integertime ti
             DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
     struct EosTableView eos_tables = eos_tables_view();
     const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+    const bool update_shadow = (host_walk_shadow_is_populated() != 0);
     int any_outside = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 256) reduction(|:any_outside) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
@@ -126,6 +128,7 @@ static void drift_particles_host_impl_(const int *idx, int n_idx, integertime ti
         const int i = idx ? idx[k] : k;
         if(filter_ti && P[i].Ti_current == time1) {continue;}
         drift_particle_impl(i, time1, P, CellP, &tables, &eos_tables);
+        if(update_shadow) {host_walk_shadow_update_particle(i);}
         if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], dc0, dc1, dc2, dlen)) {
             any_outside = 1;
         }
@@ -356,6 +359,7 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
         }
         drift_particles_host_(undrifted.data(), (int) undrifted.size(), time1);
     }
+    host_walk_shadow_update_indices(needs_data, n_need);
     gpu_particles_arena_invalidate();
     return 1;
 }
@@ -491,6 +495,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                     if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
                 });
                 if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
+                host_walk_shadow_update_device_indices(kidx, n_need);
                 gpu_drift_trim_oversized_scratch_();
                 gpu_particles_arena_invalidate();
                 return drift_batch_status_();
@@ -639,6 +644,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
             if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
         });
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
+        host_walk_shadow_update_device_indices(kidx, n_need);
         if(idx_owned) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);}
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
@@ -709,6 +715,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         }
     }
 
+    host_walk_shadow_update_indices(needs_drift.data(), n_need);
     gpu_particles_arena_invalidate();   /* host P/CellP scattered; arena stale */
     particle_staging_release(&batch);
     return drift_batch_status_();
@@ -785,6 +792,13 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     struct gas_cell_data *kc = CellP;
     const int kmode = mode;
     const bool kregular_closing = (mode != 0);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+    int shadow_n = 0;
+    HostWalkShadowParticle *shadow_d = nullptr;
+    if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        shadow_d = host_walk_shadow_writable_ptr(&shadow_n);
+    }
+#endif
 
     Kokkos::parallel_for(
         (kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half",
@@ -795,6 +809,15 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             if(!(ktb.active[kp[i].TimeBin] || kp[i].Type == 0)) {return;}
 #endif
             if(kp[i].Mass <= 0) {return;}
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            const double old_mass = kp[i].Mass;
+#if defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            const bool track_pos = ktb.active[kp[i].TimeBin] != 0;
+            const double old_p0 = track_pos ? kp[i].Pos[0] : 0.0;
+            const double old_p1 = track_pos ? kp[i].Pos[1] : 0.0;
+            const double old_p2 = track_pos ? kp[i].Pos[2] : 0.0;
+#endif
+#endif
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
@@ -802,6 +825,25 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            if(shadow_d && i < shadow_n) {
+                const bool mass_changed = (kp[i].Mass != old_mass);
+#if defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+                const bool pos_changed = track_pos && (kp[i].Pos[0] != old_p0 || kp[i].Pos[1] != old_p1 || kp[i].Pos[2] != old_p2);
+#else
+                const bool pos_changed = false;
+#endif
+                if(mass_changed || pos_changed) {
+                    shadow_d[i].Mass = kp[i].Mass;
+                    if(pos_changed) {
+                        shadow_d[i].Pos[0] = kp[i].Pos[0];
+                        shadow_d[i].Pos[1] = kp[i].Pos[1];
+                        shadow_d[i].Pos[2] = kp[i].Pos[2];
+                    }
+                    if(kp[i].Mass != kp[i].GravitatingMass()) {shadow_d[i].Flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;}
+                }
+            }
+#endif
         });
     exec.fence("gpu_kicks_done");
     gizmo_gpu_check_last_error((kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half", n_active, 0);

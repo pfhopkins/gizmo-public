@@ -632,6 +632,9 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         endrun(81033);
         return;
     }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(N > 0) {host_walk_shadow_ensure_built();}
+    }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the tree walk above the work threshold; below it stays serial. */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
@@ -736,6 +739,9 @@ static void collect_candidates_for_remote_queries(
         fflush(stderr);
         endrun(81033);
         return;
+    }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(K > 0) {host_walk_shadow_ensure_built();}
     }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the received-query tree walk above the work threshold; brute
@@ -1621,7 +1627,11 @@ static void nlr_motion_targets_open(void)
             endrun(90001040);
             return;
         }
-        gx_motion_target_begin_call();
+        bool refresh_shadow = false;
+        if constexpr (nlr_spec_writes_neighbour_mass<Spec>::value) {
+            refresh_shadow = host_walk_shadow_ptr(nullptr) != nullptr;
+        }
+        gx_motion_target_begin_call(refresh_shadow);
     }
 }
 template <typename Spec>
@@ -2180,6 +2190,9 @@ static void mode_b_remote_evaluate_into_buffer(
     std::vector<SelfCandRef>      flat_self_refs;
     bool use_flat_self_cands = false;
     if(n_miss > 0) {
+        if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+            host_walk_shadow_ensure_built();
+        }
         if(nt > 1) {
             use_flat_self_cands = true;
             flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});

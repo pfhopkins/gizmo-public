@@ -642,6 +642,9 @@ struct GradCompactIn {
     MyFloat DrkernNgbFactor;
     double  ParticleSize;
     MyDouble Density;
+#ifdef GENERAL_RELATIVITY
+    double RestMassDensity;
+#endif
     MyDouble Pressure;
     MyDouble ConditionNumber;
     SymmetricTensor2<MyDouble> NV_T;
@@ -1116,6 +1119,11 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
             G.Density[k]  += out.Gradients[k].Density;
             G.Pressure[k] += out.Gradients[k].Pressure;
         }
+#ifdef GENERAL_RELATIVITY
+        if(out.Maxima.RestMassDensity > pass.Maxima.RestMassDensity) { pass.Maxima.RestMassDensity = out.Maxima.RestMassDensity; }
+        if(out.Minima.RestMassDensity < pass.Minima.RestMassDensity) { pass.Minima.RestMassDensity = out.Minima.RestMassDensity; }
+        for(int k = 0; k < 3; k++) { G.RestMassDensity[k] += out.Gradients[k].RestMassDensity; }
+#endif
 #ifdef DOGRAD_INTERNAL_ENERGY
         if(out.Maxima.InternalEnergy > pass.Maxima.InternalEnergy) { pass.Maxima.InternalEnergy = out.Maxima.InternalEnergy; }
         if(out.Minima.InternalEnergy < pass.Minima.InternalEnergy) { pass.Minima.InternalEnergy = out.Minima.InternalEnergy; }
@@ -1540,6 +1548,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             in.DrkernNgbFactor = P[i].DrkernNgbFactor;
             in.ParticleSize    = P[i].Get_Particle_Size();
             in.Density         = CellP[i].Density;
+#ifdef GENERAL_RELATIVITY
+            in.RestMassDensity = gr_get_primitive_density(CellP[i].Density, CellP[i].VelPred, &CellP[i].gr, CellP[i].gr.limiter);
+#endif
             in.Pressure        = CellP[i].Pressure;
             in.ConditionNumber = CellP[i].ConditionNumber;
             in.NV_T            = CellP[i].NV_T;
@@ -1656,6 +1667,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     CellP_canon[i].Gradients.Density  = {};
                     CellP_canon[i].Gradients.Pressure = {};
                     CellP_canon[i].Gradients.Velocity = {};
+#ifdef GENERAL_RELATIVITY
+                    CellP_canon[i].Gradients.RestMassDensity = {};
+#endif
 #ifdef DOGRAD_INTERNAL_ENERGY
                     CellP_canon[i].Gradients.InternalEnergy = {};
 #endif
@@ -1709,6 +1723,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             CellP[i].Gradients.Density  = {};
             CellP[i].Gradients.Pressure = {};
             CellP[i].Gradients.Velocity = {};
+#ifdef GENERAL_RELATIVITY
+            CellP[i].Gradients.RestMassDensity = {};
+#endif
 #ifdef DOGRAD_INTERNAL_ENERGY
             CellP[i].Gradients.InternalEnergy = {};
 #endif
@@ -1911,6 +1928,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 auto &G = ip ? CellP_canon[i].Gradients : d_out[aa].Gradients;
 
                 gradient_construct_core_grads_impl(G, cnum_i, rho_i, drk_i, nv_t_i);
+#ifdef GENERAL_RELATIVITY
+                construct_gradient_impl(G.RestMassDensity, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
 
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
                 if(ip) { P_canon[i].GradRho = G.Density; }
@@ -1968,6 +1988,13 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 /* Slope limiter block */
                 const struct gradient_slope_limiter_settings limiter =
                     gradient_slope_limiter_settings_for_vals(h_i, cnum_i, pass.MaxDistance);
+#ifdef GENERAL_RELATIVITY
+                const double rest_mass_density = ip
+                    ? gr_get_primitive_density(rho_i, vel_pred_i, &CellP_canon[i].gr, CellP_canon[i].gr.limiter)
+                    : d_in[aa].RestMassDensity;
+                local_slopelimiter_impl(G.RestMassDensity, pass.Maxima.RestMassDensity, pass.Minima.RestMassDensity,
+                                        limiter.a_limiter, limiter.h_lim, 0., 1, limiter.d_max, rest_mass_density);
+#endif
 #if (SINGLE_STAR_SINK_FORMATION & 4)
                 if(ip) { CellP_canon[i].Density_Relative_Maximum_in_Kernel = pass.Maxima.Density; }
                 else   { d_out[aa].Density_Relative_Maximum_in_Kernel      = pass.Maxima.Density; }
@@ -2333,6 +2360,9 @@ void hydro_gradient_calc(void)
                     }
                 }
                 hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                host_walk_shadow_update_indices(ActiveParticleList.data(), n_active_list);
+#endif
                 double t1 = my_second();
                 cpu_chain_sync(t1);
                 (void)t0; (void)t1;
@@ -2698,6 +2728,7 @@ void hydro_gradient_calc(void)
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
         gradient_finalize_ags_zeta_impl(P[i].AGS_zeta, P[i].NumNgb, P[i].KernelRadius, P[i].Mass, P[i].DrkernNgbFactor);
+        host_walk_shadow_update_particle(i);
 #endif
 
 #ifdef HYDRO_SPH

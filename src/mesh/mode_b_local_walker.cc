@@ -17,6 +17,7 @@
  * Periodic boundaries: handled via NEAREST_XYZ on the displacement.
  */
 
+#include <mpi.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,8 +27,12 @@
 #include <omp.h>
 #endif
 
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_error_check.h"
+#include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* motion_bound_widening, particle_motion_speed_bound, drift growth */
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #include "../gravity/ags_functions.h"     /* ags_density_isactive_P, ags_return_minsoft_P */
@@ -41,6 +46,214 @@
 #include "mode_b_local_walker.h"
 #include "source_reach_map.h"       /* exact routing at remote top leaves for symmetric exports */
 
+namespace {
+HostWalkShadowParticle *walk_shadow_data = nullptr;
+int walk_shadow_capacity = 0;
+int walk_shadow_count = 0;
+int *walk_shadow_indices_dev = nullptr;
+int walk_shadow_indices_capacity = 0;
+
+KOKKOS_INLINE_FUNCTION
+void pack_walk_shadow_fields(HostWalkShadowParticle &dst, particle_data *particles, int i,
+                             int comoving)
+{
+    const particle_data &p = particles[i];
+    const int type = p.Type;
+    uint16_t flags = 0;
+    if(type < 0 || type >= 6) {
+        flags = HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK | HOST_WALK_SHADOW_FLAG_MODEB_FALLBACK;
+    } else {
+        if(type == 5 || p.Mass != p.GravitatingMass()) {flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;}
+#endif
+#ifdef RT_USE_GRAVTREE
+        if((1u << type) & (RT_SOURCES)) {
+            if(type == 4
+#if defined(GALSF) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+               || is_galsf_stellar_candidate_type(type, comoving)
+#elif defined(GALSF) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+               || is_galsf_stellar_candidate_type(type, comoving)
+#endif
+#if defined(RADTRANSFER) || defined(NUCLEAR_NETWORK_NEUTRINOS)
+               || type == 0
+#endif
+            ) {flags |= HOST_WALK_SHADOW_FLAG_RT_SOURCE;}
+        }
+#ifdef CHIMES_STELLAR_FLUXES
+        if(is_galsf_stellar_candidate_type(type, comoving)) {flags |= HOST_WALK_SHADOW_FLAG_RT_SOURCE;}
+#endif
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(type == 4) {flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;}
+#endif
+#if defined(SPECIAL_POINT_MOTION) && defined(SINK_CALC_DISTANCES)
+        if(type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;}
+#endif
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+        if(ags_density_solves_for_P(i, particles)) {flags |= HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH;}
+#endif
+    }
+#if defined(COSMIC_RAY_SUBGRID_LEBRON) || defined(HERMITE_INTEGRATION) || \
+    defined(COMPUTE_JERK_IN_GRAVTREE) || \
+    defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SINGLE_STAR_TIMESTEPPING) || \
+    defined(GRAVITY_SPHERICAL_SYMMETRY) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
+    flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;
+#endif
+    (void)comoving;
+    for(int k = 0; k < 3; ++k) {dst.Pos[k] = p.Pos[k];}
+    dst.Mass = p.Mass;
+    dst.Softening = ForceSoftening_KernelRadius_P(i, particles);
+    dst.KernelRadius = p.KernelRadius;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+    dst.AgsZeta = p.AGS_zeta;
+#else
+    dst.AgsZeta = 0;
+#endif
+    dst.Type = type;
+    dst.Flags = flags;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    dst.AgsKernelRadius = p.AGS_KernelRadius;
+#endif
+}
+
+bool pack_walk_shadow_device(const int *indices, int n, int bound)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        HostWalkShadowParticle *dst = walk_shadow_data;
+        particle_data *particles = P;
+        const int comoving = All.ComovingIntegrationOn;
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            Kokkos::parallel_for("host_walk_shadow_pack", Kokkos::RangePolicy<Exec>(0, n),
+                KOKKOS_LAMBDA(int k) {
+                    const int i = indices ? indices[k] : k;
+                    if(i >= 0 && i < bound) {
+                        pack_walk_shadow_fields(dst[i], particles, i, comoving);
+                        dst[i].Ti_current = particles[i].Ti_current;
+                    }
+                });
+            Kokkos::fence("host_walk_shadow_pack");
+            return gizmo_gpu_check_last_error("host_walk_shadow_pack", n, 0) == 0;
+        } catch(const std::exception &) {
+            try {Kokkos::fence("host_walk_shadow_pack_error");}
+            catch(const std::exception &) {}
+        }
+    }
+    return false;
+}
+}
+
+const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out)
+{
+    /* Scatter loops may process more queries before their touched masses are gathered. */
+    const int count = walk_shadow_count && !gx_motion_target_tracks_shadow() ? walk_shadow_count : 0;
+    if(n_out) {*n_out = count;}
+    return count ? walk_shadow_data : nullptr;
+}
+
+HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out)
+{
+    if(n_out) {*n_out = walk_shadow_count;}
+    return walk_shadow_count ? walk_shadow_data : nullptr;
+}
+
+int host_walk_shadow_is_populated(void)
+{
+    return walk_shadow_count > 0 ? 1 : 0;
+}
+
+void host_walk_shadow_invalidate(void)
+{
+    walk_shadow_count = 0;
+}
+
+void host_walk_shadow_release(void)
+{
+    host_walk_shadow_invalidate();
+    if(walk_shadow_data) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(walk_shadow_data);}
+    if(walk_shadow_indices_dev) {gizmo_gpu_free_device(walk_shadow_indices_dev);}
+    walk_shadow_data = nullptr;
+    walk_shadow_capacity = 0;
+    walk_shadow_indices_dev = nullptr;
+    walk_shadow_indices_capacity = 0;
+}
+
+void host_walk_shadow_rebuild_all(void)
+{
+    host_walk_shadow_invalidate();
+    if(!gizmo_particle_storage_is_device_resident() || !gizmo_gpu_memory_is_host_coherent()) {return;}
+    const int n_local = ghost_get_num_local();
+    if(n_local <= 0) {return;}
+    if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
+                    GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {return;}
+    if(n_local > walk_shadow_capacity) {
+        if(walk_shadow_data) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(walk_shadow_data);}
+        walk_shadow_data = nullptr;
+        walk_shadow_capacity = 0;
+        try {
+            walk_shadow_data = static_cast<HostWalkShadowParticle *>(
+                Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(
+                    "host_walk_shadow", (size_t)n_local * sizeof(HostWalkShadowParticle)));
+        } catch(const std::exception &) {return;}
+        if(!walk_shadow_data) {return;}
+        walk_shadow_capacity = n_local;
+    }
+#ifdef GALSF_FB_THERMAL
+    if(gx_motion_target_ensure(n_local) != 0) {return;}
+#endif
+    if(pack_walk_shadow_device(nullptr, n_local, n_local)) {walk_shadow_count = n_local;}
+}
+
+void host_walk_shadow_ensure_built(void)
+{
+    if(walk_shadow_count > 0 || gx_motion_target_tracks_shadow()) {return;}
+    host_walk_shadow_rebuild_all();
+}
+
+void host_walk_shadow_update_particle(int i)
+{
+    if(i < 0 || i >= walk_shadow_count) {return;}
+    HostWalkShadowParticle &dst = walk_shadow_data[i];
+    pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
+    __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
+}
+
+void host_walk_shadow_update_device_indices(const int *idx, int n)
+{
+    if(!walk_shadow_count || n <= 0) {return;}
+    if(n >= walk_shadow_count / 2) {host_walk_shadow_invalidate(); return;}
+    if(!pack_walk_shadow_device(idx, n, walk_shadow_count)) {
+        host_walk_shadow_invalidate();
+    }
+}
+
+void host_walk_shadow_update_indices(const int *idx, int n)
+{
+    if(!walk_shadow_count || n <= 0) {return;}
+    if(n >= walk_shadow_count / 2) {host_walk_shadow_invalidate(); return;}
+    if(n >= 1024) {
+        if(!idx) {
+            host_walk_shadow_update_device_indices(nullptr, n);
+            return;
+        }
+        if(n > walk_shadow_indices_capacity) {
+            int *new_indices = static_cast<int *>(
+                gizmo_gpu_alloc_device((size_t)n * sizeof(int), "host_walk_shadow_indices"));
+            if(new_indices) {
+                if(walk_shadow_indices_dev) {gizmo_gpu_free_device(walk_shadow_indices_dev);}
+                walk_shadow_indices_dev = new_indices;
+                walk_shadow_indices_capacity = n;
+            }
+        }
+        if(n <= walk_shadow_indices_capacity &&
+           gizmo_gpu_copy_to_device_staged(walk_shadow_indices_dev, idx, (size_t)n * sizeof(int)) &&
+           pack_walk_shadow_device(walk_shadow_indices_dev, n, walk_shadow_count)) {return;}
+    }
+    for(int k = 0; k < n; ++k) {host_walk_shadow_update_particle(idx ? idx[k] : k);}
+}
+
 /* Public helper: per-j symmetric radius under policy. Delegates to the SSOT
  * per-particle wrapper in nlr_radius_policy.h, which owns the
  * AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE compile-flag gate. */
@@ -49,10 +262,10 @@ double mode_b_neighbor_symmetric_radius(int j, mode_b_radius_policy_t policy)
     return nlr_particle_symmetric_radius(P[j], policy);
 }
 
-/* Whether P[j] can be a neighbour of this loop at all, whatever its position. */
-static inline int particle_is_eligible(int j, unsigned int type_mask)
+static inline integertime mode_b_leaf_time(const HostWalkShadowParticle *shadow, int n, int j)
 {
-    return (type_mask & (1u << P[j].Type)) && (P[j].Mass > 0);
+    const auto *leaf = host_walk_shadow_mode_b_leaf(shadow, n, j);
+    return leaf ? leaf->Ti_current : P[j].Ti_current;
 }
 
 /* Predicate: does P[j], at its current position and radius, satisfy the query (pos, h_q) under
@@ -70,12 +283,14 @@ static inline int particle_passes(int j,
                                   unsigned int type_mask,
                                   int search_mode,
                                   mode_b_radius_policy_t radius_policy,
-                                  double j_reach_scale)
+                                  double j_reach_scale,
+                                  const HostWalkShadowParticle *leaf)
 {
-    if(!particle_is_eligible(j, type_mask)) return 0;
-    double dx = (double)P[j].Pos[0] - pos[0];
-    double dy = (double)P[j].Pos[1] - pos[1];
-    double dz = (double)P[j].Pos[2] - pos[2];
+    const int type = leaf ? leaf->Type : P[j].Type;
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !((leaf ? leaf->Mass : P[j].Mass) > 0)) {return 0;}
+    double dx = (leaf ? leaf->Pos[0] : (double)P[j].Pos[0]) - pos[0];
+    double dy = (leaf ? leaf->Pos[1] : (double)P[j].Pos[1]) - pos[1];
+    double dz = (leaf ? leaf->Pos[2] : (double)P[j].Pos[2]) - pos[2];
     NEAREST_XYZ(dx, dy, dz, 1);
     double r2 = dx*dx + dy*dy + dz*dz;
     double cutoff = h_q;
@@ -85,7 +300,8 @@ static inline int particle_passes(int j,
          * without AGS opt-in, h_j contribution is 0 and the test
          * collapses to ONEWAY r < h_q for that j.
          */
-        double hj = mode_b_neighbor_symmetric_radius(j, radius_policy) * j_reach_scale;
+        double hj = (leaf ? host_walk_shadow_symmetric_radius(*leaf, radius_policy)
+                          : mode_b_neighbor_symmetric_radius(j, radius_policy)) * j_reach_scale;
         if(hj > cutoff) cutoff = hj;
     }
     return r2 < cutoff * cutoff;
@@ -114,11 +330,15 @@ static inline int particle_may_pass(int j,
                                     mode_b_radius_policy_t radius_policy,
                                     double j_reach_scale,
                                     integertime ti_now,
-                                    const struct DriftKickTableView *drift_tables)
+                                    const struct DriftKickTableView *drift_tables,
+                                    const HostWalkShadowParticle *leaf)
 {
-    /* most leaves are current, and the envelope would only copy the position before saying so */
-    if(particle_is_current(j, P, ti_now)) return particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale);
-    if(!particle_is_eligible(j, type_mask)) return 0;
+    const integertime leaf_time = leaf ? leaf->Ti_current : P[j].Ti_current;
+    if(leaf_time == ti_now) {
+        return particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf);
+    }
+    const int type = leaf ? leaf->Type : P[j].Type;
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !((leaf ? leaf->Mass : P[j].Mass) > 0)) {return 0;}
     double center[3], hw = 0.0;
     const int motion = particle_motion_envelope(j, P, CellP, ti_now, drift_tables, center, &hw);
     if(motion == PARTICLE_MOTION_UNBOUNDED) return 1;
@@ -231,6 +451,10 @@ static inline void mode_b_predict_node_bounds(int no,
         double v = (double) Extnodes[no].hmax_per_type[t];
         if(node_ti != ti_now) {
             if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+#if defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION > 0)
+            /* GR moving-mesh/MFV drifts gas KernelRadius from DtVolume rather than Particle_DivVel. */
+            else if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+#endif
             else if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
         }
         if(v > rmax) rmax = v;
@@ -310,6 +534,10 @@ static inline void mode_b_predict_host_node_bounds(const ModeBHostNode &hn,
         double v = hn.hmax_per_type[t];
         if(node_ti != ti_now) {
             if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+#if defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION > 0)
+            /* GR moving-mesh/MFV drifts gas KernelRadius from DtVolume rather than Particle_DivVel. */
+            else if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+#endif
             else if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
         }
         if(v > rmax) rmax = v;
@@ -405,8 +633,9 @@ inline void host_tree_fill_node_from_canonical(ModeBHostNode &dst, int no)
 }
 } /* anonymous namespace */
 
-void mode_b_host_tree_invalidate(void)
+void mode_b_host_tree_invalidate(bool invalidate_particles)
 {
+    if(invalidate_particles) {host_walk_shadow_invalidate();}
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
@@ -744,6 +973,8 @@ static void mode_b_walk_impl(const double pos[3],
     const struct DriftKickTableView drift_tables = drift_kick_table_view_host();
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
     const int reach_map_leaf = (export_out && !oneway) ? source_reach_map_query_leaf(pos) : -1;
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
@@ -761,7 +992,8 @@ static void mode_b_walk_impl(const double pos[3],
              * waits for the drift. */
             if(cand_out && no < num_local &&
                (raw_leaves_only || particle_may_pass(no, pos, h_q, type_mask, search_mode,
-                                                     radius_policy, j_reach_scale, ti_now, &drift_tables))) {
+                                                     radius_policy, j_reach_scale, ti_now, &drift_tables,
+                                                     host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy)))) {
                 cand_out->push_back(no);
             }
             no = hv ? hv->nextnode[no] : Nextnode[no];
@@ -1160,6 +1392,9 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
                                                  size_t n)
 {
     if(n == 0 || !cands) return 0;
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const integertime ti_now = All.Ti_Current;
 #ifdef _OPENMP
     if(!omp_in_parallel() && n >= 8192 &&
        gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
@@ -1176,7 +1411,9 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
                 mine.reserve((hi - lo) / 4 + 16);
                 for(size_t k = lo; k < hi; k++) {
                     const int j = cands[k];
-                    if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {
+                    const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
+                    if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                                       leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {
                         mine.push_back(j);
                     }
                 }
@@ -1203,7 +1440,9 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
     size_t n_kept = 0;
     for(size_t k = 0; k < n; k++) {
         const int j = cands[k];
-        if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
+        const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
+        if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {cands[n_kept++] = j;}
     }
     return n_kept;
 }
@@ -1237,6 +1476,8 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
     for(size_t aa = 0; aa < n_queries; aa++) {total_cands += per_active_cands[aa].size();}
     if(total_cands == 0) return 0;
     const integertime time1 = All.Ti_Current;
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     std::vector<int> drifted;
     try {
 #ifdef _OPENMP
@@ -1271,7 +1512,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                             const size_t k_end = std::min(v.size(), c_hi - q_off[aa]);
                             for(size_t k = k_start; k < k_end; k++) {
                                 const int j = v[k];
-                                if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+                                if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {
                                     try {
                                         mine.push_back(j);
                                     } catch(const std::bad_alloc &) {
@@ -1291,7 +1532,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                         const std::vector<int>& v = per_active_cands[aa];
                         for(size_t k = 0; k < v.size(); k++) {
                             const int j = v[k];
-                            if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+                            if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {
                                 try {
                                     mine.push_back(j);
                                 } catch(const std::bad_alloc &) {
@@ -1351,7 +1592,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                 const std::vector<int>& v = per_active_cands[aa];
                 for(size_t k = 0; k < v.size(); k++) {
                     const int j = v[k];
-                    if(j >= 0 && j < num_local && P[j].Ti_current != time1) {drifted.push_back(j);}
+                    if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {drifted.push_back(j);}
                 }
             }
             if(drifted.size() > 1) {
@@ -1392,12 +1633,14 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     if(cands.empty()) return;
     const int num_local = ghost_get_num_local();
     const integertime time1 = All.Ti_Current;
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     std::vector<int> drifted;
     for(size_t k = 0; k < cands.size(); k++) {
         const int j = cands[k];
         /* drift_particle returns at once for a particle already current, so a j that several
          * queries reached is drifted once. */
-        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {drift_particle(j, time1); drifted.push_back(j);}
+        if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {drift_particle(j, time1); drifted.push_back(j);}
     }
     /* drift_particle moves the KernelRadius of the particles it advanced, so the spatial index
      * must refresh those rows; a particle already current kept its own. */
@@ -1425,6 +1668,8 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
 
     const int num_local = ghost_get_num_local();
     const integertime time1 = All.Ti_Current;
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     /* Process in bounded query chunks so transient per-thread undrifted-candidate buffers stay
      * bounded even on dense overlapping queries; catch std::bad_alloc inside the OpenMP region
      * and fall back cleanly to the serial per-query helper before any drift in the failed chunk. */
@@ -1454,7 +1699,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
                         try {
                             for(size_t k = 0; k < v.size(); k++) {
                                 const int j = v[k];
-                                if(j >= 0 && j < num_local && P[j].Ti_current != time1) {loc.push_back(j);}
+                                if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {loc.push_back(j);}
                             }
                         } catch(const std::bad_alloc &) {
                             __atomic_store_n(&oom_flag, 1, __ATOMIC_RELAXED);
@@ -1486,7 +1731,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
                     const std::vector<int>& v = per_active_cands[aa];
                     for(size_t k = 0; k < v.size(); k++) {
                         const int j = v[k];
-                        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {uniq_drift.push_back(j);}
+                        if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {uniq_drift.push_back(j);}
                     }
                 }
             }
@@ -1534,7 +1779,9 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
             size_t n_kept = 0;
             for(size_t k = 0; k < v.size(); k++) {
                 const int j = v[k];
-                if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {v[n_kept++] = j;}
+                const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
+                if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                                   leaf && leaf->Ti_current == time1 ? leaf : nullptr)) {v[n_kept++] = j;}
             }
             v.resize(n_kept);
         }

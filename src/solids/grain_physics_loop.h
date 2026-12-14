@@ -93,6 +93,9 @@ struct GrainBackrxSpec {
     /* GasOnly: all j-neighbors are Type==0 gas. */
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = true;
+#if defined(CBE_DUST_PHASE_TRANSFER) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
+    static constexpr bool writes_neighbour_mass = true;
+#endif
     static constexpr bool writes_neighbour_motion = true;   /* the grain back-reaction kicks the gas */
     static constexpr bool          uses_ghost_write_detector = false;
 
