@@ -3568,6 +3568,8 @@ struct {
     HiiDeviceBuffer<int64_t> counts, out_offsets;
     HiiDeviceBuffer<uint8_t> kept_mask;
     HiiDeviceBuffer<gpu_hii_cand_t> out_cands;
+    HiiDeviceBuffer<int> host_candidate_indices;
+    Kokkos::View<HIIHostCandData*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_candidates;
 } hii_buffers;
 bool hii_buffers_in_use = false;
 
@@ -3576,7 +3578,8 @@ int gpu_ngb_filter_hii_trim_if_idle_(void)
     if(hii_buffers_in_use) {return 0;}
     const bool has_any = hii_buffers.src_pos.extent(0) > 0 || hii_buffers.src_r2.extent(0) > 0 ||
                          hii_buffers.counts.extent(0) > 0 || hii_buffers.out_offsets.extent(0) > 0 ||
-                         hii_buffers.kept_mask.extent(0) > 0 || hii_buffers.out_cands.extent(0) > 0;
+                         hii_buffers.kept_mask.extent(0) > 0 || hii_buffers.out_cands.extent(0) > 0 ||
+                         hii_buffers.host_candidate_indices.extent(0) > 0 || hii_buffers.host_candidates.extent(0) > 0;
     if(!has_any) {return 0;}
     Kokkos::fence("gpu_ngb_filter_hii_trim");
     hii_buffers = {};
@@ -3592,6 +3595,62 @@ hii_buffer_span(HiiDeviceBuffer<T>& buffer, size_t count, const char *label)
     }
     return HiiBufferSpan<T, GIZMO_KOKKOS_DEVICE_SPACE>(buffer.data(), count);
 }
+}
+
+HIIHostCandData *gpu_ngb_gather_hii_host_candidates(const int *indices, int n)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        if(!indices || n <= 0 || !gizmo_particle_storage_is_device_resident() ||
+           !gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host()) {return nullptr;}
+        if(hii_buffers.host_candidate_indices.extent(0) < (size_t)n &&
+           !gizmo_device_has_room((size_t)n * sizeof(int), 0.5)) {return nullptr;}
+        hii_buffers_in_use = true;
+        HIIHostCandData *result = nullptr;
+        try {
+            auto d_indices = hii_buffer_span(hii_buffers.host_candidate_indices, n, "hii_host_candidate_indices");
+            if(hii_buffers.host_candidates.extent(0) < (size_t)n) {
+                hii_buffers.host_candidates = decltype(hii_buffers.host_candidates)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_candidates"), n);
+            }
+            HIIHostCandData *dst = hii_buffers.host_candidates.data();
+            const particle_data *particles = P;
+            const gas_cell_data *cells = CellP;
+            Kokkos::deep_copy(d_indices, HiiBufferSpan<const int, Kokkos::HostSpace>(indices, n));
+            Kokkos::parallel_for("hii_host_candidate_gather", Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(0, n),
+                KOKKOS_LAMBDA(int k) {
+                    const int j = d_indices(k);
+                    const auto& p = particles[j];
+                    auto& out = dst[k];
+                    out.Type = p.Type;
+                    if(p.Type != 0) {return;}
+                    out.Mass = p.Mass;
+                    if(p.Mass <= 0) {return;}
+                    out.Pos = p.Pos;
+#ifdef HYDRO_MULTIFLUID_DM
+                    out.FluidType = p.FluidType;
+#endif
+                    const auto& gas = cells[j];
+                    out.Density = gas.Density;
+                    out.DelayTimeHII = gas.DelayTimeHII;
+#ifndef CHIMES_HII_REGIONS
+                    out.InternalEnergy = gas.InternalEnergy;
+                    out.InternalEnergyPred = gas.InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                    out.Ne = gas.Ne;
+#endif
+#endif
+                });
+            Kokkos::fence("hii_host_candidate_gather");
+            if(gizmo_gpu_check_last_error("hii_host_candidate_gather", n, 0) == 0) {result = dst;}
+        } catch(const std::exception &) {
+            try {Kokkos::fence("hii_host_candidate_gather_recover");}
+            catch(const std::exception &) {}
+        }
+        hii_buffers_in_use = false;
+        return result;
+    }
+    return nullptr;
 }
 
 void gpu_ngb_filter_hii_release(void)

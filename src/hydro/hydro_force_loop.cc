@@ -514,7 +514,6 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * ========================================================================== */
 #if !defined(CHIMES_TURB_DIFF_IONS) \
     && !defined(GALSF_ISMDUSTCHEM_MODEL) \
-    && !defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
     && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 1
 #else
@@ -754,6 +753,9 @@ int hydro_force_preloop_gpu(void)
     Kokkos::parallel_for("hf_preloop_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0) { return; }
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        nonideal_mhd_predict_for_hydro_force(i, kp, kc);
+#endif
         kc[i].MaxSignalVel = MIN_REAL_NUMBER;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         kc[i].ShockMachNumber = 0;

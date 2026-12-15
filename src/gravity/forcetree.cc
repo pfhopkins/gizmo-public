@@ -5,6 +5,7 @@
 #include <math.h>
 #include <time.h>
 #include <limits.h>
+#include <mutex>
 #include <new>
 #include <vector>
 #include "../declarations/allvars.h"
@@ -2976,6 +2977,66 @@ size_t force_treewalk_workspace_bytes_per_thread(int cap)
          ;
 }
 
+namespace {
+constexpr unsigned int TREE_LEAF_DRIFT_LOCKS = 1024;
+struct alignas(64) TreeLeafDriftLock { std::mutex mtx; };
+TreeLeafDriftLock tree_leaf_drift_locks[TREE_LEAF_DRIFT_LOCKS];
+
+struct TreeLeafDirtyBatch {
+    int indices[64];
+    int count = 0;
+
+    void flush()
+    {
+        if(count == 0) {return;}
+#ifdef _OPENMP
+#pragma omp critical(_gravity_leaf_dirty_batch_)
+#endif
+        {gizmo_mark_kernel_radius_dirty_indices(indices, count);}
+        count = 0;
+    }
+
+    void add(int i)
+    {
+        indices[count++] = i;
+        if(count == 64) {flush();}
+    }
+
+    ~TreeLeafDirtyBatch() {flush();}
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void tree_leaf_bring_current_slow(int i, integertime time, const HostWalkShadowParticle *shadow,
+                                  TreeLeafDirtyBatch &dirty)
+{
+    const integertime *clock = shadow ? &shadow->Ti_current : &P[i].Ti_current;
+    bool drifted = false;
+    {
+        std::lock_guard<std::mutex> guard(
+            tree_leaf_drift_locks[(unsigned int)i & (TREE_LEAF_DRIFT_LOCKS - 1)].mtx);
+        drifted = __atomic_load_n(&P[i].Ti_current, __ATOMIC_ACQUIRE) != time;
+        if(drifted) {
+            /* The host drift publishes P's clock after its fields, then packs and
+             * publishes the shadow clock. Readers acquire the clock of their view. */
+            drift_particle(i, time);
+        } else if(shadow && __atomic_load_n(clock, __ATOMIC_RELAXED) != time) {
+            host_walk_shadow_update_particle(i);
+        }
+    }
+    if(drifted) {dirty.add(i);}
+}
+
+inline void tree_leaf_bring_current(int i, integertime time, const HostWalkShadowParticle *shadow,
+                                    TreeLeafDirtyBatch &dirty)
+{
+    const integertime *clock = shadow ? &shadow->Ti_current : &P[i].Ti_current;
+    if(__atomic_load_n(clock, __ATOMIC_ACQUIRE) == time) {return;}
+    tree_leaf_bring_current_slow(i, time, shadow, dirty);
+}
+}
+
 /* Walk the tree once for a packet of targets and accumulate every target's tree force.
  *
  * The traversal is shared: a node is descended when any member needs it opened. The
@@ -3059,6 +3120,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     struct gravtree_source_inputs_t *payloads = (struct gravtree_source_inputs_t *) ws; ws += grav_walk_round64(GRAVTREE_WALK_RECORD_CHUNK * sizeof(struct gravtree_source_inputs_t));
     unsigned char *payload_loaded = (unsigned char *) ws;
 #endif
+    TreeLeafDirtyBatch dirty_leaves;
     int n_records = 0;
     const ModeBHostTreeView *hv_grav = mode_b_host_tree_view_if_ready();
     int shadow_n = 0;
@@ -3779,22 +3841,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
         {
             /* the index of the node is the index of the particle */
             const HostWalkShadowParticle *leaf_clock = walk_shadow && no < shadow_n ? &walk_shadow[no] : nullptr;
-            if((leaf_clock ? __atomic_load_n(&leaf_clock->Ti_current, __ATOMIC_ACQUIRE)
-                           : __atomic_load_n(&P[no].Ti_current, __ATOMIC_ACQUIRE)) != ti_Current)
-            {
-#ifdef _OPENMP
-#pragma omp critical(_particledriftforce_)
-#endif
-                {
-                    if(P[no].Ti_current != ti_Current) {
-                        /* Publishes the refreshed shadow clock with release ordering under the drift lock. */
-                        drift_particle(no, ti_Current);
-                        gizmo_mark_kernel_radius_dirty_indices(&no, 1);
-                    } else if(leaf_clock && __atomic_load_n(&leaf_clock->Ti_current, __ATOMIC_RELAXED) != ti_Current) {
-                        host_walk_shadow_update_particle(no);
-                    }
-                }
-            }
+            tree_leaf_bring_current(no, ti_Current, leaf_clock, dirty_leaves);
             for(int w = 0; w < mask_words; w++) {accept_mask[w] = 0;}
             int any_accept = 0;
             for(int m = 0; m < n_members; m++)
@@ -4173,6 +4220,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
  */
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex)
 {
+    TreeLeafDirtyBatch dirty_leaves;
     struct NODE *nop = 0;
     int signx, signy, signz, nexp, openflag, task, no, cost;
     double mass, r2, u;   /* u: scratch in the periodic-boundary shortcut; interp locals now in the SSOT helper */
@@ -4206,18 +4254,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
             {
                 /* the index of the node is the index of the particle */
                 /* observe the sign */
-                if(__atomic_load_n(&P[no].Ti_current, __ATOMIC_ACQUIRE) != All.Ti_Current)
-                {
-#ifdef _OPENMP
-#pragma omp critical(_particledriftewald_)
-#endif
-                    {
-                        if(P[no].Ti_current != All.Ti_Current) {
-                            drift_particle(no, All.Ti_Current);
-                            gizmo_mark_kernel_radius_dirty_indices(&no, 1);
-                        }
-                    }
-                }
+                tree_leaf_bring_current(no, All.Ti_Current, nullptr, dirty_leaves);
 
                 dr = P[no].Pos - pos;
                 mass = P[no].GravitatingMass();

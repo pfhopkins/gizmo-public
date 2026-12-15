@@ -31,6 +31,9 @@
 #endif
 #include "hydro_structs.h"
 #include "hydro_pair_types.h"
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+#include "../core/timestep_functions.h"
+#endif
 
 /* Shared linear-algebra helper for assembling the comoving electric field E'
  * (or, in code units, the b_flux) from a current J and its decomposition
@@ -132,6 +135,17 @@ void nonideal_mhd_flux_update_driftkick(int i, double dt_entr, int mode, struct 
         }
     }
     if(mode == 0) { cell[i].NonIdealMHDFlux = F_new; } else { cell[i].NonIdealMHDFluxPred = F_new; }
+}
+
+/* Use this step's gradients to relax the kicked field over the second half
+ * step, so the non-ideal and ideal face fluxes use the same reconstruction. */
+KOKKOS_INLINE_FUNCTION
+void nonideal_mhd_predict_for_hydro_force(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    integertime ti_step = pp[i].integertime_step();
+    double dt_second_half = (ti_step - ti_step/2) * unit_integertime_in_physical(i, pp);
+    cell[i].NonIdealMHDFluxPred = cell[i].NonIdealMHDFlux;
+    nonideal_mhd_flux_update_driftkick(i, dt_second_half, 1, pp, cell);
 }
 #endif
 

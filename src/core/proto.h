@@ -120,7 +120,7 @@ void compute_stellar_feedback(void);
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);
 
-void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp = P, struct gas_cell_data *cell = CellP);
@@ -1617,7 +1617,7 @@ void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);
 #endif
 void density(void);
-void do_box_wrapping(void);
+void do_box_wrapping(bool refresh_unchanged_shadow = true);
 void energy_statistics(void);
 void ensure_neighbours(void);
 

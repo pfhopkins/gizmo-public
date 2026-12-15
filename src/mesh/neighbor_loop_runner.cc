@@ -975,7 +975,7 @@ struct ModeBNeighborIndexCache {
         if(n < 16 || local_count <= 0) {return false;}
         size_t total_pairs = 0;
         for(int aa = 0; aa < n; ++aa) {total_pairs += (size_t)std::max(0, get_cands(aa).second);}
-        if(total_pairs < 4096) {return false;}
+        if(total_pairs < 4096u) {return false;}
         const size_t max_unique = std::min(total_pairs, (size_t)local_count);
         if(max_unique > ((size_t)1 << 20) || total_pairs > ((size_t)1 << 22)) {return false;}
         size_t need_cap = 16;
@@ -1274,7 +1274,12 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
         !Spec::uses_ghost_writeback && !nlr_spec_writes_neighbour_motion_v<Spec> &&
         !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
     if constexpr (cache_eligible) {
-        if(N >= 2 && ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
+        /* The shared cache must stay outside OpenMP regions, including serialized ones. */
+        if(N >= 2 &&
+#ifdef _OPENMP
+           !omp_in_parallel() && omp_get_level() == 0 &&
+#endif
+           ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
             using Entry = typename Spec::ModeBCacheEntry;
             auto& cache = mode_b_neighbor_indices;
             auto& entries = mode_b_neighbor_entries<Entry>;
@@ -1284,7 +1289,7 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                     const auto& unique = cache.unique_indices;
                     const int count = (int)unique.size();
                     packed = entries.template pack_device<Spec>(ctx, unique);
-                    if(!packed) {
+                    if(!packed && count > 0) {
                         if(entries.host.size() < unique.size()) {entries.host.resize(count);}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(eval_policy == EvalOMPPolicy::AllowProduction && gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, count))

@@ -19,6 +19,7 @@
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../mesh/neighbor_loop_runner.h"
@@ -397,7 +398,8 @@ void spawn_sink_wind_feedback(void)
     /* rearrange_particle_sequence -must- be called immediately after this routine! */
     All.TotNumPart += (long long)MPI_n_particles_split;
     All.TotN_gas   += (long long)MPI_n_particles_split;
-    if(n_particles_split) {host_walk_shadow_invalidate();}
+    /* The wind spawner refreshed the donor and tree insertion parents. */
+    if(n_particles_split) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + n_particles_split);}
     Gas_split       = n_particles_split;                    // specific to the local processor //
 }
 

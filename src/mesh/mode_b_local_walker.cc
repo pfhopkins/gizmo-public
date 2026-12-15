@@ -194,13 +194,18 @@ void host_walk_shadow_rebuild_all(void)
         if(walk_shadow_data) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(walk_shadow_data);}
         walk_shadow_data = nullptr;
         walk_shadow_capacity = 0;
-        try {
-            walk_shadow_data = static_cast<HostWalkShadowParticle *>(
-                Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(
-                    "host_walk_shadow", (size_t)n_local * sizeof(HostWalkShadowParticle)));
-        } catch(const std::exception &) {return;}
-        if(!walk_shadow_data) {return;}
-        walk_shadow_capacity = n_local;
+        /* Leave room for small append-only changes between full rebuilds. */
+        int capacity = n_local + std::min(std::max(16, n_local / 32), std::max(0, All.MaxPart - n_local));
+        for(;;) {
+            try {
+                walk_shadow_data = static_cast<HostWalkShadowParticle *>(
+                    Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(
+                        "host_walk_shadow", (size_t)capacity * sizeof(HostWalkShadowParticle)));
+            } catch(const std::exception &) {}
+            if(walk_shadow_data) {walk_shadow_capacity = capacity; break;}
+            if(capacity == n_local) {return;}
+            capacity = n_local;
+        }
     }
 #ifdef GALSF_FB_THERMAL
     if(gx_motion_target_ensure(n_local) != 0) {return;}
@@ -220,6 +225,27 @@ void host_walk_shadow_update_particle(int i)
     HostWalkShadowParticle &dst = walk_shadow_data[i];
     pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
     __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
+}
+
+void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local)
+{
+    const int old_count = walk_shadow_count;
+    if(old_count == 0 || (n == 0 && new_n_local == old_count)) {return;}
+    if(n < 0 || (n > 0 && !idx) || new_n_local < old_count || new_n_local > walk_shadow_capacity ||
+       (long long)n + (new_n_local - old_count) >= old_count / 4) {
+        host_walk_shadow_invalidate();
+        return;
+    }
+    for(int k = 0; k < n; ++k) {
+        if(idx[k] < 0 || idx[k] >= new_n_local) {host_walk_shadow_invalidate(); return;}
+        host_walk_shadow_update_particle(idx[k]);  /* The tail is packed below. */
+    }
+    for(int i = old_count; i < new_n_local; ++i) {
+        HostWalkShadowParticle &dst = walk_shadow_data[i];
+        pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
+        __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
+    }
+    walk_shadow_count = new_n_local;
 }
 
 void host_walk_shadow_update_device_indices(const int *idx, int n)
@@ -1400,47 +1426,49 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
 #ifdef _OPENMP
     if(!omp_in_parallel() && n >= 8192 &&
        gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
-        const int nthr = std::max(1, gizmo_host_thread_count());
-        std::vector<std::vector<int>> per_t((size_t)nthr);
-        int oom = 0;
-        int used_threads = 0;
+        try {
+            const int nthr = std::max(1, gizmo_host_thread_count());
+            std::vector<std::vector<int>> per_t((size_t)nthr);
+            int oom = 0;
+            int used_threads = 0;
 #pragma omp parallel num_threads(nthr)
-        {
-            const int tid = omp_get_thread_num();
-            const int actual_nthr = omp_get_num_threads();
+            {
+                const int tid = omp_get_thread_num();
+                const int actual_nthr = omp_get_num_threads();
 #pragma omp single
-            used_threads = actual_nthr;
-            const size_t lo = (n * (size_t)tid) / (size_t)actual_nthr;
-            const size_t hi = (n * (size_t)(tid + 1)) / (size_t)actual_nthr;
-            std::vector<int> mine;
-            try {
-                mine.reserve((hi - lo) / 4 + 16);
-                for(size_t k = lo; k < hi; k++) {
-                    const int j = cands[k];
-                    const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
-                    if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
-                                       leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {
-                        mine.push_back(j);
+                used_threads = actual_nthr;
+                const size_t lo = (n * (size_t)tid) / (size_t)actual_nthr;
+                const size_t hi = (n * (size_t)(tid + 1)) / (size_t)actual_nthr;
+                std::vector<int> mine;
+                try {
+                    mine.reserve((hi - lo) / 4 + 16);
+                    for(size_t k = lo; k < hi; k++) {
+                        const int j = cands[k];
+                        const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
+                        if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
+                                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {
+                            mine.push_back(j);
+                        }
+                    }
+                } catch(const std::bad_alloc &) {
+                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                }
+                per_t[(size_t)tid].swap(mine);
+            }
+            if(!oom) {
+                std::vector<size_t> off((size_t)used_threads + 1, 0);
+                for(int t = 0; t < used_threads; t++) {off[(size_t)t + 1] = off[(size_t)t] + per_t[(size_t)t].size();}
+                const size_t n_kept = off[(size_t)used_threads];
+                if(n_kept > 0) {
+#pragma omp parallel for schedule(static) num_threads(used_threads) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
+                    for(int t = 0; t < used_threads; t++) {
+                        const std::vector<int>& v = per_t[(size_t)t];
+                        if(!v.empty()) memcpy(cands + off[(size_t)t], v.data(), v.size() * sizeof(int));
                     }
                 }
-            } catch(const std::bad_alloc &) {
-                __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                return n_kept;
             }
-            per_t[(size_t)tid].swap(mine);
-        }
-        if(!oom) {
-            std::vector<size_t> off((size_t)used_threads + 1, 0);
-            for(int t = 0; t < used_threads; t++) {off[(size_t)t + 1] = off[(size_t)t] + per_t[(size_t)t].size();}
-            const size_t n_kept = off[(size_t)used_threads];
-            if(n_kept > 0) {
-#pragma omp parallel for schedule(static) num_threads(used_threads) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
-                for(int t = 0; t < used_threads; t++) {
-                    const std::vector<int>& v = per_t[(size_t)t];
-                    if(!v.empty()) memcpy(cands + off[(size_t)t], v.data(), v.size() * sizeof(int));
-                }
-            }
-            return n_kept;
-        }
+        } catch(const std::bad_alloc &) {}
     }
 #endif
     size_t n_kept = 0;
@@ -1502,13 +1530,17 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
             std::vector<std::vector<int>> per_t((size_t)nthr);
             std::vector<std::vector<int>> buckets((size_t)nthr);
             int oom = 0;
+            int used_threads = 0;
 #pragma omp parallel num_threads(nthr)
             {
                 const int tid = omp_get_thread_num();
+                const int actual_nthr = omp_get_num_threads();
+#pragma omp single
+                used_threads = actual_nthr;
                 std::vector<int> mine;
                 if(split_by_cand) {
-                    const size_t c_lo = (total_cands * (size_t)tid) / (size_t)nthr;
-                    const size_t c_hi = (total_cands * (size_t)(tid + 1)) / (size_t)nthr;
+                    const size_t c_lo = (total_cands * (size_t)tid) / (size_t)actual_nthr;
+                    const size_t c_hi = (total_cands * (size_t)(tid + 1)) / (size_t)actual_nthr;
                     if(c_lo < c_hi) {
                         size_t aa = (size_t)(std::upper_bound(q_off.begin(), q_off.end(), c_lo) - q_off.begin()) - 1u;
                         size_t pos_c = c_lo;
@@ -1533,7 +1565,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                     }
                 } else {
 #pragma omp for schedule(dynamic, chunk)
-                    for(size_t aa = 0; aa < n_queries; aa++) {
+                    for(long long aa = 0; aa < (long long)n_queries; aa++) {
                         if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) continue;
                         const std::vector<int>& v = per_active_cands[aa];
                         for(size_t k = 0; k < v.size(); k++) {
@@ -1558,11 +1590,11 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                 /* Parallel range-bucketed merge/dedup across per_t[0..nthr-1] so
                  * cross-thread duplicates never trigger a serial sort. */
                 if(!__atomic_load_n(&oom, __ATOMIC_RELAXED)) {
-                    const int lo = (int)(((long long)tid * (long long)num_local) / nthr);
-                    const int hi = (int)(((long long)(tid + 1) * (long long)num_local) / nthr);
+                    const int lo = (int)(((long long)tid * (long long)num_local) / actual_nthr);
+                    const int hi = (int)(((long long)(tid + 1) * (long long)num_local) / actual_nthr);
                     std::vector<int> b;
                     try {
-                        for(int src = 0; src < nthr; src++) {
+                        for(int src = 0; src < actual_nthr; src++) {
                             const std::vector<int>& sv = per_t[(size_t)src];
                             if(sv.empty()) continue;
                             auto it_lo = std::lower_bound(sv.begin(), sv.end(), lo);
@@ -1580,13 +1612,13 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
                 }
             }
             if(oom) return 1;
-            std::vector<size_t> boff((size_t)nthr + 1, 0);
-            for(int t = 0; t < nthr; t++) boff[(size_t)t + 1] = boff[(size_t)t] + buckets[(size_t)t].size();
-            const size_t total = boff[(size_t)nthr];
+            std::vector<size_t> boff((size_t)used_threads + 1, 0);
+            for(int t = 0; t < used_threads; t++) boff[(size_t)t + 1] = boff[(size_t)t] + buckets[(size_t)t].size();
+            const size_t total = boff[(size_t)used_threads];
             if(total > 0) {
                 drifted.resize(total);
-#pragma omp parallel for schedule(static) num_threads(nthr) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total))
-                for(int t = 0; t < nthr; t++) {
+#pragma omp parallel for schedule(static) num_threads(used_threads) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total))
+                for(int t = 0; t < used_threads; t++) {
                     const std::vector<int>& b = buckets[(size_t)t];
                     if(!b.empty()) memcpy(drifted.data() + boff[(size_t)t], b.data(), b.size() * sizeof(int));
                 }
@@ -1641,16 +1673,25 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     const integertime time1 = All.Ti_Current;
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
-    std::vector<int> drifted;
+    /* Fixed-size stack batch avoids heap allocation in the serial OOM fallback path. */
+    int drifted[64];
+    int n_drifted = 0;
     for(size_t k = 0; k < cands.size(); k++) {
         const int j = cands[k];
         /* drift_particle returns at once for a particle already current, so a j that several
          * queries reached is drifted once. */
-        if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {drift_particle(j, time1); drifted.push_back(j);}
+        if(j >= 0 && j < num_local && mode_b_leaf_time(walk_shadow, shadow_n, j) != time1) {
+            drift_particle(j, time1);
+            drifted[n_drifted++] = j;
+            if(n_drifted == 64) {
+                gizmo_mark_kernel_radius_dirty_indices(drifted, n_drifted);
+                n_drifted = 0;
+            }
+        }
     }
     /* drift_particle moves the KernelRadius of the particles it advanced, so the spatial index
      * must refresh those rows; a particle already current kept its own. */
-    gizmo_mark_kernel_radius_dirty_indices(drifted.data(), (int)drifted.size());
+    if(n_drifted > 0) {gizmo_mark_kernel_radius_dirty_indices(drifted, n_drifted);}
     mode_b_filter_candidates_post_drift(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, cands);
 }
 void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
@@ -1684,7 +1725,8 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
     for(size_t chunk_beg = 0; chunk_beg < n_queries; chunk_beg += MODE_B_BATCH_CHUNK_QUERIES) {
         const size_t chunk_end = (chunk_beg + MODE_B_BATCH_CHUNK_QUERIES < n_queries)
                                  ? (chunk_beg + MODE_B_BATCH_CHUNK_QUERIES) : n_queries;
-        const size_t chunk_n = chunk_end - chunk_beg;
+        const int chunk_n = (int)(chunk_end - chunk_beg);
+        if(chunk_n <= 0) {continue;}
         bool chunk_oom = false;
         std::vector<int> uniq_drift;
         try {
@@ -1699,7 +1741,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
                     const int tid = omp_get_thread_num();
                     std::vector<int>& loc = thr_drift[(size_t) tid];
                     #pragma omp for schedule(dynamic, 32)
-                    for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+                    for(long long aa = (long long)chunk_beg; aa < (long long)chunk_end; aa++) {
                         if(__atomic_load_n(&oom_flag, __ATOMIC_RELAXED)) {continue;}
                         const std::vector<int>& v = per_active_cands[aa];
                         try {
@@ -1762,14 +1804,14 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
         if(!uniq_drift.empty()) {
             std::sort(uniq_drift.begin(), uniq_drift.end());
             uniq_drift.erase(std::unique(uniq_drift.begin(), uniq_drift.end()), uniq_drift.end());
-            const size_t n_drift = uniq_drift.size();
+            const int n_drift = (int)uniq_drift.size();
 #ifdef _OPENMP
             #pragma omp parallel for schedule(dynamic, 128) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_drift))
 #endif
-            for(size_t k = 0; k < n_drift; k++) {
+            for(int k = 0; k < n_drift; k++) {
                 drift_particle(uniq_drift[k], time1);
             }
-            gizmo_mark_kernel_radius_dirty_indices(uniq_drift.data(), (int) n_drift);
+            gizmo_mark_kernel_radius_dirty_indices(uniq_drift.data(), n_drift);
         }
 
         /* Phase 3: filter every query's candidate vector in parallel in exact walk order (P[] is now
@@ -1777,7 +1819,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 32) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long) chunk_n))
 #endif
-        for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+        for(long long aa = (long long)chunk_beg; aa < (long long)chunk_end; aa++) {
             std::vector<int>& v = per_active_cands[aa];
             if(v.empty()) {continue;}
             const double *pos = &queries_4xN[4 * aa];

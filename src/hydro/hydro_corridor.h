@@ -241,8 +241,6 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
     !defined(TURB_DIFF_DYNAMIC) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
-    !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
@@ -345,6 +343,14 @@ struct corridor_import_payload {
 #ifdef DIVBCLEANING_DEDNER
     decltype(gas_cell_data::PhiPred) PhiPred;
 #endif
+#endif
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
 #endif
 #ifdef TURB_DIFFUSION
     decltype(gas_cell_data::TD_DiffCoeff) TD_DiffCoeff;
@@ -511,6 +517,14 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.PhiPred = c.PhiPred;
 #endif
 #endif
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
 #ifdef TURB_DIFFUSION
     dst.TD_DiffCoeff = c.TD_DiffCoeff;
 #endif
@@ -675,6 +689,14 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef DIVBCLEANING_DEDNER
     c.PhiPred = src.PhiPred;
 #endif
+#endif
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
 #endif
 #ifdef TURB_DIFFUSION
     c.TD_DiffCoeff = src.TD_DiffCoeff;

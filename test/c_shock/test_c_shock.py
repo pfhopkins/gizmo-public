@@ -7,15 +7,16 @@ coefficients are set following the original test problem:
   eta_ohmic = 1e-5 * eta_ad
   eta_hall = 0
 
-The non-ideal MHD coefficients are injected by temporarily patching eos/eos.cc
+The non-ideal MHD coefficients are injected by temporarily patching eos/eos_functions.h
 before building GIZMO. The original file is always restored after the build,
 so no permanent modifications are made to the source tree.
 """
 
 import pytest
 import shutil
+import tempfile
 import numpy as np
-from os import path
+from os import path, replace, utime
 from os.path import isfile
 from urllib.request import urlretrieve, HTTPError
 from matplotlib import pyplot as plt
@@ -49,20 +50,20 @@ _PATCH_CODE = f"""\
     {_PATCH_MARKER}
     double eta_ad_base = 1.e5;
     double eps_om = 1.e-5;
-    double B2 = cell[i].Bfield().norm_sq();
-    double vA2 = B2 / cell[i].Density;
+    double B2 = in.bfield_sq;
+    double vA2 = B2 / in.density;
     double eta_ad_val = eta_ad_base * vA2;
-    cell[i].Eta_MHD_OhmicResistivity_Coeff = eps_om * eta_ad_val;
-    cell[i].Eta_MHD_HallEffect_Coeff = 0;
-    cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad_val;
+    out.Eta_MHD_OhmicResistivity_Coeff = eps_om * eta_ad_val;
+    out.Eta_MHD_HallEffect_Coeff = 0;
+    out.Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad_val;
     return;
 """
 
-# Anchor line in eos.cc right after which the patch is inserted
+# Anchor line in eos_functions.h right after which the patch is inserted
 _ANCHOR = "#ifdef MHD_NON_IDEAL\n"
 
-EOS_FILE = "src/eos/eos.cc"
-EOS_BACKUP = "src/eos/eos.cc.c_shock_backup"
+EOS_FILE = "src/eos/eos_functions.h"
+EOS_BACKUP = "src/eos/eos_functions.h.c_shock_backup"
 
 # Reference snapshot for comparison
 REFERENCE_SNAP = "test/c_shock/c_shock_exact.hdf5"
@@ -81,7 +82,7 @@ def _download_if_missing(filename):
 
 
 def _patch_eos():
-    """Patch eos.cc to use C-shock non-ideal MHD coefficients. Returns True if
+    """Patch eos_functions.h to use C-shock non-ideal MHD coefficients. Returns True if
     the patch was applied (so we know to restore later)."""
     if not path.isfile(EOS_FILE):
         raise FileNotFoundError(f"Cannot find {EOS_FILE} to patch")
@@ -92,7 +93,7 @@ def _patch_eos():
     if _PATCH_MARKER in src:
         return False
 
-    func_sig = "void calculate_and_assign_nonideal_mhd_coefficients("
+    func_sig = "void calculate_and_assign_nonideal_mhd_coefficients(const NonIdealMhdInputs &in,"
     func_pos = src.find(func_sig)
     if func_pos == -1:
         raise RuntimeError(f"Cannot find {func_sig} in {EOS_FILE}")
@@ -105,16 +106,29 @@ def _patch_eos():
 
     shutil.copy2(EOS_FILE, EOS_BACKUP)
     patched = src[:insert_pos] + _PATCH_CODE + src[insert_pos:]
-    with open(EOS_FILE, "w") as f:
-        f.write(patched)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.dirname(EOS_FILE), prefix=".eos_cshock_", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(patched)
+        replace(tmp_path, EOS_FILE)
+        tmp_path = None
+    except BaseException:
+        if tmp_path and path.isfile(tmp_path):
+            shutil.os.unlink(tmp_path)
+        _restore_eos()
+        raise
 
     return True
 
 
 def _restore_eos():
-    """Restore eos.cc from backup."""
+    """Restore eos_functions.h from backup."""
     if path.isfile(EOS_BACKUP):
-        shutil.move(EOS_BACKUP, EOS_FILE)
+        replace(EOS_BACKUP, EOS_FILE)
+        utime(EOS_FILE, None)
 
 
 def plot_c_shock_overview(snap1, snap2, output_dir, label1="Reference", label2="Test"):
@@ -161,7 +175,7 @@ def test_c_shock(num_mpi_ranks, num_omp_threads, extra_config_flags):
     test_name = "c_shock"
     clean_test_outputs(test_name, extra_config_flags)
 
-    # Patch eos.cc with C-shock non-ideal MHD coefficients, build, then restore
+    # Patch eos_functions.h with C-shock non-ideal MHD coefficients, build, then restore
     patched = False
     try:
         patched = _patch_eos()

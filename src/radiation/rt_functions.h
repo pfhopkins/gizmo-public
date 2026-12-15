@@ -23,7 +23,9 @@
  * but not eos_functions.h see only the core/proto.h __host__-only forward
  * declaration, and nvc++ emits warning #20011-D (silent physics error on the
  * device pass). Self-contained header avoids per-caller pre-include burden. */
+#ifndef EOS_FUNCTIONS_HOST_OWNER_TU
 #include "../eos/eos_functions.h"
+#endif
 /* Neutrino opacity / absorbed-fraction / Ye-feedback bodies, called below from
    rt_kappa, rt_absorb_frac_albedo and rt_update_driftkick. Defined inline there
    so the device pass has a definition rather than an unresolvable extern call. */

@@ -168,6 +168,90 @@ struct HIIGreedyScratch {
 #endif
 };
 
+namespace {
+struct HIIHostCandidateMirror {
+    struct Slot {
+        uint32_t epoch;
+        int index;
+        int offset;
+    };
+    std::vector<Slot> table;
+    std::vector<int> indices;
+    uint32_t epoch = 0;
+    HIIHostCandData *data = nullptr;
+
+    size_t lookup(int j) const
+    {
+        const size_t mask = table.size() - 1;
+        size_t h = ((uint32_t)j * 2654435761u) & mask;
+        while(table[h].epoch == epoch && table[h].index != j) {h = (h + 1) & mask;}
+        return h;
+    }
+
+    HIIHostCandData& at(int j) const {return data[table[lookup(j)].offset];}
+
+    bool build(const std::vector<std::vector<int>>& rows, int local_count)
+    {
+        constexpr size_t max_pairs = 1u << 20;
+        data = nullptr;
+        size_t pairs = 0;
+        for(const auto& row : rows) {
+            if(row.size() > max_pairs - pairs) {return false;}
+            pairs += row.size();
+        }
+        if(pairs < 128 || local_count <= 0) {return false;}
+
+        const size_t max_unique = std::min(pairs, (size_t)local_count);
+        size_t capacity = 16;
+        while(capacity < 2 * max_unique) {capacity <<= 1;}
+        try {
+            if(capacity > table.size()) {
+                table.assign(capacity, Slot{});
+                epoch = 1;
+            } else if(++epoch == 0) {
+                for(auto& slot : table) {slot.epoch = 0;}
+                epoch = 1;
+            }
+            indices.clear();
+            for(const auto& row : rows) {
+                for(int j : row) {
+                    if(j < 0 || j >= local_count) {return false;}
+                    Slot& slot = table[lookup(j)];
+                    if(slot.epoch != epoch) {
+                        slot = {epoch, j, (int)indices.size()};
+                        indices.push_back(j);
+                    }
+                }
+            }
+        } catch(const std::bad_alloc &) {return false;}
+        data = gpu_ngb_gather_hii_host_candidates(indices.data(), (int)indices.size());
+        return data != nullptr;
+    }
+};
+
+HIIHostCandidateMirror hii_host_mirror;
+
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+/* Keep the original int array and qsort comparator semantics for density ties. */
+int hii_compare_mirrored_densities(const void *a, const void *b)
+{
+    const double x = hii_host_mirror.at(*static_cast<const int *>(a)).Density;
+    const double y = hii_host_mirror.at(*static_cast<const int *>(b)).Density;
+    if(x < y) {return -1;}
+    if(x > y) {return 1;}
+    return 0;
+}
+#endif
+
+bool hii_candidate_eligible(int j, double uion, const HIIHostCandData *entry)
+{
+    if(!entry) {return hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP);}
+    return entry->Type == 0 && hii_candidate_is_eligible(uion, *entry, *entry, entry->Mass);
+}
+}
+
+static int hii_ionize_cell(int target, double dt, int source, HIIHostCandData *entry);
+
 struct HIIPreparedCand {
     double r2;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
@@ -207,7 +291,8 @@ static void hii_prepare_source_cands_flat(const HIISourcePrep& src,
                                           int local_count, double uion,
                                           int tid,
                                           std::vector<HIIPreparedCand>& arena,
-                                          HIIPreparedSpan& span)
+                                          HIIPreparedSpan& span,
+                                          const HIIHostCandidateMirror *mirror = nullptr)
 {
     span.tid = tid;
     span.off = arena.size();
@@ -224,21 +309,22 @@ static void hii_prepare_source_cands_flat(const HIISourcePrep& src,
         for(int nn = 0; nn < num_cand; nn++) {
             const int j = raw_cands[nn];
             if(j < 0 || j >= local_count) {continue;}
-            if(P[j].Type != 0 || P[j].Mass <= 0) {continue;}
-            Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
+            const auto *entry = mirror ? &mirror->at(j) : nullptr;
+            if((entry ? entry->Type : P[j].Type) != 0 || (entry ? entry->Mass : P[j].Mass) <= 0) {continue;}
+            Vec3<double> dr = pos - (entry ? entry->Pos : P[j].Pos); nearest_xyz(dr, 1);
             const double r2 = hii_distance_squared(dr);
             if(r2 > R_for_NL_2) {continue;}
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
             /* Check density finiteness before eligibility filtering so any NaN gas cell
              * within R_for_NL falls back to the raw path (preserving exact stop-7745 scope). */
-            const double dj = (double) CellP[j].Density;
+            const double dj = entry ? entry->Density : CellP[j].Density;
             if(!isfinite(dj)) {
                 arena.resize(base_off);
                 span.valid = 0;
                 return;
             }
 #endif
-            if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) {continue;}
+            if(!hii_candidate_eligible(j, uion, entry)) {continue;}
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
             arena.push_back({r2, dj, j});
 #else
@@ -290,7 +376,8 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                                     HIIGreedyScratch& scratch,
                                     HIIStats& s,
                                     const PreparedCand *prepared_cands = nullptr,
-                                    int prepared_count = -1)
+                                    int prepared_count = -1,
+                                    const HIIHostCandidateMirror *mirror = nullptr)
 {
     constexpr bool packed = std::is_same<PreparedCand, gpu_hii_cand_t>::value;
     const int MAX_N_ITERATIONS_HIIFB = 5;
@@ -306,8 +393,8 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
     int    jnearest = -1; double rnearest = MAX_REAL_NUMBER;
     int    NITER_HIIFB = 0;
 
-    auto ionize = [&](int j) {
-        const int changed = do_the_local_ionization(j, dt, i);
+    auto ionize = [&](int j, HIIHostCandData *entry) {
+        const int changed = hii_ionize_cell(j, dt, i, entry);
         if(scratch.ionized) {scratch.ionized->insert(j);}
         return changed;
     };
@@ -341,8 +428,9 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
             ngb_list_touse.resize(num_cand > 0 ? num_cand : 0);
             for(int nn = 0; nn < num_cand; nn++) {
                 int j_cand = candidates[nn];
-                if(P[j_cand].Type != 0 || P[j_cand].Mass <= 0) continue;
-                Vec3<double> dpc = pos - P[j_cand].Pos; nearest_xyz(dpc, 1);
+                const auto *entry = mirror ? &mirror->at(j_cand) : nullptr;
+                if((entry ? entry->Type : P[j_cand].Type) != 0 || (entry ? entry->Mass : P[j_cand].Mass) <= 0) continue;
+                Vec3<double> dpc = pos - (entry ? entry->Pos : P[j_cand].Pos); nearest_xyz(dpc, 1);
                 if(hii_distance_squared(dpc) > R_search_2) continue;
                 ngb_list_touse[numngb++] = j_cand;
             }
@@ -360,7 +448,7 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                     scratch.dens.resize((size_t) numngb);
                     for(int n = 0; n < numngb; n++) {
                         const int j = ngb_list_touse[n];
-                        const double dj = (double) CellP[j].Density;
+                        const double dj = mirror ? mirror->at(j).Density : CellP[j].Density;
                         if(!isfinite(dj)) {bad_density = 1;}
                         scratch.dens[(size_t) n] = std::make_pair(dj, j);
                     }
@@ -383,7 +471,8 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                     }
                 } catch(const std::bad_alloc &) {
                     for(int n = 0; n < numngb; n++) {
-                        if(!isfinite((double) CellP[ngb_list_touse[n]].Density)) {bad_density = 1; break;}
+                        const int j = ngb_list_touse[n];
+                        if(!isfinite((double)(mirror ? mirror->at(j).Density : CellP[j].Density))) {bad_density = 1; break;}
                     }
                     if(bad_density) {
                         gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
@@ -393,7 +482,8 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                     sorted_fast = 0;
                 }
                 if(!sorted_fast) {
-                    qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
+                    qsort(ngb_list_touse.data(), numngb, sizeof(int),
+                          mirror ? hii_compare_mirrored_densities : compare_densities_for_sort);
                 }
 #endif
             }
@@ -404,6 +494,7 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                 if(mionized >= mionizable) break;
                 int j;
                 double r2;
+                HIIHostCandData *entry = nullptr;
                 if(has_prepared) {
                     const PreparedCand& c = prepared_cands[n];
                     if(c.r2 > r_eff_2) continue;
@@ -411,13 +502,15 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                     if constexpr (packed) {
                         if(scratch.ionized->count(j)) {continue;}
                     } else {
-                        if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) {continue;}
+                        entry = mirror ? &mirror->at(j) : nullptr;
+                        if(!hii_candidate_eligible(j, uion, entry)) {continue;}
                     }
                     r2 = c.r2;
                 } else {
                     j = ngb_list_touse[n];
-                    if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P, CellP)) continue;
-                    Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1);
+                    entry = mirror ? &mirror->at(j) : nullptr;
+                    if(!hii_candidate_eligible(j, uion, entry)) continue;
+                    Vec3<double> dr = pos - (entry ? entry->Pos : P[j].Pos); nearest_xyz(dr, 1);
                     r2 = hii_distance_squared(dr);
                     if(r2 > RHII_2) continue;
                 }
@@ -431,15 +524,15 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                 int do_ionize = 0; double prob = 0;
                 if((r <= RHII) && (mionized < mionizable)) {
                     if constexpr (!packed) {
-                        mass = P[j].Mass;
-                        density = CellP[j].Density;
+                        mass = entry ? entry->Mass : P[j].Mass;
+                        density = entry ? entry->Density : CellP[j].Density;
                     }
                     double m_effective = mass*(density/rho);
                     double m_available = mionizable - mionized;
                     if(m_effective <= m_available) { do_ionize = 1; prob = 1.001; }
                     else { prob = m_available/m_effective; if(prandom < prob) do_ionize = 1; }
                     if(do_ionize == 1) {
-                        already_ionized = ionize(j);
+                        already_ionized = ionize(j, entry);
                         s.total_N_ionized += 1;
                         mion_actual += mass;
                         s.avg_RHII += mass*r*All.cf_atime*UNIT_LENGTH_IN_KPC;
@@ -447,7 +540,7 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
                     mionized += prob*m_effective;
                 }
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-                if constexpr (!packed) {density = CellP[j].Density;}
+                if constexpr (!packed) {density = entry ? entry->Density : CellP[j].Density;}
                 const double nearest_key = density;
 #else
                 const double nearest_key = r;
@@ -467,22 +560,23 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
         /* Backstop: ionize jnearest if still photons available. */
         if((mionized < mionizable) && (jnearest >= 0)) {
             int j = jnearest;
-            const double mass = packed ? nearest_mass : P[j].Mass;
-            const double density = packed ? nearest_density : CellP[j].Density;
+            auto *entry = mirror ? &mirror->at(j) : nullptr;
+            const double mass = packed ? nearest_mass : (entry ? entry->Mass : P[j].Mass);
+            const double density = packed ? nearest_density : (entry ? entry->Density : CellP[j].Density);
             double m_effective = mass*(density/rho);
             double m_available = mionizable - mionized;
             double prob = m_available/m_effective;
             int do_ionize = 0;
             if(prandom < prob) do_ionize = 1;
             if(do_ionize == 1) {
-                (void)ionize(j);
+                (void)ionize(j, entry);
                 s.total_N_ionized += 1;
                 mion_actual += mass;
                 double r2;
                 if constexpr (packed) {
                     r2 = nearest_r2;
                 } else {
-                    Vec3<double> dr = pos - P[j].Pos; nearest_xyz(dr, 1); r2 = hii_distance_squared(dr);
+                    Vec3<double> dr = pos - (entry ? entry->Pos : P[j].Pos); nearest_xyz(dr, 1); r2 = hii_distance_squared(dr);
                 }
                 s.avg_RHII += mass*sqrt(r2)*All.cf_atime*UNIT_LENGTH_IN_KPC;
             }
@@ -711,7 +805,9 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
     const int use_parallel_walks = 0;
 #endif
 
-    if(use_parallel_walks) {
+    const bool use_host_mirror = gizmo_particle_storage_is_device_resident() &&
+                                 gizmo_gpu_memory_is_host_coherent();
+    if(use_parallel_walks || use_host_mirror) {
         try {
             std::vector<double> queries_4xN((size_t)nsrc * 4);
             for(int a = 0; a < nsrc; a++) {
@@ -733,6 +829,14 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                                                MODE_B_SEARCH_ONEWAY,
                                                MODE_B_RADIUS_DEFAULT,
                                                per_src_cands[a]);
+                    if(!use_parallel_walks) {
+                        /* Keep the serial walk and drift in source order. Ionization
+                         * only changes thermal/chemistry fields on current cells. */
+                        mode_b_drift_and_filter_candidates(&queries_4xN[(size_t)a * 4],
+                                                           queries_4xN[(size_t)a * 4 + 3],
+                                                           1u << 0, MODE_B_SEARCH_ONEWAY,
+                                                           MODE_B_RADIUS_DEFAULT, 1.0, per_src_cands[a]);
+                    }
                 } catch(const std::bad_alloc &) {
 #ifdef _OPENMP
 #pragma omp atomic write
@@ -741,20 +845,22 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                 }
             }
             if(walk_oom) {
+                if(!use_parallel_walks) {throw std::bad_alloc();}
                 gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging local candidates",
                                               __FILE__, __LINE__, __FUNCTION__);
                 return;
             }
-            mode_b_drift_and_filter_candidates_batch(queries_4xN.data(), nsrc,
-                                                     1u << 0,
-                                                     MODE_B_SEARCH_ONEWAY,
-                                                     MODE_B_RADIUS_DEFAULT,
-                                                     1.0,
-                                                     per_src_cands);
+            if(use_parallel_walks) {
+                mode_b_drift_and_filter_candidates_batch(queries_4xN.data(), nsrc,
+                                                         1u << 0, MODE_B_SEARCH_ONEWAY,
+                                                         MODE_B_RADIUS_DEFAULT, 1.0, per_src_cands);
+            }
+            const auto *mirror = use_host_mirror && hii_host_mirror.build(per_src_cands, local_count)
+                ? &hii_host_mirror : nullptr;
             std::vector<HIIPreparedSpan> prepared;
             std::vector<std::vector<HIIPreparedCand>> thr_arenas;
             int use_prepared = 0;
-            if(nsrc >= 4) {
+            if(use_parallel_walks && nsrc >= 4) {
                 try {
                     prepared.resize(nsrc);
 #ifdef _OPENMP
@@ -774,7 +880,7 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                         hii_prepare_source_cands_flat(src[a], per_src_cands[a].data(),
                                                       (int) per_src_cands[a].size(),
                                                       local_count, uion, tid,
-                                                      thr_arenas[(size_t) tid], prepared[a]);
+                                                      thr_arenas[(size_t) tid], prepared[a], mirror);
                     }
                     use_prepared = 1;
                 } catch(const std::bad_alloc &) {
@@ -783,15 +889,24 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                     use_prepared = 0;
                 }
             }
+            /* Reserve raw-row scratch before the first write so an allocation
+             * failure cannot retry sources that have already ionized gas. */
+            size_t max_raw_count = 0;
+            for(int a = 0; a < nsrc; a++) {
+                if(!use_prepared || !prepared[a].valid) {
+                    max_raw_count = std::max(max_raw_count, per_src_cands[a].size());
+                }
+            }
+            scratch.ngb.reserve(max_raw_count);
             for(int a = 0; a < nsrc; a++) {
                 if(use_prepared && prepared[a].valid) {
                     const HIIPreparedSpan& sp = prepared[a];
                     const HIIPreparedCand *p_ptr = (sp.count > 0) ? (thr_arenas[(size_t) sp.tid].data() + sp.off) : nullptr;
-                    if(!hii_greedy_ionize_source(src[a], NULL, 0, uion, scratch, s, p_ptr, sp.count)) {return;}
+                    if(!hii_greedy_ionize_source(src[a], nullptr, 0, uion, scratch, s, p_ptr, sp.count, mirror)) {return;}
                 } else {
-                    if(!hii_greedy_ionize_source(src[a], per_src_cands[a].data(),
-                                                 (int) per_src_cands[a].size(),
-                                                 uion, scratch, s)) {return;}
+                    if(!hii_greedy_ionize_source<HIIPreparedCand>(src[a], per_src_cands[a].data(),
+                                                                 (int)per_src_cands[a].size(),
+                                                                 uion, scratch, s, nullptr, -1, mirror)) {return;}
                 }
             }
             return;
@@ -1004,7 +1119,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
 
 
 
-int do_the_local_ionization(int target, double dt, int source)
+static int hii_ionize_cell(int target, double dt, int source, HIIHostCandData *entry)
 {
 #if defined(CHIMES_HII_REGIONS) // set a number of chimes-specific quantities here //
     int k,age_bin=0; double stellar_age_myr=1000.*evaluate_stellar_age_Gyr(source), log_age_Myr=log10(stellar_age_myr); // determine stellar age bin
@@ -1013,7 +1128,7 @@ int do_the_local_ionization(int target, double dt, int source)
     // reset all of the HII-region chimes quantities to null
     for(k=0;k<CHIMES_LOCAL_UV_NBINS;k++) {CellP[target].Chimes_fluxPhotIon_HII[k]=0; CellP[target].Chimes_G0_HII[k]=0;}
     // set the quantities desired for this age bin specifically: need a softened radius, for use here //
-    double stellar_mass=P[source].Mass*UNIT_MASS_IN_SOLAR; Vec3<double> dp = P[source].Pos - P[target].Pos;
+    double stellar_mass=P[source].Mass*UNIT_MASS_IN_SOLAR; Vec3<double> dp = P[source].Pos - (entry ? entry->Pos : P[target].Pos);
     nearest_xyz(dp); dp *= All.cf_atime*UNIT_LENGTH_IN_CGS; double r2 = dp.norm_sq(); // separation in cgs
     double eps_cgs=KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER*ForceSoftening_KernelRadius(source)*All.cf_atime*UNIT_LENGTH_IN_CGS; // plummer equivalent softening
     r2+=eps_cgs*eps_cgs; // gravitational Softening (cgs units)
@@ -1023,10 +1138,11 @@ int do_the_local_ionization(int target, double dt, int source)
 #else
 
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2) 
-    CellP[target].InternalEnergy = DMAX(CellP[target].InternalEnergy , HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS)); /* assume fully-ionized gas with gamma=5/3 */
-    CellP[target].InternalEnergyPred = CellP[target].InternalEnergy; /* full reset of the internal energy */
+    const auto u_final = static_cast<decltype(CellP[target].InternalEnergy)>(DMAX((entry ? entry->InternalEnergy : CellP[target].InternalEnergy), HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS))); /* assume fully-ionized gas with gamma=5/3 */
+    CellP[target].InternalEnergy = u_final;
+    CellP[target].InternalEnergyPred = u_final; /* full reset of the internal energy */
 #else
-    double delta_U_of_ionization = (20.-13.6) * ((ELECTRONVOLT_IN_ERGS / PROTONMASS_CGS) / UNIT_SPECEGY_IN_CGS) * (1.-DMAX(0.,DMIN(1.,CellP[target].Ne/1.5))); /* energy injected per unit mass, in code units, by ionization, assuming each atom absorbs, and mean energy of absorbed photons is given by x=18 eV here (-13.6 for energy of ionization) */
+    double delta_U_of_ionization = (20.-13.6) * ((ELECTRONVOLT_IN_ERGS / PROTONMASS_CGS) / UNIT_SPECEGY_IN_CGS) * (1.-DMAX(0.,DMIN(1.,(entry ? entry->Ne : CellP[target].Ne)/1.5))); /* energy injected per unit mass, in code units, by ionization, assuming each atom absorbs, and mean energy of absorbed photons is given by x=18 eV here (-13.6 for energy of ionization) */
     double Theat_star = 1.38 * 3.2, Z_sol = 1.; // typical IMF-averaged temp of ionizing star=32,000 K, with effective ionization temperature parameter psi=1.38 (temp of ionized e's in units of stellar temp). Then metallicity in solar units.
 #ifdef METALS
     Z_sol = P[target].Metallicity[0]/All.SolarAbundances[0]; // set metallicity
@@ -1036,20 +1152,34 @@ int do_the_local_ionization(int target, double dt, int source)
 #endif
     double t4_eqm = DMIN( 1.5*Theat_star , 3.85/DMAX(log(DMAX(390.*Z_sol/Theat_star,1.001)),0.01) ); // equilibrium H2 region temperature in 1e4 K: 1.5*Theat = eqm temp for pure-H region, while second expression assumes eqm cooling with O+C, etc, but breaks down at low-Z when metals don't dominate cooling.
     double u_eqm = (t4_eqm * HIIRegion_Temp) / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS); // converted to specific internal energy, assuming full ionization
-    double u_post_ion_no_cooling = CellP[target].InternalEnergy + delta_U_of_ionization; // energy after ionization, before any cooling
+    double u_post_ion_no_cooling = (entry ? entry->InternalEnergy : CellP[target].InternalEnergy) + delta_U_of_ionization; // energy after ionization, before any cooling
     double u_final = DMIN( u_post_ion_no_cooling , u_eqm ); // don't heat to higher temperature than intial energy of ionization allows
     CellP[target].InternalEnergy = u_final; CellP[target].InternalEnergyPred = u_final; /* add it */
     /* assign typical strong HII region flux + enough flux to maintain cell fully-ionized, regardless (x'safety-factor'): note this is repeated in the 'self-shield' routine but has to be in both because otherwise this wont appear on the first timestep after which a gas cell is flagged as ionized by this subroutine */
-    double n1000 = CellP[target].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS / 1000.; // density in 1000 cm^-3
+    double n1000 = (entry ? entry->Density : CellP[target].Density)*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS / 1000.; // density in 1000 cm^-3
     double flux_compactHII = DMAX(0.85*pow(n1000,1./3.) , 1) * 2.6e5*n1000; // set to typical value in HII region or minimum needed to maintain f_neutral < 1e-5-ish, whichever is larger
     CellP[target].Rad_Flux_UV += flux_compactHII; CellP[target].Rad_Flux_EUV += flux_compactHII;
 #endif
-    CellP[target].Ne = 1.0 + 2.0*yhelium(target, P); /* set the cell to fully ionized */
+    const auto ne = static_cast<decltype(CellP[target].Ne)>(1.0 + 2.0*yhelium(target, P));
+    CellP[target].Ne = ne; /* set the cell to fully ionized */
+    if(entry) {
+        entry->InternalEnergy = entry->InternalEnergyPred = u_final;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+        entry->Ne = ne;
+#endif
+    }
 
 #endif
 
-    CellP[target].DelayTimeHII = DMIN(dt, 10./UNIT_TIME_IN_MYR); /* tell the code to flag this in the cooling subroutine */
+    const auto delay = static_cast<decltype(CellP[target].DelayTimeHII)>(DMIN(dt, 10./UNIT_TIME_IN_MYR));
+    CellP[target].DelayTimeHII = delay; /* tell the code to flag this in the cooling subroutine */
+    if(entry) {entry->DelayTimeHII = delay;}
     return 1;
+}
+
+int do_the_local_ionization(int target, double dt, int source)
+{
+    return hii_ionize_cell(target, dt, source, nullptr);
 }
 
 #endif

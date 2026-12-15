@@ -315,24 +315,39 @@ double hii_distance_squared(const Vec3<double>& dr)
 #endif
 }
 
-/* Shared host/device HII eligibility predicate (single source of truth for
- * radfb_local.cc and GPU candidate pre-filtering). */
-static KOKKOS_INLINE_FUNCTION
-int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
-                                             const struct particle_data *pp,
-                                             const struct gas_cell_data *cell,
-                                             double mass)
-{
-    if(pp[j].Type != 0 || mass <= 0) {return 0;}
+struct HIIHostCandData {
+    Vec3<MyDouble> Pos;
+    decltype(particle_data::Mass) Mass;
+    decltype(gas_cell_data::Density) Density;
+    decltype(gas_cell_data::DelayTimeHII) DelayTimeHII;
+    decltype(particle_data::Type) Type;
 #ifdef HYDRO_MULTIFLUID_DM
-    if(pp[j].FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+    decltype(particle_data::FluidType) FluidType;
 #endif
-    if(cell[j].DelayTimeHII > 0) {return 0;}
-#if !defined(CHIMES_HII_REGIONS)
-    const double u = (cell[j].InternalEnergy < cell[j].InternalEnergyPred)
-                         ? cell[j].InternalEnergy : cell[j].InternalEnergyPred;
+#ifndef CHIMES_HII_REGIONS
+    decltype(gas_cell_data::InternalEnergy) InternalEnergy;
+    decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    if((cell[j].Ne > 0.8) || (u > 50. * uion)) {return 0;}
+    decltype(gas_cell_data::Ne) Ne;
+#endif
+#endif
+};
+
+/* Shared by canonical particles, the GPU prefilter and the host mirror. */
+template<typename Particle, typename Cell>
+static KOKKOS_INLINE_FUNCTION
+int hii_candidate_is_eligible(double uion, const Particle& p, const Cell& cell, double mass)
+{
+    if(p.Type != 0 || mass <= 0) {return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(p.FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#endif
+    if(cell.DelayTimeHII > 0) {return 0;}
+#if !defined(CHIMES_HII_REGIONS)
+    const double u = (cell.InternalEnergy < cell.InternalEnergyPred)
+                         ? cell.InternalEnergy : cell.InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    if((cell.Ne > 0.8) || (u > 50. * uion)) {return 0;}
 #else
     if(u > uion) {return 0;}
 #endif
@@ -343,10 +358,22 @@ int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
 static KOKKOS_INLINE_FUNCTION
 int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
                                              const struct particle_data *pp,
+                                             const struct gas_cell_data *cell,
+                                             double mass)
+{
+    return pp[j].Type == 0 && hii_candidate_is_eligible(uion, pp[j], cell[j], mass);
+}
+
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
                                              const struct gas_cell_data *cell)
 {
     return hii_cell_is_eligible_and_un_ionized_impl(j, uion, pp, cell, pp[j].Mass);
 }
+
+/* Borrows the HII pinned buffer until the next gather, trim, or release. */
+HIIHostCandData *gpu_ngb_gather_hii_host_candidates(const int *indices, int n);
 
 struct gpu_hii_cand_t {
     double r2;

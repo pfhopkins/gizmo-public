@@ -2045,6 +2045,30 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
  * internal branches for COSMIC_RAY_SUBGRID_LEBRON, RT_ISRF_BACKGROUND, etc.
  * ======================================================================== */
 
+#ifdef RT_ISRF_BACKGROUND
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_isrf_energy_density_cgs(double column)
+{
+    double sigma_0 = 2.23e-3;
+    double u_cr_0 = sqrt(All.InterstellarRadiationFieldStrength) * 1.6e-12;
+    if(column < sigma_0) {return u_cr_0;}
+    double atten_fac = exp(DMAX(-column/100.,-90)) * (sigma_0/(column+MIN_REAL_NUMBER));
+    return atten_fac * u_cr_0;
+}
+#endif
+
+#ifdef METALS
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_ionization_add_radioactive_decay(double zeta_cr, double metallicity, double iron)
+{
+    zeta_cr += 1.e-21 * metallicity/All.SolarAbundances[0]; // radioactive decay of K-40 and other species
+#if (NUM_METAL_SPECIES > 10)
+    zeta_cr += 1.e-19 * iron/All.SolarAbundances[10]; // short-lived radioisotopes, scaling to Fe abundance (Adams et al. 2014)
+#else
+    (void)iron;
+#endif
+    return zeta_cr;
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION double Get_CosmicRayEnergyDensity_cgs(int i, struct particle_data *pp, struct gas_cell_data *cell) {
     if(i<0) {return 0;}
 #ifdef COSMIC_RAY_FLUID
@@ -2055,12 +2079,8 @@ KOKKOS_INLINE_FUNCTION double Get_CosmicRayEnergyDensity_cgs(int i, struct parti
     return cell[i].SubGrid_CosmicRayEnergyDensity*All.cf_a3inv * UNIT_PRESSURE_IN_CGS;
 #endif
 #ifdef RT_ISRF_BACKGROUND
-    double column = evaluate_NH_from_GradRho(pp[i].GradRho,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i,pp) * UNIT_SURFDEN_IN_CGS, sigma_0=2.23e-3;
-    double u_cr_0 = sqrt(All.InterstellarRadiationFieldStrength) * 1.6e-12;
-    if(column < sigma_0) {return u_cr_0;} else {
-        double atten_fac = exp(DMAX(-column/100.,-90)) * (sigma_0/(column+MIN_REAL_NUMBER));
-        return atten_fac * u_cr_0;
-    }
+    double column = evaluate_NH_from_GradRho(pp[i].GradRho,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i,pp) * UNIT_SURFDEN_IN_CGS;
+    return cosmic_ray_isrf_energy_density_cgs(column);
 #endif
     return 1.6e-12;
 }
@@ -2087,10 +2107,11 @@ KOKKOS_INLINE_FUNCTION double Get_CosmicRayIonizationRate_cgs(int i, struct part
 #endif
 #endif
 #ifdef METALS
-    zeta_cr += 1.e-21 * pp[i].Metallicity[0]/All.SolarAbundances[0]; // include radioactive decay of K-40 and other species, which scales with metallicity
+    double iron = 0;
 #if (NUM_METAL_SPECIES > 10)
-    zeta_cr += 1.e-19 * pp[i].Metallicity[10]/All.SolarAbundances[10]; // Contribution from short-lived radioisotopes, here scaling to Fe abundance - Adams et al 2014 Apj 789 86
+    iron = pp[i].Metallicity[10];
 #endif
+    zeta_cr = cosmic_ray_ionization_add_radioactive_decay(zeta_cr, pp[i].Metallicity[0], iron);
 #endif
     return zeta_cr;
 }

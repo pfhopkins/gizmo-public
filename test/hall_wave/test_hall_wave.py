@@ -4,16 +4,17 @@ Tests propagation of whistler/ion-cyclotron waves with fixed non-ideal MHD
 coefficients (eta_hall=0.01, eta_ohmic=0.0002, eta_ad=0). Compares the final
 snapshot against a reference numerical solution.
 
-The non-ideal MHD coefficients are injected by temporarily patching eos/eos.cc
+The non-ideal MHD coefficients are injected by temporarily patching eos/eos_functions.h
 before building GIZMO. The original file is always restored after the build,
 so no permanent modifications are made to the source tree.
 """
 
 import pytest
 import shutil
+import tempfile
 import numpy as np
 from glob import glob
-from os import path
+from os import path, replace, utime
 from os.path import isfile
 from urllib.request import urlretrieve, HTTPError
 from matplotlib import pyplot as plt
@@ -52,17 +53,17 @@ ETA_AD = 0.0
 _PATCH_MARKER = "/* HALL_WAVE_TEST: fixed coefficients */"
 _PATCH_CODE = f"""\
     {_PATCH_MARKER}
-    cell[i].Eta_MHD_OhmicResistivity_Coeff = {ETA_OHMIC};
-    cell[i].Eta_MHD_HallEffect_Coeff = {ETA_HALL};
-    cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = {ETA_AD};
+    out.Eta_MHD_OhmicResistivity_Coeff = {ETA_OHMIC};
+    out.Eta_MHD_HallEffect_Coeff = {ETA_HALL};
+    out.Eta_MHD_AmbiPolarDiffusion_Coeff = {ETA_AD};
     return;
 """
 
-# Anchor line in eos.cc right after which the patch is inserted
+# Anchor line in eos_functions.h right after which the patch is inserted
 _ANCHOR = "#ifdef MHD_NON_IDEAL\n"
 
-EOS_FILE = "src/eos/eos.cc"
-EOS_BACKUP = "src/eos/eos.cc.hall_wave_backup"
+EOS_FILE = "src/eos/eos_functions.h"
+EOS_BACKUP = "src/eos/eos_functions.h.hall_wave_backup"
 
 # Reference snapshot for comparison (current known-good output at TimeMax=79)
 WEBSITE = "http://www.tapir.caltech.edu/~phopkins/sims/"
@@ -79,7 +80,7 @@ def _download_if_missing(filename):
 
 
 def _patch_eos():
-    """Patch eos.cc to use fixed non-ideal MHD coefficients. Returns True if
+    """Patch eos_functions.h to use fixed non-ideal MHD coefficients. Returns True if
     the patch was applied (so we know to restore later)."""
     if not path.isfile(EOS_FILE):
         raise FileNotFoundError(f"Cannot find {EOS_FILE} to patch")
@@ -91,7 +92,7 @@ def _patch_eos():
         return False  # already patched (shouldn't happen, but be safe)
 
     # Find the function and its first #ifdef MHD_NON_IDEAL
-    func_sig = "void calculate_and_assign_nonideal_mhd_coefficients("
+    func_sig = "void calculate_and_assign_nonideal_mhd_coefficients(const NonIdealMhdInputs &in,"
     func_pos = src.find(func_sig)
     if func_pos == -1:
         raise RuntimeError(f"Cannot find {func_sig} in {EOS_FILE}")
@@ -106,16 +107,29 @@ def _patch_eos():
     # Back up and write patched version
     shutil.copy2(EOS_FILE, EOS_BACKUP)
     patched = src[:insert_pos] + _PATCH_CODE + src[insert_pos:]
-    with open(EOS_FILE, "w") as f:
-        f.write(patched)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.dirname(EOS_FILE), prefix=".eos_hall_", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(patched)
+        replace(tmp_path, EOS_FILE)
+        tmp_path = None
+    except BaseException:
+        if tmp_path and path.isfile(tmp_path):
+            shutil.os.unlink(tmp_path)
+        _restore_eos()
+        raise
 
     return True
 
 
 def _restore_eos():
-    """Restore eos.cc from backup."""
+    """Restore eos_functions.h from backup."""
     if path.isfile(EOS_BACKUP):
-        shutil.move(EOS_BACKUP, EOS_FILE)
+        replace(EOS_BACKUP, EOS_FILE)
+        utime(EOS_FILE, None)
 
 
 def plot_time_evolution(output_dir, plot_dir, x0=0.5):
@@ -194,7 +208,7 @@ def test_hall_wave(num_mpi_ranks, num_omp_threads, extra_config_flags):
     test_name = "hall_wave"
     clean_test_outputs(test_name, extra_config_flags)
 
-    # Patch eos.cc with fixed non-ideal MHD coefficients, build, then restore
+    # Patch eos_functions.h with fixed non-ideal MHD coefficients, build, then restore
     patched = False
     try:
         patched = _patch_eos()

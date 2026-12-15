@@ -776,19 +776,38 @@ void merge_and_split_particles(void)
     }
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
+    std::vector<int> shadow_touched;
+    int shadow_count = 0;
+    host_walk_shadow_ptr(&shadow_count);
+    auto note_shadow_change = [&](int index) {
+        if(shadow_count == 0) {return;}
+        if(shadow_touched.size() + 1 >= (size_t)(shadow_count / 4)) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+            return;
+        }
+        try {shadow_touched.push_back(index);}
+        catch(const std::bad_alloc &) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+        }
+    };
     int failed_splits = 0; /* record failed splits to output warning message */
     for (size_t aa_apply = 0; aa_apply < ms_flagged.size(); aa_apply++) {
         i = ms_flagged[aa_apply];
         if (Ptmp[i].flag == 1) { // merge this particle
-            int did_merge = merge_particles_ij(i, Ptmp[i].target_index, Ptmp[i].target_share);
+            const int j_merge = Ptmp[i].target_index;
+            int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
+            /* Even a rejected merge can normalize a nonpositive mass to zero. */
+            note_shadow_change(i);
+            note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
-            if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
+            if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
-    if(n_particles_merged || n_particles_split) {host_walk_shadow_invalidate();}
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
 
 #ifdef BOX_PERIODIC
@@ -796,8 +815,12 @@ void merge_and_split_particles(void)
      because we only do splits in the beginning of a domain decomposition step, where this will be called as soon as
      the particle re-order is completed. but it is still useful to keep here in case this changes (and to note what needs
      to be done for any more complicated splitting operations */
-    do_box_wrapping();
+    do_box_wrapping(false);
 #endif
+    if(shadow_count > 0) {
+        host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
+                                                NumPart + n_particles_split);
+    }
     myfree(Ptmp);
     
     {

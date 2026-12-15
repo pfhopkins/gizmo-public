@@ -279,7 +279,6 @@ struct transport_substep_cell_geom {
     !defined(EOS_TILLOTSON) && \
     !defined(EOS_HELMHOLTZ) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(COSMIC_RAY_FLUID) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
@@ -304,6 +303,14 @@ struct transport_restore_tier1_payload {
     decltype(gas_cell_data::VelPred) VelPred;
     decltype(gas_cell_data::NV_T) NV_T;
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
+#endif
     decltype(gas_cell_data::Rad_E_gamma_Pred) Rad_E_gamma_Pred;
     decltype(gas_cell_data::Rad_Flux_Pred) Rad_Flux_Pred;
     decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
@@ -356,6 +363,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_pack_one(
     dst.VelPred         = c.VelPred;
     dst.NV_T            = c.NV_T;
     dst.ConditionNumber = c.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     dst.FlagForConstrainedGradients = c.FlagForConstrainedGradients;
 #endif
@@ -405,6 +420,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
     c.VelPred         = src.VelPred;
     c.NV_T            = src.NV_T;
     c.ConditionNumber = src.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     c.FlagForConstrainedGradients = src.FlagForConstrainedGradients;
 #endif

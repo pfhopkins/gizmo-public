@@ -76,6 +76,8 @@ int host_walk_shadow_is_populated(void);
 void host_walk_shadow_rebuild_all(void);
 void host_walk_shadow_ensure_built(void);
 void host_walk_shadow_update_device_indices(const int *idx, int n);
+/* At a quiescent layout change, new_n_local includes the entire initialized tail. */
+void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local);
 
 inline double host_walk_shadow_symmetric_radius(const HostWalkShadowParticle &p,
                                                  mode_b_radius_policy_t policy)

@@ -409,17 +409,16 @@ void move_particles(integertime time1)
  *  also carries the shearing velocity offset into the velocities.
  */
 #ifdef BOX_PERIODIC
-void do_box_wrapping(void)
+void do_box_wrapping(bool refresh_unchanged_shadow)
 {
+    if(NumPart <= 0) {return;}
 #ifdef _OPENMP
     const int wrap_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #pragma omp parallel for schedule(dynamic, wrap_chunk)
 #endif
     for(int i = 0; i < NumPart; i++)
     {
-#if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
         const Vec3<MyDouble> pos_before_wrap = P[i].Pos;
-#endif
         struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(P[i].Pos);
 #if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
         /* The Hermite passes rebuild Pos from the step's starting position OldPos, so it is moved by the same whole box lengths
@@ -461,7 +460,10 @@ void do_box_wrapping(void)
 #else
         (void)folds;
 #endif
-        host_walk_shadow_update_particle(i);
+        if(refresh_unchanged_shadow || folds.up_from_below || folds.down_from_above ||
+           P[i].Pos[0] != pos_before_wrap[0] || P[i].Pos[1] != pos_before_wrap[1] || P[i].Pos[2] != pos_before_wrap[2]) {
+            host_walk_shadow_update_particle(i);
+        }
     }
 }
 #endif
