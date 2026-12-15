@@ -564,18 +564,29 @@ def test_shu_jets_two_cores_sink_ids(num_mpi_ranks, num_omp_threads):
 def test_shu_jets_two_cores_fresh_ids_not_reused():
     """A sink given a fresh ID and then removed must not have that ID handed out again after a snapshot restart, or two
     different sinks share one ID in the event ledger and across snapshots. On one rank fresh IDs are handed out in order:
-    run until each core has formed a sink, drop both sinks from the last snapshot, restart from it, and let the cores
-    form new sinks: none may take an ID the first run handed out."""
+    run until each core has formed a sink, drop both sinks from the first snapshot that holds them, restart from it, and let
+    the cores form new sinks: none may take an ID the first run handed out."""
+    # The collapse time of these poorly resolved cores moves with small hydro changes (first sinks at t = 5e-4 to 7.5e-4 on
+    # one rank so far), so the first leg runs well past it. A later snapshot would leave too little dense gas for new sinks.
     make_two_core_ics(TEST_DIR / "shu_jets_two_cores_ics.hdf5")
     build_and_run_test(TEST_NAME, 1, 0, extra_config_flags=TWO_CORES,
-                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 5.5e-4, "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000,
-                                        "TimeBetSnapshot": 5.5e-4, "TimeBetStatistics": 5.5e-4})
+                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 1.5e-3, "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000,
+                                        "TimeBetSnapshot": 1e-4, "TimeBetStatistics": 1e-4})
     out = Path(variant_output_dir(TEST_NAME, TWO_CORES))
-    first = [int(i) for i in np.load(out / "sink_events" / "formation.npy")["sink_id"]]
-    assert len(first) >= 2, f"expected a sink in each core before the restart, got {first}"
-    with h5py.File(get_final_snapshot(TEST_NAME, TWO_CORES), "r") as f:
+    snap = None
+    for path in sorted(out.glob("snapshot_*.hdf5")):
+        with h5py.File(path, "r") as f:
+            if f["Header"].attrs["NumPart_Total"][5] >= 2:
+                snap = path
+                break
+    assert snap is not None, "expected a sink in each core before the restart, but no snapshot holds two sinks"
+    with h5py.File(snap, "r") as f:
         hdr = dict(f["Header"].attrs)
         gas = {k: f["PartType0"][k][:] for k in f["PartType0"].keys()}
+    t_restart = float(hdr["Time"])
+    formed = np.load(out / "sink_events" / "formation.npy")
+    first = [int(i) for i in formed["sink_id"][formed["time"] <= t_restart]]  # IDs handed out before the snapshot
+    assert len(first) >= 2, f"expected a sink in each core before the restart, got {first}"
     with h5py.File(TEST_DIR / "shu_jets_two_cores_nosinks.hdf5", "w") as f:
         h = f.create_group("Header").attrs
         for k, v in hdr.items():
@@ -592,8 +603,9 @@ def test_shu_jets_two_cores_fresh_ids_not_reused():
     try:
         os.chdir(TEST_DIR)
         run_test(TEST_NAME, 1, 0, restart_flag=2,
-                 param_overrides={"InitCondFile": "shu_jets_two_cores_nosinks", "OutputDir": restart_out.name, "TimeMax": 8e-4,
-                                  "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000, "TimeBetSnapshot": 1e-4, "TimeBetStatistics": 1e-4})
+                 param_overrides={"InitCondFile": "shu_jets_two_cores_nosinks", "OutputDir": restart_out.name,
+                                  "TimeMax": t_restart + 7.5e-4, "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000, "TimeBetSnapshot": 2.5e-4,
+                                  "TimeBetStatistics": 2.5e-4})
     finally:
         os.chdir(cwd)
     later = [int(i) for i in np.load(restart_out / "sink_events" / "formation.npy")["sink_id"]]
