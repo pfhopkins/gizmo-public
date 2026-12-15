@@ -404,6 +404,57 @@ struct DensityHbmGasMirror {
     unsigned char is_gas;
 };
 
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+KOKKOS_INLINE_FUNCTION
+static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
+                                         const struct particle_data &p,
+                                         const struct gas_cell_data *cells, int j)
+{
+    gm.is_gas = (cells && p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+    if(!gm.is_gas) {
+        gm.Mass = 0.0;
+        gm.delay_pos = 0;
+        gm.timebin_eff = TIMEBINS;
+#ifdef SINGLE_STAR_TIMESTEPPING
+        gm.part_size = 0.0;
+#endif
+        return;
+    }
+    const gas_cell_data& c = cells[j];
+    gm.Pos[0] = (double)p.Pos[0];
+    gm.Pos[1] = (double)p.Pos[1];
+    gm.Pos[2] = (double)p.Pos[2];
+    gm.Mass   = (double)p.Mass;
+    gm.VelPred[0] = (double)c.VelPred[0];
+    gm.VelPred[1] = (double)c.VelPred[1];
+    gm.VelPred[2] = (double)c.VelPred[2];
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)
+    gm.KernelRadius = (double)p.KernelRadius;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
+#else
+    gm.delay_pos = 0;
+#endif
+#ifdef SINK_PARTICLES
+    {
+        short int tb = p.TimeBin;
+        if(tb < 0) { tb = -tb - 1; }
+        const integertime dt_j = p.integertime_step();
+        if(dt_j > 0) {
+            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
+        }
+        gm.timebin_eff = tb;
+    }
+#else
+    gm.timebin_eff = 0;
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    gm.part_size = p.Get_Particle_Size();
+#endif
+}
+#endif
+
 struct DensityDeviceContext : NeighborLoopDeviceContextBase {
     const DensityHbmGasMirror *gas_mirror;
     int                        gas_mirror_n;
@@ -417,7 +468,7 @@ void density_hbm_gas_mirror_release(void);
 struct DensityNeighborData {
     struct particle_data       *neighbor_particle;
     struct gas_cell_data       *neighbor_cell;     /* nullptr for non-gas / when no CellP */
-    const DensityHbmGasMirror  *gas_mirror;        /* non-null on Mode-D compact HBM path */
+    const DensityHbmGasMirror  *gas_mirror;        /* non-null for compact gas entries */
     Vec3<MyDouble>              pos_j;             /* from HBM leaf mirror on Mode D, or ctx.P[j].Pos */
     int                         neighbor_index;    /* j; diagnostic / assertions */
 };
@@ -1262,6 +1313,27 @@ struct DensitySpec {
     static void mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted);
     static void mode_d_release(DeviceContext& ctx) { ctx.gas_mirror = nullptr; ctx.gas_mirror_n = 0; }
 
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    using ModeBCacheEntry = DensityHbmGasMirror;
+
+    KOKKOS_INLINE_FUNCTION
+    static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
+    {
+        density_pack_gas_mirror_slot(entry, ctx.P[j], ctx.CellP, j);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData neighbor_from_mode_b_cache(int j, const ModeBCacheEntry& gm)
+    {
+        NeighborData n{};
+        n.gas_mirror = &gm;
+        n.neighbor_index = j;
+        if(gm.is_gas) {n.pos_j = {(MyDouble)gm.Pos[0], (MyDouble)gm.Pos[1], (MyDouble)gm.Pos[2]};}
+        return n;
+    }
+
+#endif
+
     /* load_neighbor — route ctx.P[j] / ctx.CellP[j] pointers (or compact HBM gas mirror). */
     KOKKOS_INLINE_FUNCTION
     static NeighborData load_neighbor(const DeviceContext& ctx,
@@ -1270,14 +1342,7 @@ struct DensitySpec {
         NeighborData n{};
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
         if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
-            const DensityHbmGasMirror &gm = ctx.gas_mirror[j];
-            n.gas_mirror     = &gm;
-            n.pos_j[0]       = (MyDouble)gm.Pos[0];
-            n.pos_j[1]       = (MyDouble)gm.Pos[1];
-            n.pos_j[2]       = (MyDouble)gm.Pos[2];
-            n.neighbor_index = j;
-            (void)id; (void)active;
-            return n;
+            return neighbor_from_mode_b_cache(j, ctx.gas_mirror[j]);
         }
 #endif
         n.neighbor_particle = &ctx.P[j];

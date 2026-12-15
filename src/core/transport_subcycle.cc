@@ -2200,6 +2200,9 @@ void transport_subcycle_kick(int transport_sub)
         CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, P, CellP);
 #endif
 #endif
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_particle(i);
+#endif
         /* sync Pred = conserved for the next sub-step's flux exchange */
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             CellP[i].Rad_E_gamma_Pred[kf] = CellP[i].Rad_E_gamma[kf];

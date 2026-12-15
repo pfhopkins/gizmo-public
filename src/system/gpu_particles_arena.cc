@@ -2191,6 +2191,14 @@ extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len)
     if(hipDeviceGetPCIBusId(buf, len, dev) != hipSuccess) { (void)hipGetLastError(); buf[0] = '\0'; return 0; }
     buf[len - 1] = '\0';
     return (buf[0] != '\0') ? 1 : 0;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!buf || len <= 1) {return 0;}
+    buf[0] = '\0';
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) {(void)cudaGetLastError(); return 0;}
+    if(cudaDeviceGetPCIBusId(buf, len, dev) != cudaSuccess) {(void)cudaGetLastError(); buf[0] = '\0'; return 0;}
+    buf[len - 1] = '\0';
+    return (buf[0] != '\0') ? 1 : 0;
 #else
     if(buf && len > 0) {buf[0] = '\0';}
     return 0;

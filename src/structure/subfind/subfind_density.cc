@@ -22,75 +22,39 @@
 #include "subfind.h"
 
 
-/*! Structure for communication during the density computation. Holds data that is sent to other processors.
- */
-static struct densdata_in
-{
-  Vec3<MyDouble> Pos;
-  MyFloat KernelRadius;
-  int NodeList[NODELISTLENGTH];
-}
- *DensDataIn, *DensDataGet;
-
-
-static struct densdata_out
-{
-  MyFloat Rho;
-  MyFloat VelDisp, Vx, Vy, Vz;
-  int Ngb;
-}
- *DensDataResult, *DensDataOut;
-
-
-static MyFloat *DM_Vx, *DM_Vy, *DM_Vz;
 static long long Ntotal;
 
-void subfind_density(int j_in)
+void subfind_density(int target_type, int supply_mask)
 {
-  subfind_density_modern(j_in);
-  return;
+  subfind_density_modern(target_type, supply_mask);
 }
 
-void subfind_setup_smoothinglengths(int j)
+void subfind_setup_smoothinglengths(int type_mask)
 {
-#ifdef FOF_DENSITY_SPLIT_TYPES
-  if(ThisTask == 0)
-    printf("FOF_DENSITY_SPLIT_TYPES is not yet supported by the modern SUBFIND neighbor-list path.\n");
-  endrun(990505);
-  /* unsupported configuration is identical on every rank: drain immediately (all-rank) */
-  gizmo_exit_bad_stop_if_requested("subfind_setup_smoothinglengths:fof_density_split_types_unsupported");
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-  int i, no, p;
-
-  for(i = 0; i < NumPart; i++)
+  for(int i = 0; i < NumPart; i++)
     {
+      auto &p = P[i];
+      if(p.Mass <= 0 || !((1 << p.Type) & type_mask)) continue;
 #ifdef FOF_DENSITY_SPLIT_TYPES
-      if(P[i].Type == j)
-#else
-      if(((1 << P[i].Type) & (FOF_PRIMARY_LINK_TYPES)) || ((1 << P[i].Type) & (FOF_SECONDARY_LINK_TYPES)))
+      if(p.Type == 0 && ((FOF_DENSITY_SPLIT_TYPES) & 1) && p.KernelRadius > 0)
+        {
+          p.DM_KernelRadius = p.KernelRadius * pow(1.0 * All.DesLinkNgb / All.DesNumNgb, 1.0 / 3);
+          continue;
+        }
 #endif
-	{
-	  no = Father[i];
-	  if(no < 0) {no = All.TreeNodeIndexBase;}
+      int no = Father[i];
+      if(no < 0) no = All.TreeNodeIndexBase;
+      while(10 * All.DesLinkNgb * p.Mass > Nodes[no].u.d.mass)
+        {
+          int parent = Nodes[no].u.d.father;
+          if(parent < 0) break;
+          no = parent;
+        }
 
-	  /* Not a good guess for gas/stars component, need more thought ! */
-	  while(10 * All.DesLinkNgb * P[i].Mass > Nodes[no].u.d.mass)
-	    {
-	      p = Nodes[no].u.d.father;
-
-	      if(p < 0)
-		break;
-
-	      no = p;
-	    }
-#ifdef FOF_DENSITY_SPLIT_TYPES
-	  if(P[i].Type == 0) {P[i].DM_KernelRadius = P[i].KernelRadius * pow( 1.*All.DesLinkNgb / All.DesNumNgb, 1./3.);}
-	  else {P[i].DM_KernelRadius = pow(3.0 / (4 * M_PI) * All.DesLinkNgb * P[i].Mass / Nodes[no].u.d.mass, 1.0 / 3) * Nodes[no].len;}
-#else
-	  P[i].DM_KernelRadius = pow(3.0 / (4 * M_PI) * All.DesLinkNgb * P[i].Mass / Nodes[no].u.d.mass, 1.0 / 3) * Nodes[no].len;
-#endif
-
-	}
+      p.DM_KernelRadius = pow(3.0 / (4 * M_PI) * All.DesLinkNgb * p.Mass / Nodes[no].u.d.mass, 1.0 / 3) * Nodes[no].len;
     }
 }
 

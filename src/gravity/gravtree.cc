@@ -528,6 +528,9 @@ void gravity_tree(void)
     }
     gravity_last_ninter_prepare(NumPart);
 gravity_walk_attempt:
+#ifdef GRAVTREE_STELLAR_SOURCE_CACHE
+    force_treewalk_begin_stellar_source_cache();
+#endif
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)

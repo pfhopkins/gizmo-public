@@ -792,7 +792,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     struct gas_cell_data *kc = CellP;
     const int kmode = mode;
     const bool kregular_closing = (mode != 0);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = nullptr;
     if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
@@ -825,6 +825,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+            if(shadow_d && i < shadow_n) {
+                for(int k = 0; k < 3; ++k) {shadow_d[i].Vel[k] = kp[i].Vel[k];}
+            }
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
             if(shadow_d && i < shadow_n) {
                 const bool mass_changed = (kp[i].Mass != old_mass);
@@ -866,6 +871,10 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
 
     struct particle_data *kp = P;
     const double kdt = dt_gravkick;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    int shadow_n = 0;
+    HostWalkShadowParticle *shadow_d = host_walk_shadow_writable_ptr(&shadow_n);
+#endif
     Kokkos::parallel_for(
         "gpu_pm_kick",
         Kokkos::RangePolicy<int>(0, n_part),
@@ -873,6 +882,11 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
             if(kp[i].Mass > 0) {
                 const Vec3<double> dvel = kp[i].GravPM * kdt;
                 kp[i].Vel += dvel;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+                if(shadow_d && i < shadow_n) {
+                    for(int k = 0; k < 3; ++k) {shadow_d[i].Vel[k] = kp[i].Vel[k];}
+                }
+#endif
                 kp[i].dp += dvel * kp[i].Mass;
             }
         });

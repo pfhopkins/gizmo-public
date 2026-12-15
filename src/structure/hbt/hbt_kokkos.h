@@ -51,6 +51,7 @@ struct hbt_offload_potential
 
     void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
     {
+        if(ntgt <= 0) return;
         int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
         if(direct)
         {

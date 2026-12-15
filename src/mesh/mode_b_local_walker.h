@@ -55,13 +55,20 @@ struct HostWalkShadowParticle {
     double KernelRadius;
     integertime Ti_current;
     MyFloat AgsZeta;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    MyFloat Vel[3];
+#endif
     int16_t Type;
     uint16_t Flags;
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     double AgsKernelRadius;  /* Mode B radius policies can read this independently of Softening. */
 #endif
 };
-static_assert(sizeof(HostWalkShadowParticle) <= 96, "Host walk shadow must remain compact");
+static_assert(sizeof(HostWalkShadowParticle) <= 96
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+              + 3 * sizeof(MyFloat)
+#endif
+              , "Host walk shadow must remain compact");
 
 const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out);
 HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out);

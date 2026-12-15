@@ -59,7 +59,6 @@
 
 #include <vector>
 #include <algorithm>   /* nth_element / max_element (coverage percentiles) */
-#include <unordered_map>
 #include <cmath>
 
 #include "mode_b_p2p_transport.h"  /* ModeBBoundedExchange (query/reply transport) */
@@ -913,11 +912,11 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
         using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
         using HActive = Kokkos::View<const ActiveData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         using HInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        Kokkos::View<ActiveData*, Dev> d_active("modeb_pair_active", (size_t)N);
-        Kokkos::View<int*, Dev> d_off("modeb_pair_off", offsets.size());
-        Kokkos::View<int*, Dev> d_cands("modeb_pair_cands", cands.size());
-        Kokkos::View<AccumData*, Dev> d_out("modeb_pair_out", (size_t)N);
-        Kokkos::View<AccumData*, Dev> d_scratch("modeb_pair_flat_scratch", (size_t)N * 32u);
+        Kokkos::View<ActiveData*, Dev> d_active(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_pair_active"), (size_t)N);
+        Kokkos::View<int*, Dev> d_off(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_pair_off"), offsets.size());
+        Kokkos::View<int*, Dev> d_cands(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_pair_cands"), cands.size());
+        Kokkos::View<AccumData*, Dev> d_out(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_pair_out"), (size_t)N);
+        Kokkos::View<AccumData*, Dev> d_scratch(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_pair_flat_scratch"), (size_t)N * 32u);
         Kokkos::deep_copy(d_active, HActive(actives, (size_t)N));
         Kokkos::deep_copy(d_off, HInt(offsets.data(), offsets.size()));
         if(!cands.empty()) Kokkos::deep_copy(d_cands, HInt(cands.data(), cands.size()));
@@ -956,6 +955,150 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
     } catch(...) {return false;}
 }
 
+#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+namespace {
+struct ModeBNeighborIndexCache {
+    struct HashSlot {
+        uint32_t epoch;
+        int key;
+        int slot;
+    };
+    uint32_t current_epoch = 0;
+    std::vector<HashSlot> table;
+    std::vector<size_t> row_offsets;
+    std::vector<int> pair_slots;
+    std::vector<int> unique_indices;
+
+    template<typename GetCandSpan>
+    bool build(int n, int local_count, const GetCandSpan& get_cands)
+    {
+        if(n < 16 || local_count <= 0) {return false;}
+        size_t total_pairs = 0;
+        for(int aa = 0; aa < n; ++aa) {total_pairs += (size_t)std::max(0, get_cands(aa).second);}
+        if(total_pairs < 4096) {return false;}
+        const size_t max_unique = std::min(total_pairs, (size_t)local_count);
+        if(max_unique > ((size_t)1 << 20) || total_pairs > ((size_t)1 << 22)) {return false;}
+        size_t need_cap = 16;
+        while(need_cap < max_unique * 2) {need_cap <<= 1;}
+        const bool resized = need_cap > table.size();
+        if(resized) {
+            table.assign(need_cap, HashSlot{0, -1, -1});
+            current_epoch = 1;
+        } else if(++current_epoch == 0) {
+            for(auto& e : table) {e.epoch = 0;}
+            current_epoch = 1;
+        }
+        const size_t mask = table.size() - 1;
+        row_offsets.resize((size_t)n + 1);
+        pair_slots.clear();
+        pair_slots.reserve(total_pairs);
+        unique_indices.clear();
+        size_t local_pairs = 0;
+        for(int aa = 0; aa < n; ++aa) {
+            row_offsets[aa] = pair_slots.size();
+            const auto span = get_cands(aa);
+            for(int k = 0; k < span.second; ++k) {
+                const int j = span.first[k];
+                if(j < 0 || j >= local_count) {
+                    pair_slots.push_back(-1);
+                    continue;
+                }
+                ++local_pairs;
+                size_t h = ((uint32_t)j * 2654435761u) & mask;
+                while(table[h].epoch == current_epoch && table[h].key != j) {
+                    h = (h + 1) & mask;
+                }
+                if(table[h].epoch != current_epoch) {
+                    table[h].epoch = current_epoch;
+                    table[h].key = j;
+                    table[h].slot = (int)unique_indices.size();
+                    unique_indices.push_back(j);
+                }
+                pair_slots.push_back(table[h].slot);
+            }
+        }
+        row_offsets[n] = pair_slots.size();
+        const bool reuse_ok = !unique_indices.empty() && local_pairs >= 2 * unique_indices.size();
+        if(!reuse_ok && table.capacity() > ((size_t)1 << 16)) {
+            std::vector<HashSlot>().swap(table);
+            std::vector<int>().swap(pair_slots);
+            std::vector<int>().swap(unique_indices);
+            current_epoch = 0;
+        }
+        return reuse_ok;
+    }
+};
+
+ModeBNeighborIndexCache mode_b_neighbor_indices;
+
+template<typename Spec, typename = void>
+struct NlrHasModeBCacheEntry : std::false_type {};
+
+template<typename Spec>
+struct NlrHasModeBCacheEntry<Spec, std::void_t<typename Spec::ModeBCacheEntry>> : std::true_type {};
+
+template<typename Entry>
+struct ModeBNeighborEntries {
+    std::vector<Entry> host;
+    Kokkos::View<Entry*, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned;
+    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> indices;
+    bool device_in_use = false;
+
+    template<typename Spec, typename DeviceCtx>
+    const Entry* pack_device(const DeviceCtx& ctx, const std::vector<int>& unique)
+    {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+            const int count = (int)unique.size();
+            if(count < 1024 || gizmo_gpu_default_space_is_host()) {return nullptr;}
+            if(indices.extent(0) < unique.size() && !gizmo_device_has_room(unique.size() * sizeof(int), 0.5)) {
+                return nullptr;
+            }
+            struct BusyGuard {
+                bool& f;
+                explicit BusyGuard(bool& flag) : f(flag) {f = true;}
+                ~BusyGuard() {f = false;}
+            } guard(device_in_use);
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            try {
+                if(pinned.extent(0) < unique.size()) {
+                    pinned = decltype(pinned)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_entries"), count);
+                }
+                if(indices.extent(0) < unique.size()) {
+                    indices = decltype(indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_indices"), count);
+                }
+                int *d_indices = indices.data();
+                using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_indices, count),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Mem>(unique.data(), count));
+                Entry *dst = pinned.data();
+                Kokkos::parallel_for("modeb_cache_pack", Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(0, count),
+                    KOKKOS_LAMBDA(int k) {Spec::pack_mode_b_cache_entry(ctx, d_indices[k], dst[k]);});
+                Kokkos::fence("modeb_cache_pack");
+                if(gizmo_gpu_check_last_error("modeb_cache_pack", count, 0) == 0) {return dst;}
+            } catch(...) {
+                Kokkos::fence("modeb_cache_pack_recover");
+            }
+        }
+        return nullptr;
+    }
+};
+
+template<typename Entry>
+ModeBNeighborEntries<Entry> mode_b_neighbor_entries;
+}  // namespace
+#endif
+
+void nlr_mode_b_neighbor_cache_release(void)
+{
+#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+    mode_b_neighbor_indices = {};
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    mode_b_neighbor_entries<DensitySpec::ModeBCacheEntry> = {};
+#endif
+#endif
+}
+
 /* Evaluates pair_kernel POST-DRIFT for a precomputed ActiveData[] paired with
  * candidate lists. Caller is responsible for having frozen actives[] before
  * any drift, and for having drifted the candidate union before calling.
@@ -992,7 +1135,7 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
             for(int aa = 0; aa < N; aa++) {
                 const auto span = get_cands(aa);
                 if(span.second < 0 || (size_t)d_off[(size_t)aa] + (size_t)span.second > (size_t)INT_MAX) {valid = false; break;}
-                d_cands.insert(d_cands.end(), span.first, span.first + span.second);
+                if(span.second > 0) {d_cands.insert(d_cands.end(), span.first, span.first + span.second);}
                 d_off[(size_t)aa + 1] = (int)d_cands.size();
             }
             if(valid && d_cands.size() >= (size_t)mode_b_min_pairs &&
@@ -1000,123 +1143,169 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
         }
     }
 
-    /* Per-active evaluation. Writes ONLY accums[aa] plus call-local scratch, so
-     * distinct aa are independent — the invariant the BitwiseReadonly threading
-     * below relies on. */
-    auto eval_one = [&](int aa) {
-        Spec::zero_accum(accums[aa]);
-        ScatterData s{};                              /* NoScatter for ActiveReduceOnly */
-        const auto span = get_cands(aa);
-        const int *cands_ptr = span.first;
-        const int  cands_len = span.second;
-        if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
-            typename Spec::ActiveData a = actives[aa];
-            Spec::bind_active_to_eval_context(ctx, a);
-            for(int kk = 0; kk < cands_len; kk++) {
-                int j = cands_ptr[kk];
-                if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                IdentitySidecar id{};                 /* NoIdentity */
-                NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                Spec::pair_kernel(a, nb, accums[aa], s, cs);
-            }
-        } else {
-            const auto& a = actives[aa];
-            for(int kk = 0; kk < cands_len; kk++) {
-                int j = cands_ptr[kk];
-                if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                IdentitySidecar id{};                 /* NoIdentity */
-                NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                Spec::pair_kernel(a, nb, accums[aa], s, cs);
-            }
-        }
+    auto load_neighbor = [&](int, int, int j, const typename Spec::ActiveData& active) {
+        return Spec::load_neighbor(ctx, j, IdentitySidecar{}, active);
     };
 
-    if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) {
-        static_assert(!Spec::uses_ghost_writeback,
-                      "BitwiseReadonly eval tier requires uses_ghost_writeback==false "
-                      "(no j-side ghost scatter)");
-    }
-    const bool omp_eligible =
-        (eval_policy == EvalOMPPolicy::AllowProduction) &&
-        (nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly);
-    long long total_pairs = -1;
-    long long eval_work = (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>;
-    if(omp_eligible && N >= 1 &&
-       (N < 2 || !gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work)))
-    {
-        total_pairs = 0;
-        for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
-        const long long pair_equiv = total_pairs / 32;
-        if(pair_equiv > eval_work) {eval_work = pair_equiv;}
-    }
-    const int max_thr = std::max(1, gizmo_host_thread_count());
-    const bool eval_use_omp  =
-        (N >= 2) && omp_eligible &&
-        gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work);
+    auto evaluate = [&](const auto& load) {
+        /* Per-active evaluation. Writes ONLY accums[aa] plus call-local scratch, so
+         * distinct aa are independent — the invariant the BitwiseReadonly threading
+         * below relies on. */
+        auto eval_one = [&](int aa) {
+            Spec::zero_accum(accums[aa]);
+            ScatterData s{};                              /* NoScatter for ActiveReduceOnly */
+            const auto span = get_cands(aa);
+            const int *cands_ptr = span.first;
+            const int  cands_len = span.second;
+            if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                typename Spec::ActiveData a = actives[aa];
+                Spec::bind_active_to_eval_context(ctx, a);
+                for(int kk = 0; kk < cands_len; kk++) {
+                    int j = cands_ptr[kk];
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                    NeighborData nb = load(aa, kk, j, a);
+                    Spec::pair_kernel(a, nb, accums[aa], s, cs);
+                }
+            } else {
+                const auto& a = actives[aa];
+                for(int kk = 0; kk < cands_len; kk++) {
+                    int j = cands_ptr[kk];
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                    NeighborData nb = load(aa, kk, j, a);
+                    Spec::pair_kernel(a, nb, accums[aa], s, cs);
+                }
+            }
+        };
 
-#ifdef _OPENMP
-    /* When N is much smaller than thread count (e.g. 1-8 active sinks on 36T Grace)
-     * but candidate lists are large, parallelize across disjoint candidate slices of
-     * each active and merge thread-local AccumData in deterministic thread order.
-     * Restricted to EpsilonAtomic specs so BitwiseReadonly specs preserve exact serial
-     * candidate reduction order regardless of thread count. */
-    if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::EpsilonAtomic) {
-    if(omp_eligible && max_thr > 1 && N >= 1 && N < max_thr / 2) {
-        if(total_pairs < 0) {
+        if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) {
+            static_assert(!Spec::uses_ghost_writeback,
+                          "BitwiseReadonly eval tier requires uses_ghost_writeback==false "
+                          "(no j-side ghost scatter)");
+        }
+        const bool omp_eligible =
+            (eval_policy == EvalOMPPolicy::AllowProduction) &&
+            (nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly);
+        long long total_pairs = -1;
+        long long eval_work = (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>;
+        if(omp_eligible && N >= 1 &&
+           (N < 2 || !gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work)))
+        {
             total_pairs = 0;
             for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
+            const long long pair_equiv = total_pairs / 32;
+            if(pair_equiv > eval_work) {eval_work = pair_equiv;}
         }
-        if(total_pairs >= 4096LL) {
-            using AccumData = typename Spec::AccumData;
-            const int nthr = max_thr;
-            std::vector<AccumData> tacc((size_t)nthr);
-            for(int aa = 0; aa < N; aa++) {
-                const auto span = get_cands(aa);
-                const int *cands_ptr = span.first;
-                const int  cands_len = span.second;
-                if(cands_len < 2048) {
-                    eval_one(aa);
-                    continue;
-                }
-                Spec::zero_accum(accums[aa]);
-                for(int th = 0; th < nthr; th++) {Spec::zero_accum(tacc[(size_t)th]);}
-                typename Spec::ActiveData a_bound = actives[aa];
-                if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
-                    Spec::bind_active_to_eval_context(ctx, a_bound);
-                }
-                const auto& a_ref = a_bound;
-#pragma omp parallel num_threads(nthr)
-                {
-                    const int tid = omp_get_thread_num();
-                    AccumData &la = tacc[(size_t)tid];
-                    ScatterData s{};
-                    const int k0 = (int)(((long long)cands_len * (long long)tid) / (long long)nthr);
-                    const int k1 = (int)(((long long)cands_len * (long long)(tid + 1)) / (long long)nthr);
-                    for(int kk = k0; kk < k1; kk++) {
-                        int j = cands_ptr[kk];
-                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                        IdentitySidecar id{};
-                        NeighborData nb = Spec::load_neighbor(ctx, j, id, a_ref);
-                        Spec::pair_kernel(a_ref, nb, la, s, cs);
-                    }
-                }
-                for(int th = 0; th < nthr; th++) {Spec::merge_accum(accums[aa], tacc[(size_t)th]);}
+        const int max_thr = std::max(1, gizmo_host_thread_count());
+        const bool eval_use_omp  =
+            (N >= 2) && omp_eligible &&
+            gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work);
+
+#ifdef _OPENMP
+        /* When N is much smaller than thread count (e.g. 1-8 active sinks on 36T Grace)
+         * but candidate lists are large, parallelize across disjoint candidate slices of
+         * each active and merge thread-local AccumData in deterministic thread order.
+         * Restricted to EpsilonAtomic specs so BitwiseReadonly specs preserve exact serial
+         * candidate reduction order regardless of thread count. */
+        if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::EpsilonAtomic) {
+        if(omp_eligible && max_thr > 1 && N >= 1 && N < max_thr / 2) {
+            if(total_pairs < 0) {
+                total_pairs = 0;
+                for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
             }
-            return;
+            if(total_pairs >= 4096LL) {
+                using AccumData = typename Spec::AccumData;
+                const int nthr = max_thr;
+                std::vector<AccumData> tacc((size_t)nthr);
+                for(int aa = 0; aa < N; aa++) {
+                    const auto span = get_cands(aa);
+                    const int *cands_ptr = span.first;
+                    const int  cands_len = span.second;
+                    if(cands_len < 2048) {
+                        eval_one(aa);
+                        continue;
+                    }
+                    Spec::zero_accum(accums[aa]);
+                    typename Spec::ActiveData a_bound = actives[aa];
+                    if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                        Spec::bind_active_to_eval_context(ctx, a_bound);
+                    }
+                    const auto& a_ref = a_bound;
+                    int used_threads = 0;
+#pragma omp parallel num_threads(nthr)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int actual_nthr = omp_get_num_threads();
+#pragma omp single nowait
+                        used_threads = actual_nthr;
+                        AccumData &la = tacc[(size_t)tid];
+                        Spec::zero_accum(la);
+                        ScatterData s{};
+                        const int k0 = (int)((long long)cands_len * tid / actual_nthr);
+                        const int k1 = (int)((long long)cands_len * (tid + 1) / actual_nthr);
+                        for(int kk = k0; kk < k1; kk++) {
+                            int j = cands_ptr[kk];
+                            if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                            NeighborData nb = load(aa, kk, j, a_ref);
+                            Spec::pair_kernel(a_ref, nb, la, s, cs);
+                        }
+                    }
+                    for(int th = 0; th < used_threads; th++) {Spec::merge_accum(accums[aa], tacc[(size_t)th]);}
+                }
+                return;
+            }
         }
-    }
-    }
+        }
 #endif
 
-    if(eval_use_omp) {
-        const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
+        if(eval_use_omp) {
+            const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
-        for(int aa = 0; aa < N; aa++) eval_one(aa);
-    } else {
-        for(int aa = 0; aa < N; aa++) eval_one(aa);
+            for(int aa = 0; aa < N; aa++) eval_one(aa);
+        } else {
+            for(int aa = 0; aa < N; aa++) eval_one(aa);
+        }
+    };
+
+#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+    constexpr bool cache_eligible = NlrHasModeBCacheEntry<Spec>::value &&
+        Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+        !Spec::uses_ghost_writeback && !nlr_spec_writes_neighbour_motion_v<Spec> &&
+        !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
+    if constexpr (cache_eligible) {
+        if(N >= 2 && ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
+            using Entry = typename Spec::ModeBCacheEntry;
+            auto& cache = mode_b_neighbor_indices;
+            auto& entries = mode_b_neighbor_entries<Entry>;
+            const Entry *packed = nullptr;
+            try {
+                if(cache.build(N, std::min(ghost_get_num_local(), ctx.num_total), get_cands)) {
+                    const auto& unique = cache.unique_indices;
+                    const int count = (int)unique.size();
+                    packed = entries.template pack_device<Spec>(ctx, unique);
+                    if(!packed) {
+                        if(entries.host.size() < unique.size()) {entries.host.resize(count);}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(eval_policy == EvalOMPPolicy::AllowProduction && gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, count))
+#endif
+                        for(int k = 0; k < count; ++k) {Spec::pack_mode_b_cache_entry(ctx, unique[k], entries.host[k]);}
+                        packed = entries.host.data();
+                    }
+                }
+            } catch(const std::bad_alloc &) {}
+            if(packed) {
+                evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
+                    const int slot = cache.pair_slots[cache.row_offsets[aa] + k];
+                    return slot >= 0 ? Spec::neighbor_from_mode_b_cache(j, packed[slot]) : load_neighbor(aa, k, j, active);
+                });
+                return;
+            }
+        }
     }
+#endif
+
+    evaluate(load_neighbor);
 }
 
 template <typename Spec, typename DeviceCtx>
@@ -1627,10 +1816,11 @@ static void nlr_motion_targets_open(void)
             endrun(90001040);
             return;
         }
-        bool refresh_shadow = false;
-        if constexpr (nlr_spec_writes_neighbour_mass<Spec>::value) {
-            refresh_shadow = host_walk_shadow_ptr(nullptr) != nullptr;
-        }
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        const bool refresh_shadow = host_walk_shadow_is_populated();
+#else
+        const bool refresh_shadow = nlr_spec_writes_neighbour_mass<Spec>::value && host_walk_shadow_is_populated();
+#endif
         gx_motion_target_begin_call(refresh_shadow);
     }
 }
@@ -3567,8 +3757,19 @@ static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes
 
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 {
-    if(g_nlr_hbm_mirror_in_use > 0) {return 0;}
-    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return 0;}
+    int trimmed = 0;
+#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && defined(GIZMO_DENSITY_MODE_D_HBM_MIRROR)
+    {
+        auto& entries = mode_b_neighbor_entries<DensitySpec::ModeBCacheEntry>;
+        if(!entries.device_in_use && entries.indices.extent(0) > 0) {
+            Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
+            entries.indices = {};
+            trimmed = 1;
+        }
+    }
+#endif
+    if(g_nlr_hbm_mirror_in_use > 0) {return trimmed;}
+    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return trimmed;}
     Kokkos::fence("nlr_mode_a_hbm_mirror_trim");
     if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
     if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}

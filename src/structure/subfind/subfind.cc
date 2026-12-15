@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
+#include <vector>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -53,17 +55,17 @@ static struct subfind_id_list
 static int Nids;
 
 
-/* The tree over every local particle.  Group finding decomposed the domain before it started
+/* Group finding decomposed the domain before it started
  * (fof_fof), so each particle sits in a top-leaf its own rank owns and the build has nothing to ask
  * of its caller; a request to restore ownership or to re-decompose means that contract was broken,
  * and SUBFIND cannot repair it here, where group finding's allocations sit on top of the domain's. */
-static void subfind_build_whole_tree(const char *what_for)
+static void subfind_build_tree(int npart, struct unbind_data *indices, const char *what_for)
 {
-  const int status = force_treebuild(NumPart, NULL);
+  const int status = force_treebuild(npart, indices);
   if(status >= 0) {return;}
   if(ThisTask == 0)
     {
-      printf("SUBFIND (tree for %s): the whole-tree build returned %s (%d).\n", what_for,
+      printf("SUBFIND (tree for %s): the build returned %s (%d).\n", what_for,
              status == FORCE_TREE_NEEDS_OWNERSHIP_RESTORE ? "FORCE_TREE_NEEDS_OWNERSHIP_RESTORE: particles sit in top-leaves other ranks own" :
              status == FORCE_TREE_NEEDS_DOMAIN_REBUILD ? "FORCE_TREE_NEEDS_DOMAIN_REBUILD: particles lie outside the extent the domain was built on" :
              "a failed build", status);
@@ -72,24 +74,16 @@ static void subfind_build_whole_tree(const char *what_for)
   endrun(91569);
   /* Stop here: nothing after this has a tree to walk.  Every negative status is decided by a
      reduction inside the build, so every rank arrives together. */
-  gizmo_exit_bad_stop_if_requested("subfind:whole_tree_build");
+  gizmo_exit_bad_stop_if_requested("subfind:tree_build");
 }
 
 void subfind(int num)
 {
-#if defined(FOF_DENSITY_SPLIT_TYPES)
-  if(ThisTask == 0)
-    printf("FOF_DENSITY_SPLIT_TYPES is not yet supported by the modern SUBFIND neighbor-list path.\n");
-  endrun(990505);
-  /* unsupported configuration is identical on every rank: drain immediately (all-rank) */
-  gizmo_exit_bad_stop_if_requested("subfind:fof_density_split_types_unsupported");
-#endif
   double t0, t1, tstart, tend;
   int i, gr, nlocid, offset, limit, ncount, ntotingrouplocal, nminingrouplocal, nmaxingrouplocal;
 
 #ifdef FOF_DENSITY_SPLIT_TYPES
-  struct unbind_data *d;
-  int j, n;
+  int j;
   long long count[6], countall[6];   /* countall is summed over ranks */
 #endif
 
@@ -104,25 +98,43 @@ void subfind(int num)
 
   /* let's count number of particles of selected species */
   for(i = 0; i < NumPart; i++)
-    count[P[i].Type]++;
+    if(P[i].Mass > 0) count[P[i].Type]++;
 
   MPI_Allreduce(count, countall, 6, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+  int attached_types = 0;
+  for(j = 0; j < 6; j++)
+    if(countall[j] > 0 && ((1 << j) & ((FOF_PRIMARY_LINK_TYPES) | (FOF_SECONDARY_LINK_TYPES))) &&
+       !((1 << j) & (FOF_DENSITY_SPLIT_TYPES)))
+      attached_types |= 1 << j;
+  int unseeded_attached_types = attached_types;
 
   /* do first loop: basically just defining the rkern for different species */
   for(j = 0; j < 6; j++)
     {
-      if((1 << j) & (FOF_DENSITY_SPLIT_TYPES))
+      if(countall[j] > 0 && ((1 << j) & (FOF_DENSITY_SPLIT_TYPES)))
 	{
-	  //if(j == 5) {countall[j] = 0;}	/* this will prevent that the sink particles are treated separately */
-
+	  const bool species_tree = countall[j] > All.DesLinkNgb;
+	  int setup_types = 1 << j;
 	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
 
-	  if(countall[j] > All.DesLinkNgb)
+	  if(species_tree)
 	    {
-	      /* build index list of particles of selected species */
-	      d = (struct unbind_data *) mymalloc("	      d", count[j] * sizeof(struct unbind_data));
-	      for(i = 0, n = 0; i < NumPart; i++)
-		if(P[i].Type == j)
+	      /* Tree retries free and reallocate the arena blocks. Keep the index list on the C++ heap. */
+	      std::vector<unbind_data> d;
+	      try
+	        {
+	          d.resize(count[j]);
+	        }
+	      catch(const std::bad_alloc &)
+	        {
+	          gizmo_request_controlled_stop(990518, "SUBFIND: species tree index allocation failed",
+	                                        __FILE__, __LINE__, __FUNCTION__);
+	        }
+	      gizmo_exit_bad_stop_if_requested("subfind:species_tree_indices");
+	      int n = 0;
+	      for(i = 0; i < NumPart; i++)
+		if(P[i].Type == j && P[i].Mass > 0)
 		  d[n++].index = i;
 
 	      t0 = my_second();
@@ -131,9 +143,8 @@ void subfind(int num)
 
 	      cpu_charge(CPU_FOF, measure_time());
 
-	      force_treebuild(count[j], d);
-
-	      myfree(d);
+	      unbind_data empty_subset{};
+	      subfind_build_tree(n, n > 0 ? d.data() : &empty_subset, "species densities");
 
 	      t1 = my_second();
 	      if(ThisTask == 0)
@@ -147,7 +158,9 @@ void subfind(int num)
 
 	      cpu_charge(CPU_FOF, measure_time());
 
-	      subfind_build_whole_tree("split-type densities");
+	      subfind_build_tree(NumPart, NULL, "split-type densities");
+	      setup_types |= unseeded_attached_types;
+	      unseeded_attached_types = 0;
 
 	      t1 = my_second();
 	      if(ThisTask == 0)
@@ -157,8 +170,8 @@ void subfind(int num)
 
 	  /* let's determine the local densities */
 	  t0 = my_second();
-	  subfind_setup_smoothinglengths(j);
-	  subfind_density(j);
+	  subfind_setup_smoothinglengths(setup_types);
+	  subfind_density(j, species_tree ? (1 << j) : -1);
 	  t1 = my_second();
 	  if(ThisTask == 0)
 	    printf("density and smoothing length for species %d took %g sec\n", j, timediff(t0, t1));
@@ -167,71 +180,48 @@ void subfind(int num)
 
 	  /* let's save density contribution of own species */
 	  for(i = 0; i < NumPart; i++)
-	    if(P[i].Type == j)
+	    if(P[i].Type == j && P[i].Mass > 0)
 	      P[i].w.density_sum = P[i].u.DM_Density;
 
 	}
     }
 
-  /* do second loop: now calculate all density contributions */
-  for(j = 0; j < 6; j++)
+  /* Seed any remaining attached species with a whole-particle tree. */
+  if(unseeded_attached_types)
     {
-      if((1 << j) & (FOF_DENSITY_SPLIT_TYPES))
-	{
-	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
-
-	  /* build index list of particles of selectes species */
-	  d = (struct unbind_data *) mymalloc("	  d", count[j] * sizeof(struct unbind_data));
-	  for(i = 0, n = 0; i < NumPart; i++)
-	    if(P[i].Type == j)
-	      d[n++].index = i;
-
-	  t0 = my_second();
-	  if(ThisTask == 0)
-	    printf("Tree construction for species %d (%lld).\n", j, countall[j]);
-
-	  cpu_charge(CPU_FOF, measure_time());
-
-	  force_treebuild(count[j], d);
-
-	  myfree(d);
-
-	  t1 = my_second();
-	  if(ThisTask == 0)
-	    printf("tree build for species %d took %g sec\n", j, timediff(t0, t1));
-
-	  /* let's determine the local densities */
-	  t0 = my_second();
-	  for(i = 0; i < 6; i++)
-	    if((1 << i) & (FOF_DENSITY_SPLIT_TYPES))
-	      if(j != i)
-		{
-		  if(countall[i] > All.DesLinkNgb)
-		    {
-		      if(ThisTask == 0)
-			printf("calculating density contribution of species %d to species %d\n", j, i);
-		      subfind_density(-(i + 1));
-		    }
-		}
-	  t1 = my_second();
-	  if(ThisTask == 0)
-	    printf("density() of species %d took %g sec\n", j, timediff(t0, t1));
-
-	  force_treefree();
-
-	  /* let's sum up density contribution */
-	  for(i = 0; i < NumPart; i++)
-	    if((1 << P[i].Type) & (FOF_DENSITY_SPLIT_TYPES))
-	      if(j != P[i].Type)
-		if(countall[P[i].Type] > All.DesLinkNgb)
-		  P[i].w.density_sum += P[i].u.DM_Density;
-	}
+      force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
+      subfind_build_tree(NumPart, NULL, "attached particle smoothing lengths");
+      subfind_setup_smoothinglengths(unseeded_attached_types);
+      force_treefree();
     }
+  for(j = 0; j < 6; j++)
+    if((1 << j) & attached_types)
+      subfind_density(j, -1);
 
+  /* Each cross-species contribution uses the supplying species' radii. */
+  for(j = 0; j < 6; j++)
+    if(countall[j] > 0 && ((1 << j) & (FOF_DENSITY_SPLIT_TYPES)))
+      {
+        t0 = my_second();
+        for(i = 0; i < 6; i++)
+          if(j != i && ((1 << i) & (FOF_DENSITY_SPLIT_TYPES)) && countall[i] > All.DesLinkNgb)
+            {
+              if(ThisTask == 0)
+                printf("calculating density contribution of species %d to species %d\n", j, i);
+              subfind_density(-(i + 1), 1 << j);
+            }
+        t1 = my_second();
+        if(ThisTask == 0)
+          printf("density() of species %d took %g sec\n", j, timediff(t0, t1));
+
+        for(i = 0; i < NumPart; i++)
+          if(P[i].Mass > 0 && j != P[i].Type && ((1 << P[i].Type) & (FOF_DENSITY_SPLIT_TYPES)) && countall[P[i].Type] > All.DesLinkNgb)
+            P[i].w.density_sum += P[i].u.DM_Density;
+      }
 
   for(i = 0; i < NumPart; i++)
     {
-      P[i].u.DM_Density = P[i].w.density_sum;
+      if(P[i].Mass > 0 && ((1 << P[i].Type) & (FOF_DENSITY_SPLIT_TYPES))) P[i].u.DM_Density = P[i].w.density_sum;
 
       if(P[i].Type == 0)
           P[i].w.int_energy = CellP[i].InternalEnergy;
@@ -248,7 +238,7 @@ void subfind(int num)
 
   cpu_charge(CPU_FOF, measure_time());
 
-  subfind_build_whole_tree("dark matter densities");
+  subfind_build_tree(NumPart, NULL, "dark matter densities");
 
   t1 = my_second();
   if(ThisTask == 0)
@@ -257,7 +247,7 @@ void subfind(int num)
 
   /* let's determine the local dark matter densities */
   t0 = my_second();
-  subfind_setup_smoothinglengths(0);
+  subfind_setup_smoothinglengths((FOF_PRIMARY_LINK_TYPES) | (FOF_SECONDARY_LINK_TYPES));
   subfind_density(0);
   t1 = my_second();
   if(ThisTask == 0)
@@ -456,7 +446,7 @@ void subfind(int num)
 
   domain_Decomposition(1, 0, 0, 0);
 
-  subfind_build_whole_tree("spherical overdensities");
+  subfind_build_tree(NumPart, NULL, "spherical overdensities");
 
 
   /* compute spherical overdensities for FOF groups */

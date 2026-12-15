@@ -95,13 +95,15 @@ void pack_walk_shadow_fields(HostWalkShadowParticle &dst, particle_data *particl
 #endif
     }
 #if defined(COSMIC_RAY_SUBGRID_LEBRON) || defined(HERMITE_INTEGRATION) || \
-    defined(COMPUTE_JERK_IN_GRAVTREE) || \
     defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SINGLE_STAR_TIMESTEPPING) || \
     defined(GRAVITY_SPHERICAL_SYMMETRY) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
     flags |= HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK;
 #endif
     (void)comoving;
     for(int k = 0; k < 3; ++k) {dst.Pos[k] = p.Pos[k];}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    for(int k = 0; k < 3; ++k) {dst.Vel[k] = p.Vel[k];}
+#endif
     dst.Mass = p.Mass;
     dst.Softening = ForceSoftening_KernelRadius_P(i, particles);
     dst.KernelRadius = p.KernelRadius;
@@ -1401,11 +1403,15 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
         const int nthr = std::max(1, gizmo_host_thread_count());
         std::vector<std::vector<int>> per_t((size_t)nthr);
         int oom = 0;
+        int used_threads = 0;
 #pragma omp parallel num_threads(nthr)
         {
             const int tid = omp_get_thread_num();
-            const size_t lo = (n * (size_t)tid) / (size_t)nthr;
-            const size_t hi = (n * (size_t)(tid + 1)) / (size_t)nthr;
+            const int actual_nthr = omp_get_num_threads();
+#pragma omp single
+            used_threads = actual_nthr;
+            const size_t lo = (n * (size_t)tid) / (size_t)actual_nthr;
+            const size_t hi = (n * (size_t)(tid + 1)) / (size_t)actual_nthr;
             std::vector<int> mine;
             try {
                 mine.reserve((hi - lo) / 4 + 16);
@@ -1423,12 +1429,12 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
             per_t[(size_t)tid].swap(mine);
         }
         if(!oom) {
-            std::vector<size_t> off((size_t)nthr + 1, 0);
-            for(int t = 0; t < nthr; t++) {off[(size_t)t + 1] = off[(size_t)t] + per_t[(size_t)t].size();}
-            const size_t n_kept = off[(size_t)nthr];
+            std::vector<size_t> off((size_t)used_threads + 1, 0);
+            for(int t = 0; t < used_threads; t++) {off[(size_t)t + 1] = off[(size_t)t] + per_t[(size_t)t].size();}
+            const size_t n_kept = off[(size_t)used_threads];
             if(n_kept > 0) {
-#pragma omp parallel for schedule(static) num_threads(nthr) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
-                for(int t = 0; t < nthr; t++) {
+#pragma omp parallel for schedule(static) num_threads(used_threads) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
+                for(int t = 0; t < used_threads; t++) {
                     const std::vector<int>& v = per_t[(size_t)t];
                     if(!v.empty()) memcpy(cands + off[(size_t)t], v.data(), v.size() * sizeof(int));
                 }

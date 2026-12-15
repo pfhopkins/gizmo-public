@@ -311,7 +311,7 @@ static inline double rsol_correction_factor_for_velocity_terms(int k_freq, struc
  * compute_all_force_softening(). The _P form is the single source of truth and is
  * callable from device code; the host entry point in gravity/forcetree.cc forwards
  * to it so the ~40 existing call sites are unchanged. */
-GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, struct particle_data *pp) {return pp[p].ForceSoftening;}
+GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, const struct particle_data *pp) {return pp[p].ForceSoftening;}
 double ForceSoftening_KernelRadius(int p);
 double compute_force_softening_kernel_radius(int p); /* internal: source-of-truth softening computation */
 void   compute_all_force_softening(int mode);        /* mode=0 active-only; mode=1 all NumPart (init/restart) */
@@ -860,6 +860,7 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 #endif
 }
 void nlr_mode_a_staging_release(void);
+void nlr_mode_b_neighbor_cache_release(void);
 void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 int  hydro_force_preloop_gpu(void);

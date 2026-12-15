@@ -171,6 +171,9 @@ void AgsForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
         P[i].Vel[k] += accum.sidm_kick[k];
         P[i].dp[k]  += accum.sidm_kick[k] * P[i].Mass;
     }
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_particle(i);
+#endif
     /* MIN-merge against the AGSForce_calc preamble seed
      * (P[i].dtime_sidm = 10*get_particle_timestep_in_physical(i)). */
     if(accum.dtime_sidm < P[i].dtime_sidm) P[i].dtime_sidm = accum.dtime_sidm;

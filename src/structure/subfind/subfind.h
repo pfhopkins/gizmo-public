@@ -47,13 +47,13 @@ int subfind_contamination_treefind(MyDouble *searchcenter, MyFloat rkern, int ta
 int subfind_contamination_evaluate(int target, int mode, int *nexport, int *nsend_local);
 void subfind_contamination(void);
 int subfind_force_treeevaluate_potential(int target);
-void subfind_density(int j);
+void subfind_density(int target_type, int supply_mask = -1);
 void Subfind_DensityOtherProps_Loop(void);
 int Subfind_RvirMvir_evaluate(int target, int mode, int *nexport, int *nsend_local);
 double subfind_ovderdens_treefind(Vec3<double>& searchcenter, MyFloat rkern, int target, int *startnode, int mode, int *nexport, int *nsend_local);
 void subfind_save_densities(int num);
 void subfind_save_local_densities(int num);
-void subfind_setup_smoothinglengths(int j);
+void subfind_setup_smoothinglengths(int type_mask);
 int subfind_density_evaluate(int target, int mode, int *nexport, int *nsend_local, int tp);
 int subfind_ngb_treefind_linkpairs(MyDouble *searchcenter, double rkern, int target, int *startnode, int mode,
                                  double *hmax, int *nexport, int *nsend_local);
@@ -89,7 +89,7 @@ size_t subfind_loctree_treeallocate(int maxnodes, int maxpart);
 void subfind_loctree_treefree(void);
 int subfind_loctree_is_allocated(void);   /* nonzero while the local halo-finder tree is standing */
 void subfind_find_nearesttwo(void);
-void subfind_density_modern(int j_in);
+void subfind_density_modern(int target_type, int supply_mask);
 void subfind_find_linkngb_modern(void);
 void subfind_find_nearesttwo_modern(void);
 int subfind_nearesttwo_evaluate(int target, int mode, int *nexport, int *nsend_local);

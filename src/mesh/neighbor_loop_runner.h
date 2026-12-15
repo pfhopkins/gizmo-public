@@ -62,6 +62,9 @@
  *   NeighborData is DEVICE-CALLABLE (and host-callable in Mode B):
  *     KOKKOS_INLINE_FUNCTION
  *     load_neighbor(ctx, j, id, active) -> NeighborData
+ *       Optional cache_mode_b_neighbor = true declares that load_neighbor is
+ *       side-effect-free, depends only on ctx and j, and that its loaded fields
+ *       remain stable throughout host pair evaluation (including self-pairs).
  *     Receives a DeviceContext containing UVM-resident pointers (P, CellP,
  *     plus spec-specific extension if Spec::DeviceContext extends the
  *     base). Same function called from device (Mode A) and host (Mode B,

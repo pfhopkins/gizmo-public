@@ -76,6 +76,12 @@ void *gravity_primary_loop(void *p);
 int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_out, void *workspace,
                        int *exportflag, int *exportnodecount, int *exportindex);
 size_t force_treewalk_workspace_bytes_per_thread(int cap);
+/* FIRE long-range opacity can depend on tree-derived columns or cell grain state. */
+#if defined(RT_USE_GRAVTREE) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && \
+    !(defined(GALSF_FB_FIRE_RT_LONGRANGE) && (defined(RT_USE_TREECOL_FOR_NH) || defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)))
+#define GRAVTREE_STELLAR_SOURCE_CACHE
+void force_treewalk_begin_stellar_source_cache(void);
+#endif
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex);
 void force_drift_node(int no, integertime time1);
 

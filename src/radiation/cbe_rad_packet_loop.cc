@@ -279,6 +279,9 @@ void cbe_rad_packet_material_update_and_return(void)
         clear_packet_return(gas);
     }
 #if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_indices(touched + 1, touched[0]);
+#endif
     if(touched[0]>0) gravity_note_motion_bound(touched+1,touched[0]);
 #endif
     gpu_particles_arena_invalidate();

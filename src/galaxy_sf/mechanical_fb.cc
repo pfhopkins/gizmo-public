@@ -168,7 +168,6 @@ void verify_and_assign_local_mechfb_integrals(void)
             int k;
             const Vec3<MyDouble> vel_before_deposit = P[j].Vel;
             double m0=P[j].Mass, dm=LocalGasMechFBInfoTemp[j].m_injected; P[j].Mass += dm; /* update mass */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
-            host_walk_shadow_update_particle(j);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             m0=CellP[j].MassTrue; CellP[j].MassTrue += dm; /* update conserved mass */
 #endif
@@ -225,6 +224,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                     P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]*All.cf_atime; /* update velocities, and the momentum the tree nodes carry, in code units */
                 }
             }
+            host_walk_shadow_update_particle(j);
 #if defined(COSMIC_RAY_FLUID)
             /* Apply CR deltas accumulated by the batched GPU kernel. On CPU-only
              * builds, the existing inject_cosmic_rays in the pair loop writes

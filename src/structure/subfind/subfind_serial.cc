@@ -405,6 +405,11 @@ int subfind_process_group_serial(int gr, int Offs)
 
 int subfind_unbind(struct unbind_data *ud, int len, int *len_non_gas)
 {
+  if(len <= 0)
+    {
+      *len_non_gas = 0;
+      return 0;
+    }
   double *bnd_energy, energy_limit, weakly_bound_limit = 0;
   int i, j, p, minindex, unbound, phaseflag;
   Vec3<double> s, v, pos;
@@ -828,7 +833,7 @@ void subfind_col_determine_sub_halo_properties(struct unbind_data *d, int num, d
   double disp;
   double locdisp;
   double boxsize, ddxx;
-  sort_r2list *loc_rr_list;
+  sort_r2list *loc_rr_list = nullptr;
   int minindex, mincpu;
   double mass, mass_tab_loc[6], maxrad, massloc, *masslist;
   MyFloat minpot, *potlist;

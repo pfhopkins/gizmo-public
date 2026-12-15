@@ -987,6 +987,9 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
         if(norm>0) {norm=sqrt(norm);} else {dir = {0,0,1}; norm=1;}
         dir /= norm;
         {auto dv_kick = v * All.cf_atime * dir; P[i].Vel += dv_kick; P[i].dp += dv_kick * P[i].Mass;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_particle(i);
+#endif
         for(j = 0; j < 3; j++)
         {
             CellP[i].VelPred[j] += v * All.cf_atime * dir[j];

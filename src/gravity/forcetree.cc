@@ -2933,6 +2933,25 @@ struct grav_walk_member_t {
     grav_sink_prox_accum_t sink_prox;
 #endif
 };
+#ifdef GRAVTREE_STELLAR_SOURCE_CACHE
+namespace {
+constexpr unsigned stellar_source_cache_size = 2048;
+struct StellarSourceCacheEntry {
+    uint64_t epoch;
+    int leaf;
+    gravtree_source_inputs_t payload;
+};
+thread_local StellarSourceCacheEntry stellar_source_cache[stellar_source_cache_size]{};
+uint64_t stellar_source_cache_epoch = 0;
+}
+
+void force_treewalk_begin_stellar_source_cache(void)
+{
+    /* Only the gravity driver advances the epoch, before the host threads run. */
+    ++stellar_source_cache_epoch;
+}
+#endif
+
 #define GRAV_WALK_MEMBER_IN_PLAY (-2)   /* resume_at value of a member taking part in the traversal (-1 is a valid tree index meaning "end of walk") */
 #define GRAV_WALK_MEMBER_NEVER   (-3)   /* resume_at value of a member that never takes part */
 
@@ -3272,13 +3291,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     if((candidate ? __atomic_load_n(&candidate->Ti_current, __ATOMIC_ACQUIRE)
                                   : __atomic_load_n(&P[no].Ti_current, __ATOMIC_ACQUIRE)) != ti_Current) {endrun(90001051);}
                     const HostWalkShadowParticle *leaf = candidate && !(candidate->Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK)
-#ifdef SINK_DYNFRICTION_FROMTREE
-                        && ptype != 5
-#endif
                         ? candidate : nullptr;
                     const int src_type = leaf ? leaf->Type : P[no].Type;
                     Vec3<double> src_pos = leaf ? Vec3<double>{leaf->Pos[0], leaf->Pos[1], leaf->Pos[2]} : P[no].Pos;
-#if defined(HERMITE_INTEGRATION) || defined(COMPUTE_JERK_IN_GRAVTREE)
+#if defined(COMPUTE_JERK_IN_GRAVTREE)
+                    Vec3<double> src_vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : Vec3<double>(P[no].Vel);
+#elif defined(HERMITE_INTEGRATION)
                     Vec3<double> src_vel = P[no].Vel;
 #endif
 #ifdef HERMITE_INTEGRATION
@@ -3320,7 +3338,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef HERMITE_INTEGRATION
                         dv = src_vel - vel;
 #else
-                        dv = P[no].Vel - vel;
+                        const Vec3<double> df_vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : P[no].Vel;
+                        dv = df_vel - vel;
 #endif
                     }
 #endif
@@ -3358,6 +3377,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                         ) {
 #if defined(HERMITE_INTEGRATION) || defined(COMPUTE_JERK_IN_GRAVTREE)
                             prox_src.motion.vel = src_vel;
+#elif defined(SINK_DYNFRICTION_FROMTREE)
+                            prox_src.motion.vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : P[no].Vel;
 #else
                             prox_src.motion.vel = P[no].Vel;
 #endif
@@ -3382,9 +3403,30 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #else
                         need_source_payload = valid_gas_particle_for_rt;
 #endif
-                        const struct gravtree_source_inputs_t &source_payload = payloads[irec];
                         const bool leaf_may_have_rt = !leaf || ((leaf->Flags & HOST_WALK_SHADOW_FLAG_RT_SOURCE) != 0);
-                        if(leaf_may_have_rt && need_source_payload && (packet_of_one || !payload_loaded[irec])) {gravtree_fill_particle_source_inputs(no, P, CellP, &payloads[irec]); if(!packet_of_one) {payload_loaded[irec] = 1;}}
+                        const gravtree_source_inputs_t *payload = &payloads[irec];
+                        if(leaf_may_have_rt && need_source_payload && (packet_of_one || !payload_loaded[irec])) {
+#ifdef GRAVTREE_STELLAR_SOURCE_CACHE
+                            /* The shadow is available only on coherent device-resident storage.
+                             * Type 4 luminosity reads stellar properties and All, which stay fixed
+                             * through this walk. Gas emission can change with the drifted gas state. */
+                            if(leaf && src_type == 4) {
+                                auto& entry = stellar_source_cache[(unsigned)no & (stellar_source_cache_size - 1)];
+                                if(entry.epoch != stellar_source_cache_epoch || entry.leaf != no) {
+                                    gravtree_fill_particle_source_inputs(no, P, CellP, &entry.payload);
+                                    entry.leaf = no;
+                                    entry.epoch = stellar_source_cache_epoch;
+                                }
+                                if(packet_of_one) {payload = &entry.payload;}
+                                else {payloads[irec] = entry.payload;}
+                            } else
+#endif
+                            {
+                                gravtree_fill_particle_source_inputs(no, P, CellP, &payloads[irec]);
+                            }
+                            if(!packet_of_one) {payload_loaded[irec] = 1;}
+                        }
+                        const gravtree_source_inputs_t& source_payload = *payload;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
                         cr_injection = source_payload.cr_inject;
@@ -3745,8 +3787,11 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
                 {
                     if(P[no].Ti_current != ti_Current) {
+                        /* Publishes the refreshed shadow clock with release ordering under the drift lock. */
                         drift_particle(no, ti_Current);
                         gizmo_mark_kernel_radius_dirty_indices(&no, 1);
+                    } else if(leaf_clock && __atomic_load_n(&leaf_clock->Ti_current, __ATOMIC_RELAXED) != ti_Current) {
+                        host_walk_shadow_update_particle(no);
                     }
                 }
             }
