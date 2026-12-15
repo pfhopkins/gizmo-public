@@ -2,7 +2,7 @@
 
 Baseline of the HII_region test family and the source of truth for the test *procedure*
 (see hii_region_procedure.py). Checks that an ionization front forms and that the
-photoionized gas settles at a physical HII-region temperature (~1e4 K). The subcycled
+photoionized gas settles at its reference temperature, with its recombinations in warm gas. The subcycled
 variants live in ../HII_region_subcycle and the ionizing-band-only variant in
 ../HII_region_simple; both import the procedure from here."""
 
@@ -21,8 +21,7 @@ TEST_DIR = Path(__file__).parent
 @pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(),))
 @pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
 def test_HII_region(num_mpi_ranks, num_omp_threads):
-    profiles, _, _ = hii.run_variant(TEST_NAME, TEST_DIR, num_mpi_ranks, num_omp_threads)
-    hii.assert_hii_temperature(profiles)
+    hii.run_variant(TEST_NAME, TEST_DIR, num_mpi_ranks, num_omp_threads)
 
 
 def make_warm_neutral_ics(path, n_H=1.0, n_side=16):

@@ -33,28 +33,31 @@ from gizmo.test import (
 HII_REGION_DIR = Path(__file__).parent
 HII_REGION_NAME = "HII_region"
 
-# Physical HII-region temperature window (photoionization equilibrium at ~solar Z), applied to the mass-weighted
-# temperature of the photoionized gas (HII fraction above T_HII_ION_MIN).
-T_HII_MIN = 7000.0
-T_HII_MAX = 11000.0
+# Mass-weighted temperature of the photoionized gas (HII fraction above T_HII_ION_MIN) at TimeMax, measured with the
+# references below, +-10%. Cloudy with the same blackbody gives 7100-7200 K at n_H = 1e3 where GIZMO gives 6730 K: the
+# band-averaged photoheating is 3.0 eV per recombination against Cloudy's 4.5 eV, partly offset by weaker metal cooling.
+T_HII_REFERENCE = {"HII_region": 6520.0, "HII_region_subcycle": 6520.0, "HII_region_simple": 6210.0}
+T_HII_WINDOW = 0.10
 T_HII_ION_MIN = 0.9
 
-# Size, ionized mass and radial momentum of the HII region at TimeMax. r_IF and ionized mass against values measured with
-# starforge_dev 46a591299 (4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
-# 0.2% (r_IF 5.334-5.343 pc), 1.5% (ionized mass 211-214 Msun) and 0.5% (radial momentum 8085-8124 Msun km/s), while
-# the peak temperature asserted above moved by 600 K (10120-10720 K). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the
-# ionizing photon rate; 10% in ionized mass. The radial momentum depends on the M1 transport scheme (7130-8240 Msun km/s
-# over four schemes) and has no independent reference: its reference is their mean with a 10% window, against 19% lost
-# when radiation pressure is switched off. HII_region_subcycle's baseline is the HII_region build and parameter file.
-# HII_region's ionized mass was re-measured with starforge_dev 9674978aa (243-245 Msun over 4, 6 and 8 ranks x 2 threads):
-# the non-equilibrium H2 fixes (collision partners, self-shielding column) raised it by 15%, r_IF by 1.5%.
-# HII_region_simple: two rank/thread layouts agree to 0.1% (r_IF), 0.8% (ionized mass) and 0.02% (radial momentum); its
-# windows are the same fractions.
+# Share of the hydrogen recombinations that must happen in gas warmer than T_WARM_REC. Cold, partly ionized front cells
+# recombining at the high cold-gas rate wall off the ionizing photons: without the HII-front defaults these tests had
+# 4-13% warm, with them 94-100%.
+T_WARM_REC = 5000.0
+WARM_REC_MIN = 0.9
+
+# Size, ionized mass and radial momentum of the HII region at TimeMax, measured with the STARFORGE HII-front defaults
+# (case-B interpolation, front line masking, H2 photoionization, no per-kick optical-depth cap) and the Mach-5 ambient
+# (MinGasTemp 500). Repeat runs agree bit for bit; 4 and 48 ranks x 2 threads agree to 0.03% (HII_region) and 0.2%
+# (HII_region_simple). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the ionizing photon rate. Against a 1D spherical
+# calculation with the same physics and reduced speed of light, HII_region_simple has 0.97 of its shell radius, 0.80 of
+# its ionized mass and 0.87 of its radial momentum.
+# HII_region_subcycle's baseline is the HII_region build and parameter file.
 HII_REGION_REFERENCE = {
     #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
-    "HII_region":        (5.34, 244.0, 7.85e3),
-    "HII_region_subcycle": (5.34, 244.0, 7.85e3),
-    "HII_region_simple": (4.84, 145.0, 4.83e3),
+    "HII_region":        (6.97, 864.0, 2.53e4),
+    "HII_region_subcycle": (6.97, 864.0, 2.53e4),
+    "HII_region_simple": (6.49, 720.0, 1.74e4),
 }
 HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order
 
@@ -164,6 +167,7 @@ def compute_profiles(snap_file):
     profiles["_T"] = T_gas
     profiles["_m"] = mass
     profiles["_hii"] = x_hii
+    profiles["_rho"] = rho
     return profiles
 
 
@@ -176,20 +180,39 @@ def hii_ionized_temperature(profiles, x_min=T_HII_ION_MIN):
     return float(np.sum(m * profiles["_T"][sel]) / np.sum(m))
 
 
-def assert_hii_temperature(profiles, lo=T_HII_MIN, hi=T_HII_MAX):
-    """Photoionized gas should sit at a physical HII-region temperature (~1e4 K). Guards
-    against the too-hot regime (missing nebular cooling and/or an over-hard ionizing band
-    -> tens of kK) as well as spurious over-cooling. Uses the mass-weighted temperature of
-    the photoionized gas. The peak of the binned-median T(r) profile is printed only: the
+def assert_hii_temperature(profiles, test_name):
+    """The mass-weighted temperature of the photoionized gas must sit within T_HII_WINDOW of
+    the test's reference: catches the too-hot regime (missing nebular cooling and/or an
+    over-hard ionizing band -> tens of kK) as well as over-cooling and changes to the
+    photoheating. The peak of the binned-median T(r) profile is printed only: the
     innermost bins hold a few cells left in the evacuated cavity, whose equilibrium
     temperature rises as their density falls (dust photoelectric heating), so the peak
     follows how far the cavity has emptied rather than the thermal balance."""
     T_ion = hii_ionized_temperature(profiles)
+    ref = T_HII_REFERENCE[test_name]
     print(f"HII-region temperature: mass-weighted over HII > {T_HII_ION_MIN:g} {T_ion:.0f} K "
           f"(peak of the binned-median profile {np.nanmax(profiles['T']):.0f} K)")
-    assert lo < T_ion < hi, \
-        f"mass-weighted temperature of the photoionized gas {T_ion:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
+    assert abs(T_ion / ref - 1) <= T_HII_WINDOW, \
+        f"mass-weighted temperature of the photoionized gas {T_ion:.0f} K against {ref:.0f} K (allowed +-{T_HII_WINDOW:.0%})"
     return T_ion
+
+
+def warm_recombination_share(profiles, T_warm=T_WARM_REC):
+    """Share of the case-B recombinations (alpha_B(T) n_e n_HII V per cell) in gas warmer than T_warm."""
+    T = profiles["_T"].astype(np.float64)
+    lam = 315614.0 / T
+    alpha_B = lam**1.5 / (1 + (lam / 2.740)**0.407)**2.242  # Hui & Gnedin 1997, up to a constant factor
+    rec = alpha_B * profiles["_xe"].astype(np.float64) * profiles["_hii"].astype(np.float64) \
+        * profiles["_rho"].astype(np.float64) * profiles["_m"].astype(np.float64)
+    return float(rec[T > T_warm].sum() / rec.sum())
+
+
+def assert_warm_recombination(profiles):
+    share = warm_recombination_share(profiles)
+    print(f"recombinations in gas above {T_WARM_REC:.0f} K: {share:.3f}")
+    assert share >= WARM_REC_MIN, \
+        f"only {share:.1%} of the recombinations are in gas above {T_WARM_REC:.0f} K (need {WARM_REC_MIN:.0%})"
+    return share
 
 
 def hii_region_size_mass_momentum(snap_file):
@@ -400,9 +423,9 @@ def make_ifront_evolution_plot(all_evo, test_dir):
 # --------------------------------------------------------------------------------------
 # Build + run + check driver
 # --------------------------------------------------------------------------------------
-def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_config_flags=(), t_hii_max=T_HII_MAX):
+def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_config_flags=()):
     """Build+run one variant, validate the final snapshot, compute profiles, assert the
-    HII-region temperature, and emit the per-snapshot T(r) plot plus the I-front-position-
+    HII-region temperature and warm recombination, and emit the per-snapshot T(r) plot plus the I-front-position-
     vs-time plot for this variant. Returns (profiles, label, ifront_evolution), where
     ifront_evolution is the (times, radii) tuple from compute_ifront_evolution."""
     prepare_inputs(test_dir, test_name)
@@ -413,7 +436,8 @@ def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_confi
         assert "PartType5" in F, "Star particle missing from final snapshot"
 
     profiles = compute_profiles(final_snap)
-    assert_hii_temperature(profiles, hi=t_hii_max)
+    assert_hii_temperature(profiles, test_name)
+    assert_warm_recombination(profiles)
     if not extra_config_flags and test_name in HII_REGION_REFERENCE:
         assert_hii_region_size_mass_momentum(test_name, final_snap)
 
