@@ -23,14 +23,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (1.0)        	         /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  2 // minimum number of neighbors for this kernel and dimension
+#define  KERNEL_NDEF  4 // default recommended number of neighbors for this kernel and dimension
 #define  KERNEL_NMAX  8 // maximum number of neighbors for this kernel and dimension
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (3.0/M_PI)	         /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  12
+#define  KERNEL_NDEF  16
 #define  KERNEL_NMAX  24
 #else
 #define  KERNEL_NORM  (3.0/M_PI)                  /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  30
+#define  KERNEL_NDEF  32
 #define  KERNEL_NMAX  64
 #endif
 #endif
@@ -42,14 +45,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (3.0/2.0)        	         /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  2 // minimum number of neighbors for this kernel and dimension
+#define  KERNEL_NDEF  4 // default recommended number of neighbors for this kernel and dimension
 #define  KERNEL_NMAX  8 // maximum number of neighbors for this kernel and dimension
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (6.0/M_PI)	         /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  12
+#define  KERNEL_NDEF  16
 #define  KERNEL_NMAX  24
 #else
 #define  KERNEL_NORM  (15.0/(2.0*M_PI))                  /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  30
+#define  KERNEL_NDEF  32
 #define  KERNEL_NMAX  64
 #endif
 #endif
@@ -60,14 +66,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (4.0/3.0)        	         /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  2 // minimum number of neighbors for this kernel and dimension
+#define  KERNEL_NDEF  4 // default recommended number of neighbors for this kernel and dimension
 #define  KERNEL_NMAX  8 // maximum number of neighbors for this kernel and dimension
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (40.0/(7.0*M_PI))	         /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  12
+#define  KERNEL_NDEF  16
 #define  KERNEL_NMAX  24
 #else
 #define  KERNEL_NORM  (8.0/M_PI)                  /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  30
+#define  KERNEL_NDEF  32
 #define  KERNEL_NMAX  64
 #endif
 #endif
@@ -78,14 +87,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (3125.0/768.0)       	    /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  3
+#define  KERNEL_NDEF  5
 #define  KERNEL_NMAX  8
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (46875.0/(2398.0*M_PI))	    /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  16
+#define  KERNEL_NDEF  20
 #define  KERNEL_NMAX  32
 #else
 #define  KERNEL_NORM  (15625.0/(512.0*M_PI))	    /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  40
+#define  KERNEL_NDEF  50
 #define  KERNEL_NMAX  125
 #endif
 #endif
@@ -96,14 +108,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (243.0/40.0)        	    /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  4
+#define  KERNEL_NDEF  6
 #define  KERNEL_NMAX  12
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (15309.0/(478.0*M_PI))	    /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  20
+#define  KERNEL_NDEF  28
 #define  KERNEL_NMAX  50
 #else
 #define  KERNEL_NORM  (2187.0/(40.0*M_PI))	    /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  60
+#define  KERNEL_NDEF  64
 #define  KERNEL_NMAX  180
 #endif
 #endif
@@ -114,14 +129,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (5.0/4.0)       	    /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  3
+#define  KERNEL_NDEF  5
 #define  KERNEL_NMAX  8
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (7.0/M_PI)	    /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  16
+#define  KERNEL_NDEF  20
 #define  KERNEL_NMAX  32
 #else
 #define  KERNEL_NORM  (21.0/(2.0*M_PI))	    /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  40
+#define  KERNEL_NDEF  64
 #define  KERNEL_NMAX  125
 #endif
 #endif
@@ -132,14 +150,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (3.0/2.0)        	    /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  4
+#define  KERNEL_NDEF  6
 #define  KERNEL_NMAX  12
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (9.0/M_PI)	    /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  20
+#define  KERNEL_NDEF  28
 #define  KERNEL_NMAX  50
 #else
 #define  KERNEL_NORM  (495.0/(32.0*M_PI))	    /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  60
+#define  KERNEL_NDEF  100
 #define  KERNEL_NMAX  180
 #endif
 #endif
@@ -153,14 +174,17 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (3.0/(2.0 + KERNEL_U0)) /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  2 // minimum number of neighbors for this kernel and dimension
+#define  KERNEL_NDEF  4 // default recommended number of neighbors for this kernel and dimension
 #define  KERNEL_NMAX  8 // maximum number of neighbors for this kernel and dimension
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (6.0/(M_PI*(1 + KERNEL_U0 + KERNEL_U0*KERNEL_U0))) /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  12
+#define  KERNEL_NDEF  16
 #define  KERNEL_NMAX  24
 #else
 #define  KERNEL_NORM  (15.0/(2.0*M_PI*(1+KERNEL_U0)*(1+KERNEL_U0*KERNEL_U0))) /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  30
+#define  KERNEL_NDEF  32
 #define  KERNEL_NMAX  64
 #endif
 #endif
@@ -171,16 +195,23 @@
 #if (NUMDIMS==1)
 #define  KERNEL_NORM  (55./32.)                /*!< For 1D-normalized kernel */
 #define  KERNEL_NMIN  12
+#define  KERNEL_NDEF  18
 #define  KERNEL_NMAX  50
 #elif (NUMDIMS==2)
 #define  KERNEL_NORM  (78./(7.*M_PI))        /*!< For 2D-normalized kernel */
 #define  KERNEL_NMIN  50
+#define  KERNEL_NDEF  72
 #define  KERNEL_NMAX  150
 #else
 #define  KERNEL_NORM  (1365./(64.*M_PI))        /*!< For 3D-normalized kernel */
 #define  KERNEL_NMIN  180
+#define  KERNEL_NDEF  200
 #define  KERNEL_NMAX  600
 #endif
+#endif
+
+#if !defined(KERNEL_NDEF)
+#error "Invalid KERNEL_FUNCTION (must be 1..9)"
 #endif
 
 
