@@ -155,9 +155,8 @@ static int drift_batch_status_(void)
     return (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
 }
 
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && \
-    (defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID) || defined(GENERAL_RELATIVITY) || \
-     defined(EOS_ELASTIC) || defined(MHD_NON_IDEAL_EVOLVED_FLUX))
+#if defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID) || defined(GENERAL_RELATIVITY) || \
+    defined(EOS_ELASTIC) || defined(MHD_NON_IDEAL_EVOLVED_FLUX)
 #define GIZMO_DRIFT_USE_HBM_SLABS 1
 #else
 #define GIZMO_DRIFT_USE_HBM_SLABS 0
@@ -374,7 +373,6 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(out_n_drifted) {*out_n_drifted = 0;}
     if(n_idx <= 0) {return drift_batch_status_();}
 
-#if !GIZMO_DRIFT_USE_HBM_SLABS
     /* Fast GPU stable compaction + in-place drift path for device-resident particle storage:
      * eliminates host reads of P[i].Ti_current (which would cross Infinity Fabric / trigger
      * XNACK faults on discrete HIP) while preserving exact input order for out_drifted and
@@ -503,7 +501,6 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         }
         gpu_drift_trim_oversized_scratch_();
     }
-#endif
 
     /* Compact to the particles that are not already at time1. The drift body returns
        immediately for the rest, so staging them would be copying a whole struct each
@@ -596,7 +593,8 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                                   GIZMO_KOKKOS_SHARED_SPACE>::accessible)
     {
 #if GIZMO_DRIFT_USE_HBM_SLABS
-        if(drift_particles_hbm_slabs_(needs_drift.data(), n_need, time1, tables, eos_tables)) {
+        if(gizmo_particle_storage_is_host_resident() &&
+           drift_particles_hbm_slabs_(needs_drift.data(), n_need, time1, tables, eos_tables)) {
             return drift_batch_status_();
         }
 #endif

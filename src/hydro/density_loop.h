@@ -1323,7 +1323,7 @@ struct DensitySpec {
     }
 
     KOKKOS_INLINE_FUNCTION
-    static NeighborData neighbor_from_mode_b_cache(int j, const ModeBCacheEntry& gm)
+    static NeighborData load_neighbor_cached(const DeviceContext&, int j, const ModeBCacheEntry& gm)
     {
         NeighborData n{};
         n.gas_mirror = &gm;
@@ -1342,7 +1342,7 @@ struct DensitySpec {
         NeighborData n{};
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
         if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
-            return neighbor_from_mode_b_cache(j, ctx.gas_mirror[j]);
+            return load_neighbor_cached(ctx, j, ctx.gas_mirror[j]);
         }
 #endif
         n.neighbor_particle = &ctx.P[j];

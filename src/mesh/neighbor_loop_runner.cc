@@ -280,7 +280,6 @@ static inline int nlr_mode_d_min_actives_per_rank(void) {const int one_batch = g
  * 1.09 at 1e5-2e5 actives on the busiest rank (1.08 on the slowest rank), 1.4 at 2e5-3e5, 2.2-2.7 above; and on a FIRE
  * run at 128 GPUs every call Mode D lost had 4k-42k on its busiest rank.  Ties go to the device. */
 static constexpr int MODE_D_DEFAULT_RANK_BOUND = 100000;
-static int nlr_mode_d_rank_bound(void);
 
 /* Built-in Mode-B thresholds by search mode, used where neither the parameterfile
  * nor the Spec sets one.
@@ -309,29 +308,33 @@ void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *thre
 void gizmo_nlr_report_dispatch_thresholds(void)
 {
     if(ThisTask != 0) return;
-    int oneway_sum, oneway_max, symm_sum, symm_max, d_sum, d_max;
+    int oneway_sum, oneway_max, symm_sum, symm_max, d_sum;
     nlr_default_modeb_thresholds(MODE_B_SEARCH_ONEWAY, &oneway_sum, &oneway_max);
     nlr_default_modeb_thresholds(MODE_B_SEARCH_SYMMETRIC, &symm_sum, &symm_max);
     oneway_sum = gizmo_nlr_modeb_threshold_sum_for(nullptr, oneway_sum);
     oneway_max = gizmo_nlr_modeb_threshold_max_for(nullptr, oneway_max);
     symm_sum = gizmo_nlr_modeb_threshold_sum_for(nullptr, symm_sum);
     symm_max = gizmo_nlr_modeb_threshold_max_for(nullptr, symm_max);
-    gizmo_nlr_moded_thresholds(&d_sum, &d_max);
-    const int d_rank_bound = nlr_mode_d_rank_bound();
-    printf("Neighbor loops: Mode B at or below summed/per-rank-max active %d/%d (one-way), %d/%d (symmetric); "
-           "eligible one-way loops use Mode D at or above %d summed with at least %d on the busiest rank, when routed and "
-           "after every iteration (below that Mode B when it is on, else the usual path), Mode A otherwise\n",
-           oneway_sum, oneway_max, symm_sum, symm_max, d_sum, d_rank_bound);
+    gizmo_nlr_moded_thresholds(&d_sum, nullptr);
+    const int rank0_d_rank_bound = nlr_mode_d_rank_bound();
+    printf("Neighbor loops: Mode B at or below summed/per-rank-max active %d/%d (one-way), %d/%d (symmetric). "
+           "Eligible one-way loops use Mode D with at least %d summed and the agreed minimum on the busiest rank "
+           "(%d on rank 0 at startup, dispatch takes the highest bound across ranks). Mode D iterations switch to "
+           "Mode B below that minimum when Mode B is enabled\n",
+           oneway_sum, oneway_max, symm_sum, symm_max, d_sum, rank0_d_rank_bound);
 }
 
 void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max)
 {
     const int p_sum = nlr_host_all_ptr()->NeighborLoopModeDThresholdSum;
     const int p_max = nlr_host_all_ptr()->NeighborLoopModeDThresholdMax;
-    /* Unset (-1): 0 summed, and MODE_D_DEFAULT_RANK_BOUND on the busiest rank.  Either output may be null when only the
-     * other is wanted. */
+    /* Unset (-1): 0 summed and a rank-local bound based on particle placement.
+     * Either output may be null when only the other is wanted. */
     if(threshold_sum) {*threshold_sum = (p_sum == -1) ? 0 : p_sum;}
-    if(threshold_max) {*threshold_max = (p_max == -1) ? ((gizmo_particle_storage_is_device_resident() && NTask <= 8) ? 8192 : MODE_D_DEFAULT_RANK_BOUND) : p_max;}
+    if(threshold_max) {
+        const int hbm_rank_bound = (NTask <= 8) ? 8192 : 49152;
+        *threshold_max = (p_max == -1) ? (gizmo_particle_storage_is_device_resident() ? hbm_rank_bound : MODE_D_DEFAULT_RANK_BOUND) : p_max;
+    }
 }
 
 
@@ -955,7 +958,7 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
     } catch(...) {return false;}
 }
 
-#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 namespace {
 struct ModeBNeighborIndexCache {
     struct HashSlot {
@@ -1086,15 +1089,41 @@ struct ModeBNeighborEntries {
 
 template<typename Entry>
 ModeBNeighborEntries<Entry> mode_b_neighbor_entries;
+
+template<typename Spec>
+void release_mode_b_neighbor_entries()
+{
+    if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
+        mode_b_neighbor_entries<typename Spec::ModeBCacheEntry> = {};
+    }
+}
+
+template<typename Spec>
+int nlr_trim_mode_b_cache_for()
+{
+    if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
+        auto& entries = mode_b_neighbor_entries<typename Spec::ModeBCacheEntry>;
+        if(!entries.device_in_use && entries.indices.extent(0) > 0) {
+            Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
+            entries.indices = {};
+            return 1;
+        }
+    }
+    return 0;
+}
 }  // namespace
 #endif
 
 void nlr_mode_b_neighbor_cache_release(void)
 {
-#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     mode_b_neighbor_indices = {};
-#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
-    mode_b_neighbor_entries<DensitySpec::ModeBCacheEntry> = {};
+    release_mode_b_neighbor_entries<DensitySpec>();
+#ifdef SINK_PARTICLES
+    release_mode_b_neighbor_entries<SinkEnv1Spec>();
+#if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
+    release_mode_b_neighbor_entries<SinkEnv2Spec>();
+#endif
 #endif
 #endif
 }
@@ -1268,10 +1297,12 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
         }
     };
 
-#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    /* Cached inputs must be invariant during evaluation. A Spec that writes a
+     * separate field (sink_env1's formation veto) still writes through live ctx.P. */
     constexpr bool cache_eligible = NlrHasModeBCacheEntry<Spec>::value &&
         Spec::write_pattern == WritePattern::ActiveReduceOnly &&
-        !Spec::uses_ghost_writeback && !nlr_spec_writes_neighbour_motion_v<Spec> &&
+        !nlr_spec_writes_neighbour_motion_v<Spec> &&
         !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
     if constexpr (cache_eligible) {
         /* The shared cache must stay outside OpenMP regions, including serialized ones. */
@@ -1302,7 +1333,7 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
             if(packed) {
                 evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
                     const int slot = cache.pair_slots[cache.row_offsets[aa] + k];
-                    return slot >= 0 ? Spec::neighbor_from_mode_b_cache(j, packed[slot]) : load_neighbor(aa, k, j, active);
+                    return slot >= 0 ? Spec::load_neighbor_cached(ctx, j, packed[slot]) : load_neighbor(aa, k, j, active);
                 });
                 return;
             }
@@ -3763,15 +3794,14 @@ static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 {
     int trimmed = 0;
-#if defined(KOKKOS_ENABLE_CUDA) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && defined(GIZMO_DENSITY_MODE_D_HBM_MIRROR)
-    {
-        auto& entries = mode_b_neighbor_entries<DensitySpec::ModeBCacheEntry>;
-        if(!entries.device_in_use && entries.indices.extent(0) > 0) {
-            Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
-            entries.indices = {};
-            trimmed = 1;
-        }
-    }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    trimmed |= nlr_trim_mode_b_cache_for<DensitySpec>();
+#ifdef SINK_PARTICLES
+    trimmed |= nlr_trim_mode_b_cache_for<SinkEnv1Spec>();
+#if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
+    trimmed |= nlr_trim_mode_b_cache_for<SinkEnv2Spec>();
+#endif
+#endif
 #endif
     if(g_nlr_hbm_mirror_in_use > 0) {return trimmed;}
     if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return trimmed;}
@@ -4983,24 +5013,22 @@ static MPI_Op nlr_count_triple_op(void)
     return op;
 }
 
-/* Whether a Mode D call's busiest rank still holds enough actives for Mode D: nlr_mode_d_min_actives_per_rank, or the
- * parameter file's per-rank bound (NeighborLoopModeDThresholdMax) when that is larger.  Asked when a call is routed,
- * and again after every iteration of an iterative Mode D call, whose converged actives drop out: a remainder below it
- * finishes on Mode B.  Collective input (a maximum over the ranks), so every rank answers alike. */
-static int nlr_mode_d_rank_bound(void)
+/* The local placement-dependent bound, raised to at least one device batch.
+ * Dispatch reduces it with MPI_MAX alongside the busiest rank's active count. */
+int nlr_mode_d_rank_bound(void)
 {
     int threshold_max = 0;
     gizmo_nlr_moded_thresholds(nullptr, &threshold_max);
     const int one_batch = nlr_mode_d_min_actives_per_rank();
     return (threshold_max > one_batch) ? threshold_max : one_batch;
 }
-static bool nlr_mode_d_feeds_device(int max_active)
+static bool nlr_mode_d_feeds_device(int max_active, int agreed_d_rank_bound)
 {
-    return max_active >= nlr_mode_d_rank_bound();
+    return max_active >= agreed_d_rank_bound;
 }
 
 template <typename Spec>
-NlrMode nlr_select_mode(long long sum_active, int max_active)
+NlrMode nlr_select_mode(long long sum_active, int max_active, int agreed_d_rank_bound)
 {
     int default_sum, default_max;
     nlr_default_modeb_thresholds(Spec::search_mode, &default_sum, &default_max);
@@ -5008,10 +5036,10 @@ NlrMode nlr_select_mode(long long sum_active, int max_active)
         return NlrMode::B;
     }
     if constexpr (nlr_spec_mode_d_eligible_v<Spec>) {
-        int TDS = 0;   /* the per-rank bound is nlr_mode_d_feeds_device's */
+        int TDS = 0;
         gizmo_nlr_moded_thresholds(&TDS, nullptr);
         if(sum_active > 0 && sum_active >= TDS) {
-            if(nlr_mode_d_feeds_device(max_active)) {return NlrMode::D;}
+            if(nlr_mode_d_feeds_device(max_active, agreed_d_rank_bound)) {return NlrMode::D;}
             /* Busiest rank below Mode D's per-rank bound: Mode B, unless the parameter file has
              * switched Mode B off, in which case the call keeps its usual path. */
             if(nlr_mode_b_switched_on<Spec>()) {return NlrMode::B;}
@@ -6210,7 +6238,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     const bool force_a   = (force_mode == NlrForceMode::A);
     const bool force_b   = (force_mode == NlrForceMode::B);
 
-    /* Threshold dispatch. Allreduce sum + max of args.num_active.
+    /* Threshold dispatch. Allreduce sum + max of args.num_active, with the
+     * rank-local Mode D bound carried in the maximum reduction.
      * Skipped when the caller supplied a dispatch override (cheap path), which
      * is why the global count is not available on every path: it is computed
      * only where something needs it — the threshold decision itself, and the
@@ -6222,13 +6251,15 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     NlrMode selected_mode = force_b ? NlrMode::B : NlrMode::A;
     long long global_num_active = -1;       /* -1 = not computed on this path */
     if(!force_a && !force_b) {
-        const int local_act = args.num_active;
-        const long long local_act_64 = local_act;
-        long long sum_act = 0; int max_act = 0;
+        const long long local_act_64 = args.num_active;
+        const int local_max[2] = {args.num_active, nlr_mode_d_rank_bound()};
+        long long sum_act = 0;
+        int global_max[2];
         MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_act, &max_act, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(local_max, global_max, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int max_act = global_max[0], agreed_d_rank_bound = global_max[1];
         global_num_active = sum_act;
-        selected_mode = nlr_select_mode<Spec>(sum_act, max_act);
+        selected_mode = nlr_select_mode<Spec>(sum_act, max_act, agreed_d_rank_bound);
         select_mode_b = (selected_mode == NlrMode::B);
     } else if(force_b) {
         if(!args.global_active_known_nonempty) {
@@ -10642,6 +10673,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * 64-bit since it can exceed 2^31; -1 = not computed (force-A cheap path).
      * Used for the globally-zero-active no-op below. */
     long long global_active_sum = -1;
+    int agreed_d_rank_bound = 0;   /* set on adaptive dispatch and kept across iterations */
     if (force_mode == NlrForceMode::A) {
         path = DispatchPath::ModeA_GPU_NGL;
     } else if (force_mode == NlrForceMode::B) {
@@ -10652,15 +10684,18 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         path = DispatchPath::ModeB_HostWalker;
     } else {
-        /* Threshold dispatch: Allreduce sum + max of base args.num_active
-         * (= union across subgroups). */
-        const int local_act = args.num_active;
-        const long long local_act_64 = local_act;
-        long long sum_act = 0; int max_act = 0;
+        /* Threshold dispatch: sum + max of the subgroup union's active count,
+         * with the rank-local Mode D bound carried in the maximum reduction. */
+        const long long local_act_64 = args.num_active;
+        const int local_max[2] = {args.num_active, nlr_mode_d_rank_bound()};
+        long long sum_act = 0;
+        int global_max[2];
         MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_act, &max_act, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(local_max, global_max, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int max_act = global_max[0];
+        agreed_d_rank_bound = global_max[1];
         global_active_sum = sum_act;
-        const NlrMode mode = nlr_select_mode<Spec>(sum_act, max_act);
+        const NlrMode mode = nlr_select_mode<Spec>(sum_act, max_act, agreed_d_rank_bound);
         path = (mode == NlrMode::B) ? DispatchPath::ModeB_HostWalker : DispatchPath::ModeA_GPU_NGL;
         /* Answered where its neighbours live, never on ghost copies (stated at
          * the single-pass entry, nlr_spec_needs_live_neighbours). */
@@ -11359,7 +11394,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * iteration.  Mode D's storage is given back here.  Mode D's context already reads the caller's particle arrays
          * (the arena acquire aliases them, and no ghosts were imported), so Mode B continues from the same state through
          * the same context.  With Mode B switched off the call stays on Mode D, as it was routed. */
-        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_feeds_device(busiest_rank_actives) &&
+        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_feeds_device(busiest_rank_actives, agreed_d_rank_bound) &&
             nlr_mode_b_switched_on<Spec>()) {
             if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);}   /* Mode B reads the host's copy */
             if constexpr (nlr_spec_has_mode_d_release_v<Spec>) {Spec::mode_d_release(drv.ctx);}
@@ -11530,7 +11565,7 @@ template void run_neighbor_loop_iterative<AgsDensitySpec>(const neighbor_loop_ar
  * gravity/ags_force_loop.{h,cc}. */
 template void run_neighbor_loop_iterative<AgsForceSpec>(const neighbor_loop_args_iterative&);
 /* The CBE corridor decides A/B for CBEGrad + AGSForce together, as AGSForce would. */
-template NlrMode nlr_select_mode<AgsForceSpec>(long long, int);
+template NlrMode nlr_select_mode<AgsForceSpec>(long long, int, int);
 template void nlr_import_union_ghosts<AgsForceSpec>(unsigned int, const std::vector<int>&,
                                                      const std::vector<double>&, double);
 #endif

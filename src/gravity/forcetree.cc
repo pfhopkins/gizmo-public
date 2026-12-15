@@ -20,6 +20,7 @@
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
 #include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
+#include "../mesh/ghost_writeback.h"  /* ghost_get_num_local */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
@@ -520,8 +521,9 @@ static int force_exchange_pseudodata_preflight_local(int total_leaves);
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
+    const bool preserve_shadow = (building_gravity_tree != 0 && mp == NULL && npart == NumPart);
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
-    mode_b_host_tree_invalidate();   /* invalidate host-DRAM Mode-B mirror before rebuilding canonical tree */
+    mode_b_host_tree_invalidate(!preserve_shadow);   /* the canonical node topology is about to change */
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -907,7 +909,11 @@ let_build_attempt:
         if(!not_whole_tree_any && pseudo_ok) {
             mode_b_host_tree_build();
         }
-        host_walk_shadow_invalidate();
+        if(preserve_shadow && !not_whole_tree_any && pseudo_ok) {
+            host_walk_shadow_validate_count(ghost_get_num_local());
+        } else {
+            host_walk_shadow_invalidate();
+        }
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(building_gravity_tree && !not_whole_tree_any)

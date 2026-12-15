@@ -71,6 +71,11 @@ static_assert(sizeof(HostWalkShadowParticle) <= 96
               , "Host walk shadow must remain compact");
 
 const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out);
+/* Scatter can leave Mass/Vel stale until writeback. Geometry and the drift clock stay current. */
+const HostWalkShadowParticle *host_walk_shadow_geometry_ptr(int *n_out);
+/* Compacts and sorts the caller's scratch list of move destinations. */
+void host_walk_shadow_update_after_rearrange(int *touched, int n_touched, int new_n_local);
+void host_walk_shadow_validate_count(int expected_n_local);
 HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out);
 int host_walk_shadow_is_populated(void);
 void host_walk_shadow_rebuild_all(void);

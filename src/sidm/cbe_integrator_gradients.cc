@@ -335,14 +335,16 @@ void cbe_corridor_begin(void)
     int local_n = 0;
     for(const std::vector<int> &rows : c.part.actives) {local_n += (int)rows.size();}
     const long long local_n_64 = local_n;
-    long long sum_n = local_n; int max_n = local_n;   /* the sum over ranks can exceed 2^31 */
+    const int local_max[2] = {local_n, nlr_mode_d_rank_bound()};
+    long long sum_n = local_n;   /* the sum over ranks can exceed 2^31 */
+    int global_max[2] = {local_max[0], local_max[1]};
     if(NTask > 1) {
         MPI_Allreduce(&local_n_64, &sum_n, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_n, &max_n, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(local_max, global_max, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     }
     /* If this selector ever returns Mode D, that answer needs no list and no
      * import, so the corridor stands aside and each loop decides alone. */
-    const NlrMode mode = nlr_select_mode<AgsForceSpec>(sum_n, max_n);
+    const NlrMode mode = nlr_select_mode<AgsForceSpec>(sum_n, global_max[0], global_max[1]);
     if(mode == NlrMode::D) {return;}
     c.mode   = (mode == NlrMode::B) ? NlrForceMode::B : NlrForceMode::A;
     c.serves = true;

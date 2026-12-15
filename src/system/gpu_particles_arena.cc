@@ -713,8 +713,21 @@ static int particle_storage_placement(size_t particle_arena_bytes)
              : PARTICLE_STORAGE_PLACEMENT_HOST;
 #else
 #if defined(KOKKOS_ENABLE_CUDA)
-    (void) particle_arena_bytes;
-    return cuda_managed_memory_is_host_coherent() ? PARTICLE_STORAGE_PLACEMENT_NONE : PARTICLE_STORAGE_PLACEMENT_DEVICE;
+    if(!cuda_managed_memory_is_host_coherent()) {return PARTICLE_STORAGE_PLACEMENT_DEVICE;}
+    /* Mirror the HIP capacity-share rule: deterministic across P and CellP (no split placement
+     * during resizes) while leaving 55% of each rank's HBM share for tree, solver, and overlap. */
+    if(GizmoRanksPerGpu > 0) {
+        size_t free_b = 0, total_b = 0;
+        if(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+            const size_t share_b = total_b / (size_t)GizmoRanksPerGpu;
+            if(particle_arena_bytes <= (size_t)(0.45 * (double)share_b)) {
+                return PARTICLE_STORAGE_PLACEMENT_DEVICE;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return PARTICLE_STORAGE_PLACEMENT_NONE;
 #elif defined(KOKKOS_ENABLE_HIP)
     if(hip_memory_is_host_coherent_apu()) {return PARTICLE_STORAGE_PLACEMENT_NONE;}
     if(GizmoRanksPerGpu > 0) {
@@ -2310,7 +2323,7 @@ extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int coun
 
 extern "C" void gpu_particles_arena_prefetch_after_rearrange(int device_only_append)
 {
-#if defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     /* The device touched the swapped records and scanned for dead slots.
        Let later consumers migrate individual pages after a device-only append. */
     if(device_only_append && gizmo_particle_storage_is_device_resident()) {return;}

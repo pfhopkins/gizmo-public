@@ -240,7 +240,7 @@ MPICHLIB = #
 OPT     += -DHDF5_DISABLE_VERSION_CHECK
 ## Grace-Hopper NVLink-C2C ATS + device tree defaults (matching Horizon_GPU): on Vista GH200
 ## (single matched test/fire PMGRID=64 1N 2x36 A/B, 540 sync-points, plus PMGRID=512 smoke),
-## these four defaults together cut evolving step wall by 3.44x (48.09 -> 13.98 s) and total
+## the original placement and execution defaults together cut evolving step wall by 3.44x (48.09 -> 13.98 s) and total
 ## cpu.txt wall by 2.52x (59.68 -> 23.71 s) vs UVM defaults; a Config setting any token overrides it.
 ifeq (,$(findstring GPU_COOLING_IN_PLACE_BATCH_CELLS,$(CONFIGVARS)))
 OPT     += -DGPU_COOLING_IN_PLACE_BATCH_CELLS=1048576
@@ -256,6 +256,9 @@ OPT     += -DGPU_TREE_PASSES_ON_DEVICE=1
 endif
 ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
 OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
+endif
+ifeq (,$(findstring GPU_TREE_STORAGE_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_STORAGE_PLACEMENT=2
 endif
 endif
 

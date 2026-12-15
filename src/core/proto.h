@@ -802,6 +802,8 @@ void host_walk_shadow_invalidate(void);
 void host_walk_shadow_ensure_built(void);
 void host_walk_shadow_update_particle(int i);
 void host_walk_shadow_update_indices(const int *idx, int n);
+void host_walk_shadow_update_after_rearrange(int *touched, int n_touched, int new_n_local);
+void host_walk_shadow_validate_count(int expected_n_local);
 void host_walk_shadow_release(void);
 void drift_particle(int i, integertime time1);
 /* Drift a list of particles to time1, or the contiguous range [0, n_idx) when idx is

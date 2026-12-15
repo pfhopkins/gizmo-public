@@ -21,6 +21,7 @@
 #include <exception>
 #include <new>
 #include <string>
+#include <type_traits>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -54,13 +55,9 @@
  * tuning on NVIDIA, this is a fair thing to measure and change; it is not a setting anyone has
  * proven right there.
  *
- * When GxTreeResetRange runs on the host (GPU_TREE_PASSES_ON_DEVICE=0), the mid-function
- * host/device handoff fences are required: device work ahead of these passes has to land
- * before the host touches the same managed pages, and the host's writes have to be visible
- * to the device passes that follow. When GPU_TREE_PASSES_ON_DEVICE=1, those mid-function
- * initialization fences (around topo_father_init_parts and before node_reset_ephemeral) are
- * elided because both passes stay on the same in-order device stream; each finalize entry
- * point still fences before returning to host callers (such as father_mirror_ensure_).
+ * Fence the handoff only when the reset policy runs on the host and the other
+ * passes use a device. Device passes on the same stream are ordered, and each
+ * finalize entry point still fences before returning to host callers.
  *
  * GPU_TREE_PASSES_ON_DEVICE=1 (a machine choice, set in a SYSTYPE block) runs both on the default
  * execution space instead: where the node pages live on the device (GPU_TREE_NODE_ARRAYS_PLACEMENT=2), a
@@ -71,6 +68,12 @@ using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
 #else
 using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
 #endif
+static constexpr bool topo_reset_needs_handoff()
+{
+    return !gizmo_gpu_default_space_is_host() &&
+           !std::is_same_v<GxTreeResetRange::execution_space, Kokkos::DefaultExecutionSpace>;
+}
+
 #include "gpu_topology_finalize.h"
 #include "forcetree.h"
 
@@ -147,16 +150,14 @@ extern "C" int gpu_topology_finalize_father(int n)
             father_soa[k]   = -1;
             bitflags_soa[k] = 0u;
         });
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-        Kokkos::fence(g_lbl_topo_finalize_fence);
-#endif
+        if(topo_reset_needs_handoff()) {Kokkos::fence(g_lbl_topo_finalize_fence);}
         Kokkos::parallel_for(g_lbl_topo_father_init_parts, GxTreeResetRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
             Father_uvm[i] = -1;
         });
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-        Kokkos::fence(g_lbl_topo_finalize_fence);   /* the device passes below must see these writes */
-        if(gizmo_gpu_check_last_error("topo_father_init", n) != 0) {return 1;}
-#endif
+        if(topo_reset_needs_handoff()) {
+            Kokkos::fence(g_lbl_topo_finalize_fence);   /* the device passes below must see these writes */
+            if(gizmo_gpu_check_last_error("topo_father_init", n) != 0) {return 1;}
+        }
 
         /* Main pass: one thread per internal node.  For each occupied child slot,
          * write that child's father back to this node (absolute index = tree_base + k).
@@ -315,9 +316,7 @@ extern "C" int gpu_node_reset_ephemeral(int n)
 
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-        Kokkos::fence(g_lbl_topo_finalize_fence);
-#endif
+        if(topo_reset_needs_handoff()) {Kokkos::fence(g_lbl_topo_finalize_fence);}
         Kokkos::parallel_for(g_lbl_node_reset_ephemeral, GxTreeResetRange(0, n), KOKKOS_LAMBDA(int k) {
             /* k is the SoA index; absolute Nodes[] index is All.TreeNodeIndexBase + k.
              * Nodes_base/Extnodes_base are the unshifted arrays (Nodes ==

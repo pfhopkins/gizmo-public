@@ -89,10 +89,11 @@ struct SinkEnv2DeviceContext : NeighborLoopDeviceContextBase {
  * the .cc TU even though the inline pair body itself is Kokkos-free).
  * ========================================================================== */
 
+template<typename Particle>
 KOKKOS_INLINE_FUNCTION
 static void sink_env2_pair_kernel(const SinkEnv2ActiveState& active,
                                   const NlrCommonScalars& scalars,
-                                   const struct particle_data& neighbor_particle,
+                                   const Particle& neighbor_particle,
                                    struct sink_env_second_gpu_out& accum)
 {
     if(neighbor_particle.Mass <= 0) return;
@@ -171,12 +172,16 @@ struct SinkEnv2Spec {
     using AccumData     = struct sink_env_second_gpu_out;
     using DeviceContext = SinkEnv2DeviceContext;
 
-    /* NeighborData uses const pointers — sink_env2 is read-only on j-side
-     * (mirrors sink_env1; differs from sink_feed which needs non-const for
-     * atomic writes). */
+    struct ModeBCacheEntry {
+        Vec3<MyDouble> Pos, Vel;
+        MyDouble Mass;
+        MyFloat KernelRadius;
+        int Type;
+    };
+
     struct NeighborData {
         const struct particle_data *neighbor_particle;
-        const struct gas_cell_data *neighbor_cell;     /* nullptr unless gas */
+        const ModeBCacheEntry *cached;
     };
 
     /* Per-active aux. host_inputs is a host mirror of the SinkEnv2PerActiveIn
@@ -247,31 +252,45 @@ struct SinkEnv2Spec {
     }
 
     KOKKOS_INLINE_FUNCTION
-    static NeighborData load_neighbor(const DeviceContext& dctx,
-                                       int j,
-                                       const IdentitySidecar& /*id*/,
-                                       const ActiveData& /*active*/)
+    static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
     {
-        NeighborData neighbor;
-        neighbor.neighbor_particle = &dctx.P[j];
-        neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
-        return neighbor;
+        const auto& pj = ctx.P[j];
+        entry = {pj.Pos, pj.Vel, pj.Mass, pj.KernelRadius, pj.Type};
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData load_neighbor_cached(const DeviceContext&, int, const ModeBCacheEntry& entry)
+    {
+        return {nullptr, &entry};
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData load_neighbor(const DeviceContext& ctx, int j, const IdentitySidecar&, const ActiveData&)
+    {
+        return {&ctx.P[j], nullptr};
+    }
+
+    template<typename Particle>
+    KOKKOS_INLINE_FUNCTION
+    static void evaluate_neighbor(const ActiveData& active, const Particle& pj, AccumData& accum, const CallScalars& cs)
+    {
+        /* The configured policy selects KernelRadius for every type. */
+        if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
+                                         active.pos[2] - (double)pj.Pos[2], active.h_search,
+                                         nlr_symmetric_radius_from_fields(pj.Type, pj.KernelRadius, 0., 0., radius_policy),
+                                         NGB_SEARCH_SYMMETRIC)) {return;}
+        sink_env2_pair_kernel(active, cs, pj, accum);
     }
 
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& active,
-                             const NeighborData& neighbor,
-                             AccumData& accum,
-                             NoScatter& /*scatter*/,
+                            const NeighborData& neighbor,
+                            AccumData& accum,
+                            NoScatter& /*scatter*/,
                             const CallScalars& cs)
     {
-        /* The list holds candidates, not only neighbours: the environment sums over the pairs
-           inside the symmetric kernel, r < max(h_i, h_j), with h_j this loop's reach. */
-        const struct particle_data &pj = *neighbor.neighbor_particle;
-        if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
-                                         active.pos[2] - (double)pj.Pos[2], active.h_search,
-                                         nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
-        sink_env2_pair_kernel(active, cs, *neighbor.neighbor_particle, accum);
+        if(neighbor.cached) {evaluate_neighbor(active, *neighbor.cached, accum, cs);}
+        else {evaluate_neighbor(active, *neighbor.neighbor_particle, accum, cs);}
     }
 
     static void apply_active_writeback(const neighbor_loop_args& args,

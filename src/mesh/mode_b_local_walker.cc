@@ -31,6 +31,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* motion_bound_widening, particle_motion_speed_bound, drift growth */
@@ -119,16 +120,57 @@ void pack_walk_shadow_fields(HostWalkShadowParticle &dst, particle_data *particl
 #endif
 }
 
+void pack_walk_shadow_host_row(int i)
+{
+    HostWalkShadowParticle &dst = walk_shadow_data[i];
+    pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
+    __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
+}
+
 bool pack_walk_shadow_device(const int *indices, int n, int bound)
 {
+    if(n <= 0) {return true;}
+    using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    using DeviceTile = Kokkos::View<HostWalkShadowParticle*, GIZMO_KOKKOS_DEVICE_SPACE>;
+    DeviceTile staging;
     using Exec = Kokkos::DefaultExecutionSpace;
     if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        const Exec exec;
         HostWalkShadowParticle *dst = walk_shadow_data;
         particle_data *particles = P;
         const int comoving = All.ComovingIntegrationOn;
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
-            Kokkos::parallel_for("host_walk_shadow_pack", Kokkos::RangePolicy<Exec>(0, n),
+            if(!indices && n >= 4096 && n <= bound && !gizmo_gpu_default_space_is_host()) {
+                const int tile = std::min(n, 262144);
+                if(gizmo_device_has_room((size_t)tile * sizeof(HostWalkShadowParticle), 0.5)) {
+                    try {
+                        staging = DeviceTile(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                                               "host_walk_shadow_staging"), tile);
+                    } catch(const std::exception &) {}   /* direct pack below on allocation refusal */
+                }
+                if(staging.data()) {
+                    auto *packed = staging.data();
+                    using HostBytes = Kokkos::View<unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>;
+                    using DeviceBytes = Kokkos::View<const unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>;
+                    for(int base = 0; base < n;) {
+                        const int count = std::min(tile, n - base);
+                        Kokkos::parallel_for("host_walk_shadow_pack_tile", Kokkos::RangePolicy<Exec>(exec, 0, count),
+                            KOKKOS_LAMBDA(int k) {
+                                const int i = base + k;
+                                pack_walk_shadow_fields(packed[k], particles, i, comoving);
+                                packed[k].Ti_current = particles[i].Ti_current;
+                            });
+                        const size_t bytes = (size_t)count * sizeof(HostWalkShadowParticle);
+                        Kokkos::deep_copy(exec, HostBytes(reinterpret_cast<unsigned char *>(dst + base), bytes),
+                                          DeviceBytes(reinterpret_cast<const unsigned char *>(packed), bytes));
+                        base += count;
+                    }
+                    exec.fence("host_walk_shadow_pack");
+                    return gizmo_gpu_check_last_error("host_walk_shadow_pack_tile", n, 0) == 0;
+                }
+            }
+            Kokkos::parallel_for("host_walk_shadow_pack", Kokkos::RangePolicy<Exec>(exec, 0, n),
                 KOKKOS_LAMBDA(int k) {
                     const int i = indices ? indices[k] : k;
                     if(i >= 0 && i < bound) {
@@ -136,11 +178,11 @@ bool pack_walk_shadow_device(const int *indices, int n, int bound)
                         dst[i].Ti_current = particles[i].Ti_current;
                     }
                 });
-            Kokkos::fence("host_walk_shadow_pack");
+            exec.fence("host_walk_shadow_pack");
             return gizmo_gpu_check_last_error("host_walk_shadow_pack", n, 0) == 0;
-        } catch(const std::exception &) {
-            try {Kokkos::fence("host_walk_shadow_pack_error");}
-            catch(const std::exception &) {}
+        } catch(...) {
+            try {exec.fence("host_walk_shadow_pack_error");}
+            catch(...) {}
         }
     }
     return false;
@@ -153,6 +195,12 @@ const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out)
     const int count = walk_shadow_count && !gx_motion_target_tracks_shadow() ? walk_shadow_count : 0;
     if(n_out) {*n_out = count;}
     return count ? walk_shadow_data : nullptr;
+}
+
+const HostWalkShadowParticle *host_walk_shadow_geometry_ptr(int *n_out)
+{
+    if(n_out) {*n_out = walk_shadow_count;}
+    return walk_shadow_count > 0 ? walk_shadow_data : nullptr;
 }
 
 HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out)
@@ -222,9 +270,7 @@ void host_walk_shadow_ensure_built(void)
 void host_walk_shadow_update_particle(int i)
 {
     if(i < 0 || i >= walk_shadow_count) {return;}
-    HostWalkShadowParticle &dst = walk_shadow_data[i];
-    pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
-    __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
+    pack_walk_shadow_host_row(i);
 }
 
 void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local)
@@ -240,12 +286,48 @@ void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_lo
         if(idx[k] < 0 || idx[k] >= new_n_local) {host_walk_shadow_invalidate(); return;}
         host_walk_shadow_update_particle(idx[k]);  /* The tail is packed below. */
     }
-    for(int i = old_count; i < new_n_local; ++i) {
-        HostWalkShadowParticle &dst = walk_shadow_data[i];
-        pack_walk_shadow_fields(dst, P, i, All.ComovingIntegrationOn);
-        __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
-    }
+    for(int i = old_count; i < new_n_local; ++i) {pack_walk_shadow_host_row(i);}
     walk_shadow_count = new_n_local;
+}
+
+void host_walk_shadow_update_after_rearrange(int *touched, int n_touched, int new_n_local)
+{
+    const int old_count = walk_shadow_count;
+    if(old_count == 0) {return;}
+    if(new_n_local < 0 || new_n_local > walk_shadow_capacity || n_touched < 0 ||
+       (n_touched > 0 && !touched)) {
+        host_walk_shadow_invalidate();
+        return;
+    }
+
+    /* Compact the caller's scratch list in place. The tail is packed separately. */
+    const int retained = std::min(old_count, new_n_local);
+    int n_retained = 0;
+    for(int k = 0; k < n_touched; ++k) {
+        const int i = touched[k];
+        if(i >= 0 && i < retained) {touched[n_retained++] = i;}
+    }
+    if(n_retained == 0 && new_n_local <= old_count) {
+        walk_shadow_count = new_n_local;
+        return;
+    }
+    if(n_retained > 1) {
+        std::sort(touched, touched + n_retained);
+        n_retained = (int)(std::unique(touched, touched + n_retained) - touched);
+    }
+    const int max_count = std::max(old_count, new_n_local);
+    if(max_count >= 16 && n_retained >= max_count / 4) {
+        host_walk_shadow_invalidate();
+        return;
+    }
+    for(int k = 0; k < n_retained; ++k) {pack_walk_shadow_host_row(touched[k]);}
+    for(int i = old_count; i < new_n_local; ++i) {pack_walk_shadow_host_row(i);}
+    walk_shadow_count = new_n_local;
+}
+
+void host_walk_shadow_validate_count(int expected_n_local)
+{
+    if(walk_shadow_count > 0 && walk_shadow_count != expected_n_local) {host_walk_shadow_invalidate();}
 }
 
 void host_walk_shadow_update_device_indices(const int *idx, int n)
@@ -305,17 +387,12 @@ static inline integertime mode_b_leaf_time(const HostWalkShadowParticle *shadow,
  * whose acceptance test applies further multipliers (ghost exchange folds its
  * safety factor in here) must include them, or the walk searches a smaller
  * neighbourhood than the caller then accepts from. */
-static inline int particle_passes(int j,
-                                  const double pos[3],
-                                  double h_q,
-                                  unsigned int type_mask,
-                                  int search_mode,
-                                  mode_b_radius_policy_t radius_policy,
-                                  double j_reach_scale,
-                                  const HostWalkShadowParticle *leaf)
+static inline int mode_b_leaf_in_range(int j, const double pos[3], double h_q, unsigned int type_mask,
+                                       int search_mode, mode_b_radius_policy_t radius_policy, double j_reach_scale,
+                                       const HostWalkShadowParticle *leaf)
 {
     const int type = leaf ? leaf->Type : P[j].Type;
-    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !((leaf ? leaf->Mass : P[j].Mass) > 0)) {return 0;}
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type))) {return 0;}
     double dx = (leaf ? leaf->Pos[0] : (double)P[j].Pos[0]) - pos[0];
     double dy = (leaf ? leaf->Pos[1] : (double)P[j].Pos[1]) - pos[1];
     double dz = (leaf ? leaf->Pos[2] : (double)P[j].Pos[2]) - pos[2];
@@ -335,6 +412,14 @@ static inline int particle_passes(int j,
     return r2 < cutoff * cutoff;
 }
 
+static inline int particle_passes(int j, const double pos[3], double h_q, unsigned int type_mask,
+                                  int search_mode, mode_b_radius_policy_t radius_policy, double j_reach_scale,
+                                  const HostWalkShadowParticle *leaf, bool tracks_shadow)
+{
+    if(!mode_b_leaf_in_range(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf)) {return 0;}
+    return (leaf && !tracks_shadow ? leaf->Mass : P[j].Mass) > 0;
+}
+
 /* The rule and its input gather are nlr_particle_symmetric_radius_after_drift_P (nlr_radius_policy.h). */
 double nlr_particle_symmetric_radius_after_drift(int j, struct particle_data *P_arr,
                                                  mode_b_radius_policy_t radius_policy)
@@ -350,23 +435,18 @@ double nlr_particle_symmetric_radius_after_drift(int j, struct particle_data *P_
  * can reach after the drift.  A particle whose motion cannot be bounded is kept: this test may only
  * over-include, and the drift that follows either handles it or stops on the invalid clock, rather
  * than discovery quietly narrowing around it. */
-static inline int particle_may_pass(int j,
-                                    const double pos[3],
-                                    double h_q,
-                                    unsigned int type_mask,
-                                    int search_mode,
-                                    mode_b_radius_policy_t radius_policy,
-                                    double j_reach_scale,
-                                    integertime ti_now,
-                                    const struct DriftKickTableView *drift_tables,
-                                    const HostWalkShadowParticle *leaf)
+static inline int mode_b_leaf_may_pass(int j, const double pos[3], double h_q, unsigned int type_mask,
+                                       int search_mode, mode_b_radius_policy_t radius_policy, double j_reach_scale,
+                                       integertime ti_now, const struct DriftKickTableView *drift_tables,
+                                       const HostWalkShadowParticle *leaf, bool tracks_shadow)
 {
     const integertime leaf_time = leaf ? leaf->Ti_current : P[j].Ti_current;
     if(leaf_time == ti_now) {
-        return particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf);
+        return mode_b_leaf_in_range(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf) &&
+               (tracks_shadow || (leaf ? leaf->Mass : P[j].Mass) > 0);
     }
     const int type = leaf ? leaf->Type : P[j].Type;
-    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !((leaf ? leaf->Mass : P[j].Mass) > 0)) {return 0;}
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !(P[j].Mass > 0)) {return 0;}
     double center[3], hw = 0.0;
     const int motion = particle_motion_envelope(j, P, CellP, ti_now, drift_tables, center, &hw);
     if(motion == PARTICLE_MOTION_UNBOUNDED) return 1;
@@ -875,7 +955,7 @@ void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, co
         if(node_list_host) {
             mode_b_host_tree_sync_nodes(node_list_host, n);
         } else {
-            mode_b_host_tree_invalidate();
+            mode_b_host_tree_invalidate(false);
         }
     }
 }
@@ -887,7 +967,7 @@ void mode_b_host_tree_refresh_nodes_from_device(void)
     if(mode_b_host_tree_view_if_ready() == nullptr) {return;}
     if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes) != 0)
     {
-        mode_b_host_tree_invalidate();
+        mode_b_host_tree_invalidate(false);
     }
 }
 
@@ -1002,7 +1082,8 @@ static void mode_b_walk_impl(const double pos[3],
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
     const int reach_map_leaf = (export_out && !oneway) ? source_reach_map_query_leaf(pos) : -1;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
+    const bool tracks_shadow = gx_motion_target_tracks_shadow();
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
@@ -1019,9 +1100,10 @@ static void mode_b_walk_impl(const double pos[3],
              * Recorded if it may be a neighbour once drifted; the exact test
              * waits for the drift. */
             if(cand_out && no < num_local &&
-               (raw_leaves_only || particle_may_pass(no, pos, h_q, type_mask, search_mode,
+               (raw_leaves_only || mode_b_leaf_may_pass(no, pos, h_q, type_mask, search_mode,
                                                      radius_policy, j_reach_scale, ti_now, &drift_tables,
-                                                     host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy)))) {
+                                                     host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy),
+                                                     tracks_shadow))) {
                 cand_out->push_back(no);
             }
             no = hv ? hv->nextnode[no] : Nextnode[no];
@@ -1421,7 +1503,8 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
 {
     if(n == 0 || !cands) return 0;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
+    const bool tracks_shadow = gx_motion_target_tracks_shadow();
     const integertime ti_now = All.Ti_Current;
 #ifdef _OPENMP
     if(!omp_in_parallel() && n >= 8192 &&
@@ -1446,7 +1529,7 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
                         const int j = cands[k];
                         const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
                         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
-                                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {
+                                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr, tracks_shadow)) {
                             mine.push_back(j);
                         }
                     }
@@ -1476,7 +1559,7 @@ size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
         const int j = cands[k];
         const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
-                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr)) {cands[n_kept++] = j;}
+                           leaf && leaf->Ti_current == ti_now ? leaf : nullptr, tracks_shadow)) {cands[n_kept++] = j;}
     }
     return n_kept;
 }
@@ -1511,7 +1594,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
     if(total_cands == 0) return 0;
     const integertime time1 = All.Ti_Current;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
     std::vector<int> drifted;
     try {
 #ifdef _OPENMP
@@ -1672,7 +1755,7 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     const int num_local = ghost_get_num_local();
     const integertime time1 = All.Ti_Current;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
     /* Fixed-size stack batch avoids heap allocation in the serial OOM fallback path. */
     int drifted[64];
     int n_drifted = 0;
@@ -1716,7 +1799,8 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
     const int num_local = ghost_get_num_local();
     const integertime time1 = All.Ti_Current;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
+    const bool tracks_shadow = gx_motion_target_tracks_shadow();
     /* Process in bounded query chunks so transient per-thread undrifted-candidate buffers stay
      * bounded even on dense overlapping queries; catch std::bad_alloc inside the OpenMP region
      * and fall back cleanly to the serial per-query helper before any drift in the failed chunk. */
@@ -1829,7 +1913,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
                 const int j = v[k];
                 const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
                 if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
-                                   leaf && leaf->Ti_current == time1 ? leaf : nullptr)) {v[n_kept++] = j;}
+                                   leaf && leaf->Ti_current == time1 ? leaf : nullptr, tracks_shadow)) {v[n_kept++] = j;}
             }
             v.resize(n_kept);
         }

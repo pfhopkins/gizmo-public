@@ -65,6 +65,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
@@ -334,17 +335,17 @@ using MrMemSpace  = MrExSpace::memory_space;
 using MrScrSpace  = Kokkos::AnonymousSpace;
 using MrUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
-/* Whether moment accumulators bind directly to the SharedSpace SoA, without the device scratch pool and the trailing
- * deep_copy: on HIP builds whose memory is host-coherent (MI300A: SharedSpace atomics in coherent HBM, without the MI250X
- * fabric penalty on HIPManaged atomics). Grace-Hopper could take the same path and CPU builds trivially could, but neither
- * has been timed or checked for it, so both keep the staged scratch. */
+/* Host execution and host-coherent HIP can accumulate directly in the shared SoA.
+ * CUDA device execution uses device scratch for managed-atomic safety on sm_100. */
 static inline bool mr_direct_bind_to_soa_(void)
 {
-#if defined(KOKKOS_ENABLE_HIP)   /* MI300A: coherent HBM shared by host and device */
-    /* assumes XNACK on: gfx942:xnack+ code objects do not load with it off, so a run that gets here has it */
-    if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return gizmo_gpu_memory_is_host_coherent() != 0;}
+    if(gizmo_gpu_default_space_is_host()) {return true;}
+#if defined(KOKKOS_ENABLE_HIP)
+    if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {
+        return gizmo_gpu_memory_is_host_coherent() != 0;
+    }
 #endif
-    return false;   /* CUDA (incl. Grace-Hopper) and CPU builds keep the staged scratch until timed and checked there */
+    return false;
 }
 
 /* The scratch is held as UNMANAGED Views over either the SharedSpace SoA directly
@@ -1034,7 +1035,8 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     }
     if(gizmo_gpu_check_last_error("mr_moment_refresh", n) != 0) {return 1;}
 
-    if(direct_soa) {
+#if defined(KOKKOS_ENABLE_HIP)
+    if(direct_soa && !gizmo_gpu_default_space_is_host()) {
         /* First direct call: one copy at the staged path's copy point, so the HIP runtime opens its copy-engine queue before
            the staging streams exist, as on the staged path; otherwise it opens one more (~133 MB host memory per rank).
            1 MiB because small copies (4 KiB and below on MI300A) run as a kernel and open no copy-engine queue. */
@@ -1071,6 +1073,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
         }
     }
 
+#endif
     /* Publish staged moments to SoA and write back to AoS in the same kernel. */
     mr_writeback_to_aos_(n, direct_soa);
     if(gizmo_controlled_stop_local_reason()) {return 1;}

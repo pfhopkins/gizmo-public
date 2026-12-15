@@ -2452,22 +2452,26 @@ bool nlr_mode_b_rule(long long sum_active, int max_active, int default_sum, int 
  * search mode (MODE_B_SEARCH_ONEWAY / _SYMMETRIC), used where neither the
  * parameterfile nor the Spec sets one.  The symmetric sum scales with NTask. */
 void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *threshold_max);
-/* The Mode-D lower bounds (summed, per-rank max) from the parameterfile pair
- * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and the built-in busiest-rank bound.  Either output may be null. */
+/* The Mode-D lower bounds (summed, rank-local) from the parameterfile pair
+ * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and a placement-dependent rank bound.
+ * Either output may be null. */
 void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max);
+/* The local Mode-D bound, including the offload batch floor. Reduce with MPI_MAX before routing. */
+int nlr_mode_d_rank_bound(void);
 
 /* The three ways the runner answers a neighbour query. */
 enum class NlrMode { A, B, D };
 /* The runner's adaptive mode for Spec at these GLOBAL active counts (summed,
  * per-rank max): B by the Mode-B rule; else D when the loop can be answered by
- * the fused device walk and both Mode-D lower bounds are met; else A.  D is a
+ * the fused device walk and both Mode-D lower bounds are met, with the rank
+ * bound agreed across ranks by MPI_MAX; else A.  D is a
  * request: the caller still needs every rank able to walk on the device, and
  * answers A otherwise.  The one rule both runner entries use; a caller
  * deciding for a span of loops at once (a corridor) asks it for the loop whose
  * choice it stands in for.  Instantiated in neighbor_loop_runner.cc for the
  * Specs a caller asks about. */
 template <typename Spec>
-NlrMode nlr_select_mode(long long sum_active, int max_active);
+NlrMode nlr_select_mode(long long sum_active, int max_active, int agreed_d_rank_bound);
 /* The union ghost import a subgrouped Mode-A call of Spec makes (actives and
  * their unpadded search radii, the OR of the subgroup masks); collective.  The
  * iterative driver's recipe, for a caller importing in Spec's place.

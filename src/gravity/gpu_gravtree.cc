@@ -604,11 +604,15 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
         /* On coherent CPU+GPU machines (Grace-Hopper/Blackwell), tiny-N cooperative GPU
          * walks (< 64 actives) pay full-tree device node-drift + low-occupancy walk overhead
          * and run much slower than host OpenMP threads; keep MIN_ACTIVE=64 and high single_cap
-         * for both system-memory and HBM modes. Under HBM residency, scale the rank-work
-         * crossover with GizmoRanksPerGpu (256x at 1 rank/GPU; 512x at 2 ranks/GPU so shared
-         * GPUs do not oversubscribe mid-N walks). */
+         * for both system-memory and HBM modes. Under multi-rank/GPU sharing (rpg > 1), use
+         * 768x (~12.6M interactions/rank) ONLY when rank-local n_active >= 8192 (full GPU
+         * occupancy): small/mid-N bins (< 8192 actives/rank, e.g. firebig 3^8..3^10) stay on
+         * host OpenMP at 1800x without GPU oversubscription, while heavy aged-tree bins with
+         * >= 8192 actives/rank (e.g. fire2ics 3^12, firebig 3^11..3^12) offload cleanly to GPU. */
         const long long rpg = (GizmoRanksPerGpu > 1) ? (long long) GizmoRanksPerGpu : 1LL;
-        const long long rank_mult = (gizmo_particle_storage_is_device_resident() && rpg == 1LL) ? 256LL : 1800LL;
+        const long long rank_mult = (gizmo_particle_storage_is_device_resident() && rpg == 1LL)
+            ? 256LL
+            : ((rpg > 1LL && n_active >= 8192) ? 768LL : 1800LL);
         static constexpr long long GRAV_HOST_WALK_SINGLE_MULT = 1024LL;
         static constexpr int       GRAV_HOST_WALK_MIN_ACTIVE  = 64;
         const long long rank_work_cap = per_part_cap * rank_mult;

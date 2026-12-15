@@ -971,7 +971,7 @@ static bool tsub_hbm_prepare_read_mirror(
     struct particle_data *P_gpu, struct gas_cell_data *CellP_gpu,
     struct particle_data **kp_out, struct gas_cell_data **kc_out)
 {
-    if(host_zero_copy || num_total <= 0) {return false;}
+    if(host_zero_copy || num_total <= 0 || !gizmo_particle_storage_is_host_resident()) {return false;}
     constexpr int       TSUB_HBM_MIN_ACTIVE         = 4096;
     constexpr long long TSUB_HBM_MAX_COPY_RATIO     = 4;
     constexpr int64_t   TSUB_HBM_MIN_PAIRS_PER_COPY = 12;
