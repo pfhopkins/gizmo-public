@@ -348,6 +348,8 @@
 ## ----------------------------------------------------------------------------------------------------
 #COOL_METAL_LINES_BY_SPECIES    # use full multi-species-dependent cooling tables ( http://www.tapir.caltech.edu/~phopkins/public/spcool_tables.tgz, or the GitHub site); requires METALS on; cite Wiersma et al. 2009 (MNRAS, 393, 99) in addition to Hopkins et al. 2017 (arXiv:1702.06148)
 #COOL_LOW_TEMPERATURES          # allow fine-structure and molecular cooling to ~10 K; account for optical thickness and line-trapping effects with proper opacities [requires METALS]. attempts to interpolate between optically-thin and optically-thick cooling limits even if explicit rad-hydro not enabled. Cite Hopkins et al. arXiv:1702.06148
+#COOL_TABLE_TMIN=2.73           # ceiling [K] on the lower edge of the cooling/chemistry rate tables, which is otherwise MinGasTemp: edge = min(MinGasTemp, this) (default 2.73 with COOL_LOW_TEMPERATURES)
+#COOL_TABLE_REFRACTORY_GASFRAC=0. # gas-phase share of Mg, Si, Ca, Fe in the tabulated metal-line cooling below 1e5 K, where grains hold the rest (default 0 with SINGLE_STAR_STARFORGE_DEFAULTS)
 #COOL_MOLECFRAC=6               # track molecular H2 fractions for use in COOL_LOW_TEMPERATURES and thermochemistry using different estimators: (1) simplest, fit to density+temperature from Glover+Clark 2012; (2) Krumholz+Gnedin 2010 fit vs. column+metallicity; (3) Gnedin+Draine 2014 fit vs column+metallicity+MW radiation field; (4) Krumholz, McKee, & Tumlinson 2009 local equilibrium cloud model vs column, metallicity, incident FUV; (5) explicit local equilibrium H2 fraction explicitly tracking rates, metals, clumping, shielding, UV [cite Hopkins et al. 2023MNRAS.519.3154H]; (6) explicit non-equilibrium integration of rates in level 5 [cite Hopkins et al. 2023MNRAS.519.3154H]
 ## ----------------------------------------------------------------------------------------------------
 # ---- GRACKLE: alternative chemical network using external libraries for solving thermochemistry+cooling. These treat molecular hydrogen, in particular, in more detail than our default networks, and are more accurate for 'primordial' (e.g. 1st-star) gas. But they have less-accurate treatment of
@@ -404,6 +406,9 @@
 #RT_SOURCES=1+16+32                     # source types for radiation given by bitflag (1=2^0=gas,16=2^4=new stars,32=2^5=BH)
 #RT_XRAY=3                              # x-rays: 1=soft (0.5-2 keV), 2=hard (>2 keV), 3=soft+hard; used for Compton-heating
 #RT_CHEM_PHOTOION=2                     # ionizing photons: 1=H-only [single-band], 2=H+He [four-band]
+#RT_CHEM_PHOTOION_H2                    # ionizing photons also destroy H2 (sigma_H2 = 1.48 sigma_HI per band, Kim+ 2023); destruction only, no heating (default with SINGLE_STAR_RT_DEFAULTS)
+#RT_PHOTOION_RECOMB_CASEB               # H recombination case B for the share of the ionization owed to the transported radiation, case A for the rest (default with SINGLE_STAR_RT_DEFAULTS)
+#RT_PHOTOION_FRONT_LINE_MASKING         # unresolved I-fronts: electrons from H photoionized by the local radiation do not excite the metal-line tables or the low-T coolants (C+, H2), in the part of the cell a steady front cannot fill (default with SINGLE_STAR_RT_DEFAULTS)
 #RT_LYMAN_WERNER                        # lyman-werner [narrow H2 dissociating] band
 #RT_PHOTOELECTRIC                       # far-uv (8-13.6eV): track photo-electric heating photons + their dust interactions
 #RT_NUV                                 # near-UV: 1550-3600 Angstrom (where direct stellar emission dominates)
