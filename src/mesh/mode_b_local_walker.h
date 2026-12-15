@@ -70,6 +70,37 @@ static_assert(sizeof(HostWalkShadowParticle) <= 96
 #endif
               , "Host walk shadow must remain compact");
 
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+/* The stored velocity is the whole position step only in these configurations. */
+inline bool host_walk_shadow_has_straight_drift(const HostWalkShadowParticle &p)
+{
+#if defined(FREEZE_HYDRO) || defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) || \
+    defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME) || \
+    defined(BOX_BND_PARTICLES) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || \
+    defined(GENERAL_RELATIVITY)
+    (void)p;
+    return false;
+#else
+    if(p.Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK) {return false;}
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(p.Type == 0) {return false;}
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    if(p.Type == 5) {return false;}
+#endif
+    return true;
+#endif
+}
+
+inline Vec3<double> host_walk_shadow_drift_position(const HostWalkShadowParticle &p, double dt)
+{
+    Vec3<double> pos{p.Pos[0], p.Pos[1], p.Pos[2]};
+    pos += Vec3<double>{p.Vel[0], p.Vel[1], p.Vel[2]} * dt;
+    for(int k = NUMDIMS; k < 3; k++) {pos[k] = 0;}
+    return pos;
+}
+#endif
+
 const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out);
 /* Scatter can leave Mass/Vel stale until writeback. Geometry and the drift clock stay current. */
 const HostWalkShadowParticle *host_walk_shadow_geometry_ptr(int *n_out);

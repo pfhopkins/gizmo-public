@@ -13,12 +13,20 @@
 #include "hbt_tree_potential.h"
 
 /* mass of the tree's sources within distance R of c (one image) */
+template <bool CheckBoundary = false>
 KOKKOS_INLINE_FUNCTION double hbt_so_mass_within_image(const hbt_tree_view &t, const double *c, double R)
 {
     double sum = 0; long i = 0;
     while(i < t.nnodes)
     {
-        const double dx = c[0] - t.com[3 * i], dy = c[1] - t.com[3 * i + 1], dz = c[2] - t.com[3 * i + 2], d = sqrt(dx * dx + dy * dy + dz * dz), r = t.rmax[i];
+        const double dx = c[0] - t.com[3 * i], dy = c[1] - t.com[3 * i + 1], dz = c[2] - t.com[3 * i + 2];
+        const double d2 = dx * dx + dy * dy + dz * dz, d = sqrt(d2), r = t.rmax[i];
+        if constexpr (CheckBoundary)
+        {
+            if(d2 < DBL_MIN && (dx != 0 || dy != 0 || dz != 0)) {return NAN;}
+            const double scale = d + r + R;
+            if(hbt_near_walk_boundary((d - r) - R, scale) || hbt_near_walk_boundary((d + r) - R, scale)) {return NAN;}
+        }
         if(d - r > R) {i = t.skip[i];}                       /* wholly outside */
         else if(d + r <= R) {sum += t.mass[i]; i = t.skip[i];} /* wholly inside */
         else if(t.count[i] >= 0)
@@ -26,7 +34,12 @@ KOKKOS_INLINE_FUNCTION double hbt_so_mass_within_image(const hbt_tree_view &t, c
             for(long j = t.first[i]; j < t.first[i] + t.count[i]; j++)
             {
                 const double ex = c[0] - t.x[3 * j], ey = c[1] - t.x[3 * j + 1], ez = c[2] - t.x[3 * j + 2];
-                if(ex * ex + ey * ey + ez * ez <= R * R) {sum += t.m[j];}
+                const double r2 = ex * ex + ey * ey + ez * ez, R2 = R * R;
+                if constexpr (CheckBoundary)
+                {
+                    if(hbt_near_walk_boundary(r2 - R2, r2 + R2)) {return NAN;}
+                }
+                if(r2 <= R2) {sum += t.m[j];}
             }
             i = t.skip[i];
         }
@@ -36,17 +49,20 @@ KOKKOS_INLINE_FUNCTION double hbt_so_mass_within_image(const hbt_tree_view &t, c
 }
 
 /* the same with the periodic images of the sphere (box = 0: none); R must be below half the box */
+template <bool CheckBoundary = false>
 KOKKOS_INLINE_FUNCTION double hbt_so_mass_within(const hbt_tree_view &t, const double *c_abs, double R, double box)
 {
     const double c[3] = {c_abs[0], c_abs[1], c_abs[2]};
-    if(!(box > 0)) {const double s[3] = {c[0] - t.ref[0], c[1] - t.ref[1], c[2] - t.ref[2]}; return hbt_so_mass_within_image(t, s, R);}
+    if(!(box > 0)) {const double s[3] = {c[0] - t.ref[0], c[1] - t.ref[1], c[2] - t.ref[2]}; return hbt_so_mass_within_image<CheckBoundary>(t, s, R);}
     int lo[3], hi[3];
     for(int k = 0; k < 3; k++) {lo[k] = (c[k] + R >= box) ? -1 : 0; hi[k] = (c[k] - R < 0) ? 1 : 0;}
     double sum = 0;
     for(int a = lo[0]; a <= hi[0]; a++) {for(int b = lo[1]; b <= hi[1]; b++) {for(int d = lo[2]; d <= hi[2]; d++)
     {
         const double s[3] = {c[0] + a * box - t.ref[0], c[1] + b * box - t.ref[1], c[2] + d * box - t.ref[2]};   /* the tree's frame (built with box 0: x - ref) */
-        sum += hbt_so_mass_within_image(t, s, R);
+        const double mass = hbt_so_mass_within_image<CheckBoundary>(t, s, R);
+        if constexpr (CheckBoundary) {if(isnan(mass)) {return mass;}}
+        sum += mass;
     }}}
     return sum;
 }
@@ -59,7 +75,13 @@ KOKKOS_INLINE_FUNCTION double hbt_so_mass_within(const hbt_tree_view &t, const d
    evaluations are needed. hbt_so_result: GADGET-4's final rules: 0 for a group without subhalo, a search that did not
    converge, a mean density above 1.1 rho at the end (no crossing inside the bracket) or a mass below 5 mean particle
    masses of the group (mfloor). */
-typedef struct {double left, right, r, m; int phase, iter;} hbt_so_state;
+struct hbt_so_state {double left, right, r, m; int phase, iter;};
+
+template <bool CheckBoundary = false>
+KOKKOS_INLINE_FUNCTION double hbt_so_query(const hbt_tree_view &t, const double *c, const hbt_so_state &s, double box)
+{
+    return (s.phase == 0) ? hbt_so_mass_within<CheckBoundary>(t, c, s.r, box) : 0.;
+}
 
 KOKKOS_INLINE_FUNCTION hbt_so_state hbt_so_start(double rguess, double rmax)
 {

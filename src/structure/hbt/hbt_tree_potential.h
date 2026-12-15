@@ -14,6 +14,7 @@
    passes of small sets), and when sources and targets together span half a period or more on an axis (unwrapping
    would not be unique; the direct sum takes the nearest image of every pair).
    The target loop has independent iterations (OpenMP here; the Kokkos provider of hbt_kokkos.h runs it as a kernel). */
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <vector>
@@ -44,19 +45,33 @@ typedef struct
     double ref[3];                  /* positions above are relative to this point (the first source) */
 } hbt_tree_view;
 
-/* 1 if node i may be taken as a point mass for a target at xt with kernel radius ht; *r2 = squared distance to its centre of mass */
+/* A device comparison this close to the boundary can change under FP contraction. */
+KOKKOS_INLINE_FUNCTION bool hbt_near_walk_boundary(double delta, double scale)
+{
+    return !(fabs(delta) > 16. * DBL_EPSILON * scale + DBL_MIN);
+}
+
+/* 1: accept the point mass; 0: open the node; -1: recheck on the host. */
+template <bool CheckBoundary = false>
 KOKKOS_INLINE_FUNCTION int hbt_tree_accept(const hbt_tree_view &t, long i, const double *xt, double ht, double theta2, double *r2)
 {
     const double dx = xt[0] - t.com[3 * i], dy = xt[1] - t.com[3 * i + 1], dz = xt[2] - t.com[3 * i + 2];
     *r2 = dx * dx + dy * dy + dz * dz;
     const double l = t.len[i], reach = ((ht > t.hmax[i]) ? ht : t.hmax[i]) + t.rmax[i];
     const int inside = (fabs(xt[0] - t.cen[3 * i]) < 0.6 * l) && (fabs(xt[1] - t.cen[3 * i + 1]) < 0.6 * l) && (fabs(xt[2] - t.cen[3 * i + 2]) < 0.6 * l);
-    return !inside && l * l < theta2 * (*r2) && (*r2) > reach * reach;
+    if(inside) {return 0;}
+    const double l2 = l * l, open2 = theta2 * (*r2), reach2 = reach * reach;
+    if constexpr (CheckBoundary)
+    {
+        if(theta2 > 0 && (hbt_near_walk_boundary(l2 - open2, l2 + open2) ||
+                          hbt_near_walk_boundary(*r2 - reach2, *r2 + reach2))) {return -1;}
+    }
+    return l2 < open2 && *r2 > reach2;
 }
 
 /* sum over the tree's sources s != self of mass_s * phi(r, pair radius) at the unwrapped position xt; a node is a point mass only
    beyond every kernel radius involved */
-template <typename Kernel>
+template <bool CheckBoundary = false, typename Kernel>
 KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double *xt, double ht, long self, double theta2, const Kernel &phi)
 {
     double sum = 0;
@@ -64,7 +79,9 @@ KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double
     while(i < t.nnodes)
     {
         double r2;
-        if(hbt_tree_accept(t, i, xt, ht, theta2, &r2))
+        const int accept = hbt_tree_accept<CheckBoundary>(t, i, xt, ht, theta2, &r2);
+        if constexpr (CheckBoundary) {if(accept < 0) {return NAN;}}
+        if(accept > 0)
         {
             sum += t.mass[i] * phi(sqrt(r2), (ht > t.hmax[i]) ? ht : t.hmax[i]);
             i = t.skip[i];
@@ -122,14 +139,42 @@ struct hbt_tree_storage
         /* unwrapped coordinates (recomputed where needed, not stored) and their cube */
         auto u = [&q, src, box, this](long i, int k) {return hbt_nearest(q.pos[3 * src[i] + k] - ref[k], box);};
         for(int k = 0; k < 3; k++) {lo[k] = hi[k] = u(0, k);}
-        for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {const double v = u(i, k); if(v < lo[k]) {lo[k] = v;} if(v > hi[k]) {hi[k] = v;}}}
+        /* Merge contiguous blocks in source order with strict comparisons, retaining the first equal extremum. */
+        constexpr long block_size = 4096;
+        const long nblocks = 1 + (n - 1) / block_size;
+        struct bounds {double lo[3], hi[3];};
+        std::vector<bounds> blocks(nblocks);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n > block_size)
+#endif
+        for(long long b = 0; b < nblocks; b++)
+        {
+            bounds bb;
+            for(int k = 0; k < 3; k++) {bb.lo[k] = lo[k]; bb.hi[k] = hi[k];}
+            const long begin = b * block_size, end = begin + std::min(block_size, n - begin);
+            for(long i = begin; i < end; i++) {for(int k = 0; k < 3; k++)
+            {
+                const double v = u(i, k);
+                if(v < bb.lo[k]) {bb.lo[k] = v;}
+                if(v > bb.hi[k]) {bb.hi[k] = v;}
+            }}
+            blocks[b] = bb;
+        }
+        for(const bounds &bb : blocks) {for(int k = 0; k < 3; k++)
+        {
+            if(bb.lo[k] < lo[k]) {lo[k] = bb.lo[k];}
+            if(bb.hi[k] > hi[k]) {hi[k] = bb.hi[k];}
+        }}
         double edge = 0, c0[3];
         for(int k = 0; k < 3; k++) {if(hi[k] - lo[k] > edge) {edge = hi[k] - lo[k];} c0[k] = 0.5 * (lo[k] + hi[k]);}
         edge = (edge > 0) ? edge * (1 + 1e-9) : 1.;
         /* Morton keys (x bit highest within a level) and order: (key, source position) */
         std::vector<std::pair<uint64_t, long> > ko(n);
         const double scale = (double)(1ULL << HBT_TREE_BITS) / edge;
-        for(long i = 0; i < n; i++)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n > block_size)
+#endif
+        for(long long i = 0; i < n; i++)
         {
             uint64_t c[3];
             for(int k = 0; k < 3; k++)
@@ -141,7 +186,10 @@ struct hbt_tree_storage
             ko[i] = std::make_pair((hbt_tree_spread(c[0]) << 2) | (hbt_tree_spread(c[1]) << 1) | hbt_tree_spread(c[2]), i);
         }
         std::sort(ko.begin(), ko.end());
-        for(long j = 0; j < n; j++)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n > block_size)
+#endif
+        for(long long j = 0; j < n; j++)
         {
             const long i = ko[j].second; id[j] = src[i]; m[j] = q.mass[src[i]]; h[j] = q.h[src[i]];
             for(int k = 0; k < 3; k++) {x[3 * j + k] = u(i, k);}
@@ -227,41 +275,59 @@ struct hbt_tree_potential
 {
     hbt_particles q; double box; Kernel phi; hbt_tree_params par;
     void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const {sum_part(tgt, ntgt, src, nsrc, out, 0, ntgt, 0);}
-    /* the same for the targets tgt[i0 .. i1) only, into out[tgt[i] - off] (direct or tree, and the tree, decided on the full sizes: values equal sum's) */
-    void sum_part(const long *tgt, long ntgt, const long *src, long nsrc, double *out, long i0, long i1, long off) const
+
+    bool use_direct(long ntgt, long nsrc) const
     {
-        if(i1 <= i0) return;
-        int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
-        hbt_tree_storage store;
-        if(!direct)
+        return nsrc <= 0 || (double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below;
+    }
+
+    bool build_tree(const long *tgt, long ntgt, const long *src, long nsrc, hbt_tree_storage &store) const
+    {
+        store.build(q, box, src, nsrc, par.leaf_size);
+        if(!(box > 0)) {return true;}
+        double lo[3], hi[3];
+        for(int k = 0; k < 3; k++) {lo[k] = store.lo[k]; hi[k] = store.hi[k];}
+        for(long i = 0; i < ntgt; i++) {for(int k = 0; k < 3; k++)
         {
-            store.build(q, box, src, nsrc, par.leaf_size);
-            if(box > 0)
-            {   /* sources and targets together must span less than half a period */
-                double lo[3], hi[3];
-                for(int k = 0; k < 3; k++) {lo[k] = store.lo[k]; hi[k] = store.hi[k];}
-                for(long i = 0; i < ntgt; i++) {for(int k = 0; k < 3; k++) {const double v = hbt_nearest(q.pos[3 * tgt[i] + k] - store.ref[k], box); if(v < lo[k]) {lo[k] = v;} if(v > hi[k]) {hi[k] = v;}}}
-                for(int k = 0; k < 3; k++) {if(hi[k] - lo[k] >= 0.5 * box) {direct = 1;}}
-            }
-        }
-        if(direct)
-        {
+            const double v = hbt_nearest(q.pos[3 * tgt[i] + k] - store.ref[k], box);
+            if(v < lo[k]) {lo[k] = v;}
+            if(v > hi[k]) {hi[k] = v;}
+        }}
+        for(int k = 0; k < 3; k++) {if(hi[k] - lo[k] >= 0.5 * box) {return false;}}
+        return true;
+    }
+
+    double theta_squared() const {return (par.theta > 0) ? par.theta * par.theta : 0.;}
+
+    void sum_direct_part(const long *tgt, const long *src, long nsrc, double *out, long i0, long i1, long off) const
+    {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 64)
+#pragma omp parallel for schedule(dynamic, 64) if(i1 - i0 > 64)
 #endif
-            for(long i = i0; i < i1; i++) {out[tgt[i] - off] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
-            return;
-        }
-        const hbt_tree_view t = store.view(); const double theta2 = (par.theta > 0) ? par.theta * par.theta : 0.;
+        for(long long i = i0; i < i1; i++) {out[tgt[i] - off] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
+    }
+
+    void sum_tree_part(const hbt_tree_view &t, const long *tgt, double *out, long i0, long i1, long off) const
+    {
+        const double theta2 = theta_squared();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
+#pragma omp parallel for schedule(dynamic, 256) if(i1 - i0 > 256)
 #endif
-        for(long i = i0; i < i1; i++)
+        for(long long i = i0; i < i1; i++)
         {
             const long p = tgt[i]; double xt[3];
-            for(int k = 0; k < 3; k++) {xt[k] = hbt_nearest(q.pos[3 * p + k] - store.ref[k], box);}
+            for(int k = 0; k < 3; k++) {xt[k] = hbt_nearest(q.pos[3 * p + k] - t.ref[k], box);}
             out[p - off] = hbt_tree_walk(t, xt, q.h[p], p, theta2, phi);
         }
+    }
+
+    /* Tree selection uses the full source and target lists even when this rank owns only a slice. */
+    void sum_part(const long *tgt, long ntgt, const long *src, long nsrc, double *out, long i0, long i1, long off) const
+    {
+        if(i1 <= i0) {return;}
+        hbt_tree_storage store;
+        if(use_direct(ntgt, nsrc) || !build_tree(tgt, ntgt, src, nsrc, store)) {sum_direct_part(tgt, src, nsrc, out, i0, i1, off);}
+        else {sum_tree_part(store.view(), tgt, out, i0, i1, off);}
     }
 };
 

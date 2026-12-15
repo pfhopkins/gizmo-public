@@ -29,6 +29,8 @@
 #if defined(GALSF_FB_THERMAL)
 
 #include "../mesh/neighbor_loop_runner.h"   /* nlr_build_active_list, run_neighbor_loop, nlr_default_args */
+#include "../mesh/ghost_writeback.h"        /* ghost_get_num_local */
+#include "../system/gpu_particles_arena.h"  /* gizmo_gpu_memory_is_host_coherent */
 #include "thermal_fb_loop.h"                /* ThermalFBSpec, ThermalFBLocalIn, thermal_fb_local_fill */
 
 
@@ -103,8 +105,14 @@ void thermal_fb_calc(void)
     args.active_list = active_list;
     args.num_active  = num_active;
     args.aux         = &aux;
-    const bool track_shadow = host_walk_shadow_ptr(nullptr) != nullptr;
-    if(track_shadow) {gx_motion_target_begin_call(true);}
+    const bool track_shadow = gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent();
+    if(track_shadow) {
+        if(host_walk_shadow_is_populated()) {
+            const int num_local = ghost_get_num_local();
+            if(num_local > 0 && gx_motion_target_ensure(num_local) != 0) {host_walk_shadow_invalidate();}
+        }
+        gx_motion_target_begin_call(true);
+    }
     run_neighbor_loop<ThermalFBSpec>(args);
     if(track_shadow) {gx_motion_target_consume(0, false);}
 

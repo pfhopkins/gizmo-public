@@ -6,7 +6,7 @@
    and the member and removed lists. Distributed: rank r owns the members of whole blocks [o0, o1) (hbt_dist_own_range; blocks of
    HBT_UNBIND_BLOCK members as in hbt_block_sum) with their velocities, thermal energies, potentials and energies.
    The steps are those of hbt_unbind:
-   - potential: each rank evaluates its own targets (hbt_tree_potential::sum_part; the value of a target does not depend on
+   - potential: each rank evaluates its own targets (the value of a target does not depend on
      which other targets are evaluated);
    - potential minimum: the first minimum in list order (first minima per rank, combined in rank order = list order);
    - frame: mass and position sums from the replicated data in list order; velocity sums per block on the owning rank, the block
@@ -17,6 +17,7 @@
    Communication through hbt_dist_comm (MPI from the caller, hbt_collective_mpi.h). */
 #include <vector>
 #include <functional>
+#include <new>
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
@@ -25,10 +26,15 @@
 struct hbt_dist_comm
 {
     int rank = 0, size = 1;
+    std::function<int(int)> max_status;
     std::function<void(std::vector<long long> &)> sum;   /* element-wise sum over the ranks, in place (same length on all ranks) */
-    std::function<void(const std::vector<double> &, std::vector<double> &)> gather_d;   /* all ranks' vectors concatenated in rank order, on every rank */
-    std::function<void(const std::vector<long long> &, std::vector<long long> &)> gather_ll;
+    /* Concatenate in rank order on every rank, using preallocated receive and count/displacement storage. */
+    std::function<void(const std::vector<double> &, std::vector<double> &, int *, int *)> gather_d;
+    std::function<void(const std::vector<long long> &, std::vector<long long> &, int *, int *)> gather_ll;
 };
+
+/* The max-status vote gives host allocation failure priority over GPU fallback. */
+enum {hbt_dist_gpu_fallback = hbt_unbind_retry_cpu, hbt_dist_host_alloc_failure = 4};
 
 /* members owned by a rank: whole blocks, contiguous, in rank order */
 static inline void hbt_dist_own_range(long n, int rank, int size, long *o0, long *o1)
@@ -42,13 +48,13 @@ static inline uint64_t hbt_dist_key(double x) {uint64_t u; memcpy(&u, &x, 8); re
 static inline double hbt_dist_unkey(uint64_t k) {const uint64_t u = (k >> 63) ? (k & 0x7fffffffffffffffULL) : ~k; double x; memcpy(&x, &u, 8); return x;}
 
 /* value of ascending rank k (0-based) among the keys of all ranks */
-static inline double hbt_dist_select(const std::vector<uint64_t> &key, long long k, const hbt_dist_comm &c)
+static inline double hbt_dist_select(const std::vector<uint64_t> &key, long long k, const hbt_dist_comm &c, std::vector<long long> &h)
 {
     uint64_t prefix = 0; long long rem = k;
     for(int sh = 56; sh >= 0; sh -= 8)
     {
         const uint64_t hi = (sh == 56) ? 0ULL : (~0ULL << (sh + 8));
-        std::vector<long long> h(256, 0);
+        std::fill(h.begin(), h.end(), 0);
         for(uint64_t x : key) {if((x & hi) == prefix) {h[(x >> sh) & 255]++;}}
         c.sum(h);
         int dg = 0;
@@ -59,39 +65,69 @@ static inline double hbt_dist_select(const std::vector<uint64_t> &key, long long
 }
 
 /* Unbinds the set 0 .. n-1. rq: replicated pos, mass, h indexed 0 .. n-1 (vel, utherm unused); [o0, o1): own range
-   (hbt_dist_own_range); vel (3 per member), uth: own members from o0; prov: tree provider over rq. On return d (every rank)
-   holds the bound members in increasing order; pot, energy (own members, indexed from o0) as hbt_unbind leaves them. */
-template <typename Kernel>
+   (hbt_dist_own_range); vel (3 per member), uth: own members from o0; sum_part evaluates the owned targets and returns false
+   on GPU failure. On success d holds the bound members in increasing order; pot, energy (own members, indexed from o0)
+   are as hbt_unbind leaves them. Potential failures return a common status before any potential update. */
+template <typename SumPart>
 static inline long hbt_unbind_dist(const hbt_unbind_params &par, const hbt_particles &rq, long n, long o0, long o1, const double *vel, const double *uth,
-                                   const hbt_tree_potential<Kernel> &prov, const hbt_dist_comm &c, std::vector<long> &d, double *pot, double *energy, hbt_unbind_info *info)
+                                   const SumPart &sum_part, const hbt_dist_comm &c, std::vector<long> &d, double *pot, double *energy, hbt_unbind_info *info)
 {
     info->status = 0; info->iterations = 0; info->last_removed = 0;
-    d.resize(n > 0 ? n : 0);
+    if(n <= 0) {d.clear(); return 0;}
+    std::vector<long> removed;
+    std::vector<double> work, mine, all;
+    std::vector<uint64_t> key;
+    std::vector<long long> rmine, rall, nbad, histogram;
+    std::vector<int> counts, displacements;
+    int alloc_status = 0;
+    try {
+        const long local = o1 - o0;
+        const long local_blocks = (local + HBT_UNBIND_BLOCK - 1) / HBT_UNBIND_BLOCK;
+        const long blocks = (n + HBT_UNBIND_BLOCK - 1) / HBT_UNBIND_BLOCK;
+        const long max_removed = hbt_unbind_limit_rank(par, n);
+        d.resize(n);
+        work.resize(std::max(1L, local));
+        key.reserve(local);
+        /* The receive buffers include the MPI gather's trailing element. */
+        mine.reserve(std::max(2L, 4 * local_blocks));
+        all.reserve(std::max(2L * c.size, 4 * blocks) + 1);
+        rmine.reserve(std::min(local, max_removed));
+        rall.reserve(max_removed + 1);
+        nbad.resize(2);
+        histogram.resize(256);
+        counts.resize(c.size); displacements.resize(c.size);
+    } catch(const std::bad_alloc &) {alloc_status = hbt_dist_host_alloc_failure;}
+    info->status = c.max_status(alloc_status);
+    if(info->status != 0) {return 0;}
     for(long i = 0; i < n; i++) {d[i] = i;}
-    if(n <= 0) {return 0;}
     const double potfac = par.G / par.fac_comov_to_phys;
     long num = n, num_removed = 0, totremoved = 0; int recompute_all = 1, iter = 0;
-    std::vector<long> removed; std::vector<double> work((o1 > o0) ? o1 - o0 : 1), mine, all; std::vector<uint64_t> key; std::vector<long long> rmine, rall;
     long i0 = 0, i1 = 0;
     auto own = [&]() {i0 = (long)(std::lower_bound(d.begin(), d.begin() + num, o0) - d.begin()); i1 = (long)(std::lower_bound(d.begin(), d.begin() + num, o1) - d.begin());};
     do
     {
         own();
+        int status = 0;
+        const long *sources = recompute_all ? d.data() : removed.data();
+        const long nsrc = recompute_all ? num : num_removed;
+        try {
+            if(!sum_part(d.data(), num, sources, nsrc, work.data(), i0, i1, o0)) {status = hbt_dist_gpu_fallback;}
+        } catch(const std::bad_alloc &) {status = hbt_dist_host_alloc_failure;}
+        info->status = c.max_status(status);
+        if(info->status != 0) {return 0;}
         if(recompute_all)
         {
-            prov.sum_part(d.data(), num, d.data(), num, work.data(), i0, i1, o0);
             for(long i = i0; i < i1; i++) {pot[d[i] - o0] = potfac * work[d[i] - o0];}
         }
         else
         {
-            prov.sum_part(d.data(), num, removed.data(), num_removed, work.data(), i0, i1, o0);
             for(long i = i0; i < i1; i++) {pot[d[i] - o0] -= potfac * work[d[i] - o0];}
         }
         long pmin = -1;
         {
             mine.clear();
             if(i1 > i0) {long pl = d[i0]; for(long i = i0 + 1; i < i1; i++) {if(pot[d[i] - o0] < pot[pl - o0]) {pl = d[i];}} mine.push_back(pot[pl - o0]); mine.push_back((double)pl);}
-            c.gather_d(mine, all);
+            c.gather_d(mine, all, counts.data(), displacements.data());
             double pv = 0;
             for(size_t t = 0; t + 1 < all.size(); t += 2) {if(pmin < 0 || all[t] < pv) {pv = all[t]; pmin = (long)all[t + 1];}}
         }
@@ -120,7 +156,7 @@ static inline long hbt_unbind_dist(const hbt_unbind_params &par, const hbt_parti
                     vs.open = 1;
                 }
                 if(vs.open) {mine.push_back((double)b); for(int k = 0; k < 3; k++) {mine.push_back(vs.part[k]);}}
-                c.gather_d(mine, all);
+                c.gather_d(mine, all, counts.data(), displacements.data());
                 hbt_block_sum tot;
                 for(size_t t = 0; t + 3 < all.size(); t += 4) {tot.add_block(&all[t + 1]);}
                 for(int k = 0; k < 3; k++) {v[k] = tot.tot[k];}
@@ -129,7 +165,16 @@ static inline long hbt_unbind_dist(const hbt_unbind_params &par, const hbt_parti
             unbound = 0;
             if(!(mass > 0)) {info->status = 2; break;}
             for(int k = 0; k < 3; k++) {cm[k] = rq.pos[3 * pmin + k] + s[k] / mass; v[k] /= mass;}
-            std::vector<long long> nbad(1, 0); key.clear();
+            const long j = hbt_unbind_limit_rank(par, num);
+            nbad[0] = nbad[1] = 0; key.clear();
+            /* Vote on removed-list growth in the same reduction as nonfinite energies. */
+            const size_t need = removed.size() + j;
+            if(need > removed.capacity())
+            {
+                try {
+                    removed.reserve(std::min((size_t)n, std::max(need, 2 * removed.capacity())));
+                } catch(const std::bad_alloc &) {nbad[1] = 1;}
+            }
             for(long i = i0; i < i1; i++)
             {
                 const long p = d[i];
@@ -138,13 +183,13 @@ static inline long hbt_unbind_dist(const hbt_unbind_params &par, const hbt_parti
                 if(!isfinite(e)) {nbad[0]++;} else {key.push_back(hbt_dist_key(e));}
             }
             c.sum(nbad);
+            if(nbad[1] > 0) {info->status = hbt_dist_host_alloc_failure; return 0;}
             if(nbad[0] > 0) {info->status = 2; break;}
             /* energy of rank j from the top: at most j members leave in this pass */
-            const long j = hbt_unbind_limit_rank(par, num);
-            const double energy_limit = hbt_dist_select(key, (long long)(num - 1 - j), c);
+            const double energy_limit = hbt_dist_select(key, (long long)(num - 1 - j), c, histogram);
             rmine.clear();
             for(long i = i0; i < i1; i++) {const long p = d[i]; const double e = energy[p - o0]; if(e > 0 && e > energy_limit) {rmine.push_back(p);}}
-            c.gather_ll(rmine, rall);
+            c.gather_ll(rmine, rall, counts.data(), displacements.data());
             unbound = (long)rall.size();
             if(unbound > 0)
             {

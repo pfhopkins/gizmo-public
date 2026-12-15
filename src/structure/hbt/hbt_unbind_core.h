@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <vector>
 #include <functional>
+#include <type_traits>
 #include <stdio.h>
 
 #ifndef KOKKOS_INLINE_FUNCTION
@@ -43,9 +44,11 @@ typedef struct
     int max_iter;                 /* potential evaluations before giving up (status 1) */
 } hbt_unbind_params;
 
-/* status: 0 done, 1 iteration limit, 2 invalid input; last_removed: entries of removed[] taken out in the last pass
-   (with status 1, pot[] of the returned members still includes them) */
+/* Local status: 0 done, 1 iteration limit, 2 invalid input, 3 retry on CPU.
+   last_removed counts entries of removed[] taken out in the last pass
+   (with status 1, pot[] of the returned members still includes them). */
 typedef struct {int status; int iterations; long last_removed;} hbt_unbind_info;
+enum {hbt_unbind_retry_cpu = 3};
 
 /* GADGET-4's constants (subfind_unbind.cc:40-41, :231; subfind.h:23; DesLinkNgb 20); frame factors for a static, open box */
 static inline hbt_unbind_params hbt_unbind_params_default(void)
@@ -126,6 +129,9 @@ static inline long hbt_unbind_limit_rank(const hbt_unbind_params &par, long num)
 static inline long hbt_energy_pass_host(const hbt_unbind_params &par, const hbt_particles &q, const long *d, long num, const double *pot, const double *cm, const double *vcm, double *energy, double *work)
 {
     long nbad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:nbad) if(num > 4096)
+#endif
     for(long i = 0; i < num; i++) {energy[d[i]] = hbt_binding_energy(d[i], q, pot[d[i]], cm, vcm, par); work[i] = energy[d[i]]; if(!isfinite(work[i])) {nbad++;}}
     return nbad;
 }
@@ -141,7 +147,8 @@ static inline long hbt_energy_pass(const Provider &, const hbt_unbind_params &pa
    pot, energy, work: indexed by particle (as the arrays in q); removed: room for num entries.
    On return pot and energy hold, for the bound members, the potential and binding energy of the last frame.
    With status 2 the set is returned as it stood and must be discarded.
-   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi. */
+   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi.
+   A provider returning false requests a CPU retry of the original set (status hbt_unbind_retry_cpu). */
 template <typename Provider>
 static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
                               double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
@@ -156,14 +163,23 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
     const long nblk = (long)bstart.size();
     do
     {
+        const long *sources = recompute_all ? d : removed;
+        const long nsrc = recompute_all ? num : num_removed;
+        if constexpr(std::is_void_v<decltype(prov.sum(d, num, sources, nsrc, work))>)
+        {
+            prov.sum(d, num, sources, nsrc, work);
+        }
+        else if(!prov.sum(d, num, sources, nsrc, work))
+        {
+            info->status = hbt_unbind_retry_cpu;
+            return 0;
+        }
         if(recompute_all)
         {
-            prov.sum(d, num, d, num, work);
             for(long i = 0; i < num; i++) {pot[d[i]] = potfac * work[d[i]];}
         }
         else
         {
-            prov.sum(d, num, removed, num_removed, work);
             for(long i = 0; i < num; i++) {pot[d[i]] -= potfac * work[d[i]];}
         }
         long pmin = d[0];

@@ -446,18 +446,56 @@ static inline int mode_b_leaf_may_pass(int j, const double pos[3], double h_q, u
                (tracks_shadow || (leaf ? leaf->Mass : P[j].Mass) > 0);
     }
     const int type = leaf ? leaf->Type : P[j].Type;
-    if(type < 0 || type >= 32 || !(type_mask & (1u << type)) || !(P[j].Mass > 0)) {return 0;}
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type))) {return 0;}
+    const bool stale_shadow = leaf && !tracks_shadow && leaf_time < ti_now;
+    if(!((stale_shadow ? leaf->Mass : P[j].Mass) > 0)) {return 0;}
     double center[3], hw = 0.0;
-    const int motion = particle_motion_envelope(j, P, CellP, ti_now, drift_tables, center, &hw);
-    if(motion == PARTICLE_MOTION_UNBOUNDED) return 1;
     double reach = h_q;
-    if(search_mode == MODE_B_SEARCH_SYMMETRIC) {
-        const double hj = nlr_particle_symmetric_radius_after_drift(j, P, radius_policy) * j_reach_scale;
-        if(hj > reach) reach = hj;
+    double drift_rounding = 0.0;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    if(stale_shadow && leaf_time >= 0 && host_walk_shadow_has_straight_drift(*leaf)) {
+        const double dt = get_drift_factor_impl(leaf_time, ti_now, 1.0, drift_tables);
+        const auto predicted = host_walk_shadow_drift_position(*leaf, dt);
+        double moved = 0.0;
+        for(int k = 0; k < 3; k++) {
+            center[k] = predicted[k];
+            if(!(center[k] - center[k] == 0.0)) {return 1;}
+            moved = std::max(moved, fabs(center[k] - leaf->Pos[k]));
+        }
+        /* The residual width is zero. Keep the envelope's outward rounding allowance. */
+        drift_rounding = motion_envelope_rounding_floor(center, moved);
+        if(search_mode == MODE_B_SEARCH_SYMMETRIC) {
+            int ags_solves = 0;
+            double ags_radius = 0.0, ags_minsoft = 0.0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+            if(radius_policy & (MODE_B_RADIUS_GAS_AGS | MODE_B_RADIUS_NONGAS_AGS)) {
+                ags_solves = (leaf->Flags & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH) != 0;
+                ags_radius = leaf->AgsKernelRadius;
+                /* ags_return_minsoft_P uses the walk's current softening table. */
+                ags_minsoft = All.ForceSoftening[type];
+#ifndef ADAPTIVE_GRAVSOFT_FORALL
+                ags_minsoft = DMIN(All.MinKernelRadius, ags_minsoft);
+#endif
+            }
+#endif
+            const double hj = nlr_symmetric_radius_after_drift_from_fields(
+                type, leaf->KernelRadius, leaf->Softening, ags_solves, ags_radius, ags_minsoft,
+                leaf->Softening, kernel_radius_drift_max_growth_factor(), All.MinKernelRadius,
+                radius_policy) * j_reach_scale;
+            if(hj > reach) {reach = hj;}
+        }
+    } else
+#endif
+    {
+        if(particle_motion_envelope(j, P, CellP, ti_now, drift_tables, center, &hw) == PARTICLE_MOTION_UNBOUNDED) {return 1;}
+        if(search_mode == MODE_B_SEARCH_SYMMETRIC) {
+            const double hj = nlr_particle_symmetric_radius_after_drift(j, P, radius_policy) * j_reach_scale;
+            if(hj > reach) {reach = hj;}
+        }
     }
     /* The exact point-to-box distance: unlike a node, this box bounds one particle, so the circumsphere
        slack of the node test would only admit more drifts. */
-    const double w = hw + motion_envelope_test_slack(center, pos, reach);
+    const double w = (hw + drift_rounding) + motion_envelope_test_slack(center, pos, reach);
     return gx_boxpair_overlap_wrap_and_test(center[0] - pos[0], center[1] - pos[1], center[2] - pos[2],
                                             w, w, w, reach, reach * reach);
 }

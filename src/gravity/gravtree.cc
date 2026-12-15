@@ -589,8 +589,12 @@ gravity_walk_attempt:
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
             if(NextParticle < GravPrimaryLoopLen) {
+                /* Both host walks can read the coherent shadow before any leaf is drifted. */
                 host_walk_shadow_ensure_built();
-#ifdef _OPENMP
+                /* In a GR build where drift can change Mass, the exception's Mass test
+                 * must be serialized with those writes. GR currently disables self-gravity. */
+#if defined(_OPENMP) && !(defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS) && \
+                         (defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GR_TEST_PARTICLE)))
 #pragma omp parallel
 #endif
                 {

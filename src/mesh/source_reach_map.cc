@@ -265,24 +265,35 @@ inline const SourceReachEntry *find_entry(const std::vector<SourceReachEntry> &v
 }
 
 /* Every other rank's top leaf whose cube meets the box (centre c, half widths hw) widened by R: f(leaf, uc, uh), which
- * returns 0 to stop the walk.  Walks the host-RAM snapshot of the replicated top-level tree only, never below a top leaf. */
-template <class F>
-void for_remote_leaves_near(const double c[3], const double hw[3], double R, F &&f)
+ * returns 0 to stop the walk. Returns false on budget cancellation. Walks the host-RAM snapshot of the
+ * replicated top-level tree only, never below a top leaf. */
+template <bool check_budget = false, class F>
+bool for_remote_leaves_near(const double c[3], const double hw[3], double R, F &&f,
+                           double deadline = -1.0, int *stop_all = nullptr)
 {
     const int n_top = (int) g_top_walk.size();
     int idx = (n_top > 0) ? 0 : -1;
+    unsigned int steps = 0;
     while(idx >= 0 && idx < n_top) {
+        if constexpr (check_budget) {
+            if(__atomic_load_n(stop_all, __ATOMIC_RELAXED)) {return false;}
+            if(deadline > 0 && (steps++ & 255) == 0 && wall_seconds() > deadline) {
+                __atomic_store_n(stop_all, 1, __ATOMIC_RELAXED);
+                return false;
+            }
+        }
         const TopTreeWalkNode &tw = g_top_walk[(size_t) idx];
         const double h = (double) tw.half_enclose;
         const int near = map_overlap(tw.center[0] - c[0], tw.center[1] - c[1],
                                      tw.center[2] - c[2], h + hw[0], h + hw[1], h + hw[2], R);
         if(tw.leaf >= 0) {
-            if(near && DomainTask[tw.leaf] != ThisTask) {if(!f(tw.leaf, tw.center, tw.half_len)) {return;}}
+            if(near && DomainTask[tw.leaf] != ThisTask) {if(!f(tw.leaf, tw.center, tw.half_len)) {break;}}
             idx = tw.sib_rel;
         } else {
             idx = near ? tw.next_rel : tw.sib_rel;
         }
     }
+    return true;
 }
 
 struct SourceReachMember {
@@ -307,6 +318,25 @@ struct SourceReachWorkItem {
     double uc[3];
     double uh;
 };
+
+/* The widest member alone can prove that the union exceeds the leaf budget.
+ * Use the true leaf half-length for hits, even though the walk prunes with enclosing bounds. */
+bool widest_member_exceeds_dest_budget(const SourceReachLeafBatch &ld, double deadline, int &stop_all, int &over_time)
+{
+    const SourceReachMember *widest = nullptr;
+    for(const auto &oct : ld.oct) {
+        if(!oct.empty() && (!widest || oct.front().test > widest->test)) {widest = &oct.front();}
+    }
+    if(!widest) {return false;}
+    const double hw[3] = {0, 0, 0};
+    long long hits = 0;
+    over_time = !for_remote_leaves_near<true>(widest->pos, hw, widest->test, [&](int, const double uc[3], double uh) -> int {
+        if(map_overlap(uc[0] - widest->pos[0], uc[1] - widest->pos[1], uc[2] - widest->pos[2],
+                       uh, uh, uh, widest->test)) {hits++;}
+        return hits <= SRM_BUILD_MAX_DESTS_PER_LEAF;
+    }, deadline, &stop_all);
+    return hits > SRM_BUILD_MAX_DESTS_PER_LEAF;
+}
 
 struct SourceReachDoubleAccum {
     int    u_leaf = -1;
@@ -523,6 +553,11 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     }
                     for_remote_leaves_near(tc, thw, chunk_reach_max, [&](int u, const double uc[3], double uh) -> int {
                         if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {over_time = 1; return 0;}
+                        if((long long) chunk_work.size() == SRM_BUILD_MAX_DESTS_PER_LEAF &&
+                           widest_member_exceeds_dest_budget(ld, deadline, stop_all, over_time)) {
+                            leaf_aborted = 1; return 0;
+                        }
+                        if(over_time) {return 0;}
                         if((long long) chunk_work.size() >= SRM_MAX_BATCH_WORK) {over_time = 1; return 0;}
                         SourceReachWorkItem wi;
                         wi.batch_leaf = 0;
@@ -537,6 +572,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     break;
                 }
                 if(over_time) {failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); break;}
+                if(leaf_aborted) {break;}
                 const long long n_work = (long long) chunk_work.size();
                 if(n_work == 0) {continue;}
 
@@ -752,11 +788,16 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 }
                 std::vector<SourceReachWorkItem> &lw = leaf_work[(size_t) b];
                 long long walk_visits = 0;
+                int over_time = 0;
                 for_remote_leaves_near(tc, thw, t_reach_max, [&](int u, const double uc[3], double uh) -> int {
                     if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
-                    if(!cand_pool.take_one()) {
+                    if((long long) lw.size() == SRM_BUILD_MAX_DESTS_PER_LEAF &&
+                       widest_member_exceeds_dest_budget(ld, deadline, stop_all, over_time)) {
+                        aborted[(size_t) s] = 1; return 0;
+                    }
+                    if(over_time || !cand_pool.take_one()) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
                     SourceReachWorkItem wi;
@@ -767,6 +808,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     lw.push_back(wi);
                     return 1;
                 });
+                if(aborted[(size_t) s]) {
+                    const long long discarded = (long long) lw.size();
+                    std::vector<SourceReachWorkItem>().swap(lw);
+                    batch_candidates.fetch_sub(discarded, std::memory_order_relaxed);
+                    for(auto &oct : ld.oct) {std::vector<SourceReachMember>().swap(oct);}
+                }
             } catch(...) {failed = 1;}
         }
         }
@@ -1350,12 +1397,12 @@ void source_reach_map_build(int usable)
                    volume-aborted cold call, require g_vol_censored_release_backoff consecutive mapped trees with
                    !(saved > g_B_all) before releasing the latch, then clear g_E_nogain to 0.0 (not the truncated
                    g_E_off_last) so the next unmapped tree runs without the time-budget cold probe and re-enables the map
-                   whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts (>256 MiB or
-                   INT_MAX overflow) stay armed independently in ghost_exchange.cc and back off the next release. */
+                   whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts stay armed
+                   independently in ghost_exchange.cc and back off the next release. */
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
                        baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
-                       first expensive tree (backoff <= 2), and honor the exponential backoff (4..16) if repeat >256 MiB
+                       first expensive tree (backoff <= 2), and honor the exponential backoff (4..16) if repeat
                        floods prove unmapped trees still abort so persistent flooding runs cannot oscillate */
                     const int cost_thresh = (g_vol_censored_release_backoff <= 2) ? 1 : g_vol_censored_release_backoff;
                     g_vol_censored_nogain_trees++;

@@ -4781,7 +4781,10 @@ int  gx_motion_target_armed(void) {return g_motion_targets_armed;}
 
 void gx_motion_target_consume(int need_device_fence, bool raise_motion)
 {
-    if(!g_motion_targets.counter || !g_motion_targets.list) {return;}
+    if(!g_motion_targets.counter || !g_motion_targets.list) {
+        g_motion_targets_refresh_shadow = false;
+        return;
+    }
     /* Only device callers write through GPU atomics; host-only Mode B callers
      * pass need_device_fence = 0 so they skip an unnecessary device fence. */
     if(need_device_fence) {Kokkos::fence();}

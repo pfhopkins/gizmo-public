@@ -958,6 +958,11 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
     } catch(...) {return false;}
 }
 
+struct ModeBNeighborCacheSnapshot {
+    const void *packed = nullptr;
+    uint32_t epoch = 0;
+};
+
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 namespace {
 struct ModeBNeighborIndexCache {
@@ -971,6 +976,17 @@ struct ModeBNeighborIndexCache {
     std::vector<size_t> row_offsets;
     std::vector<int> pair_slots;
     std::vector<int> unique_indices;
+
+    int find_slot(int j) const
+    {
+        const size_t mask = table.size() - 1;
+        size_t h = ((uint32_t)j * 2654435761u) & mask;
+        while(table[h].epoch == current_epoch) {
+            if(table[h].key == j) {return table[h].slot;}
+            h = (h + 1) & mask;
+        }
+        return -1;
+    }
 
     template<typename GetCandSpan>
     bool build(int n, int local_count, const GetCandSpan& get_cands)
@@ -986,8 +1002,8 @@ struct ModeBNeighborIndexCache {
         const bool resized = need_cap > table.size();
         if(resized) {
             table.assign(need_cap, HashSlot{0, -1, -1});
-            current_epoch = 1;
-        } else if(++current_epoch == 0) {
+        }
+        if(++current_epoch == 0) {
             for(auto& e : table) {e.epoch = 0;}
             current_epoch = 1;
         }
@@ -1026,7 +1042,6 @@ struct ModeBNeighborIndexCache {
             std::vector<HashSlot>().swap(table);
             std::vector<int>().swap(pair_slots);
             std::vector<int>().swap(unique_indices);
-            current_epoch = 0;
         }
         return reuse_ok;
     }
@@ -1040,47 +1055,65 @@ struct NlrHasModeBCacheEntry : std::false_type {};
 template<typename Spec>
 struct NlrHasModeBCacheEntry<Spec, std::void_t<typename Spec::ModeBCacheEntry>> : std::true_type {};
 
+template<typename Spec>
+constexpr bool nlr_mode_b_cache_eligible = NlrHasModeBCacheEntry<Spec>::value &&
+    Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+    !nlr_spec_writes_neighbour_motion_v<Spec> &&
+    !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
+
 template<typename Entry>
 struct ModeBNeighborEntries {
     std::vector<Entry> host;
     Kokkos::View<Entry*, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned;
     Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> indices;
+    Kokkos::View<Entry*, GIZMO_KOKKOS_DEVICE_SPACE> dev_entries;
     bool device_in_use = false;
 
     template<typename Spec, typename DeviceCtx>
     const Entry* pack_device(const DeviceCtx& ctx, const std::vector<int>& unique)
     {
         using Exec = Kokkos::DefaultExecutionSpace;
-        if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_DEVICE_SPACE>::accessible &&
+                      Kokkos::SpaceAccessibility<Kokkos::DefaultHostExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
             const int count = (int)unique.size();
             if(count < 1024 || gizmo_gpu_default_space_is_host()) {return nullptr;}
-            if(indices.extent(0) < unique.size() && !gizmo_device_has_room(unique.size() * sizeof(int), 0.5)) {
-                return nullptr;
-            }
             struct BusyGuard {
                 bool& f;
                 explicit BusyGuard(bool& flag) : f(flag) {f = true;}
                 ~BusyGuard() {f = false;}
             } guard(device_in_use);
+            const bool grow_indices = indices.extent(0) < unique.size();
+            const bool grow_entries = dev_entries.extent(0) < unique.size();
+            const size_t bytes = unique.size() * ((grow_indices ? sizeof(int) : 0) + (grow_entries ? sizeof(Entry) : 0));
+            if(bytes && !gizmo_device_has_room(bytes, 0.5)) {return nullptr;}
             GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Exec exec;
             try {
                 if(pinned.extent(0) < unique.size()) {
                     pinned = decltype(pinned)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_entries"), count);
                 }
-                if(indices.extent(0) < unique.size()) {
+                if(grow_indices) {
                     indices = decltype(indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_indices"), count);
                 }
+                if(grow_entries) {
+                    dev_entries = decltype(dev_entries)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_device_entries"), count);
+                }
                 int *d_indices = indices.data();
+                Entry *dst = dev_entries.data();
                 using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_indices, count),
+                Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_indices, count),
                                   Kokkos::View<const int*, Kokkos::HostSpace, Mem>(unique.data(), count));
-                Entry *dst = pinned.data();
-                Kokkos::parallel_for("modeb_cache_pack", Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(0, count),
+                Kokkos::parallel_for("modeb_cache_pack", Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(exec, 0, count),
                     KOKKOS_LAMBDA(int k) {Spec::pack_mode_b_cache_entry(ctx, d_indices[k], dst[k]);});
-                Kokkos::fence("modeb_cache_pack");
-                if(gizmo_gpu_check_last_error("modeb_cache_pack", count, 0) == 0) {return dst;}
+                using HostEntries = Kokkos::View<Entry*, Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>;
+                using DeviceEntries = Kokkos::View<const Entry*, Kokkos::LayoutRight, GIZMO_KOKKOS_DEVICE_SPACE, Mem>;
+                const HostEntries pinned_sub(pinned.data(), count);
+                const DeviceEntries dev_sub(dst, count);
+                Kokkos::deep_copy(exec, pinned_sub, dev_sub);
+                exec.fence("modeb_cache_pack");
+                if(gizmo_gpu_check_last_error("modeb_cache_pack", count, 0) == 0) {return pinned.data();}
             } catch(...) {
-                Kokkos::fence("modeb_cache_pack_recover");
+                exec.fence("modeb_cache_pack_recover");
             }
         }
         return nullptr;
@@ -1103,9 +1136,10 @@ int nlr_trim_mode_b_cache_for()
 {
     if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
         auto& entries = mode_b_neighbor_entries<typename Spec::ModeBCacheEntry>;
-        if(!entries.device_in_use && entries.indices.extent(0) > 0) {
+        if(!entries.device_in_use && (entries.indices.extent(0) > 0 || entries.dev_entries.extent(0) > 0)) {
             Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
             entries.indices = {};
+            entries.dev_entries = {};
             return 1;
         }
     }
@@ -1144,7 +1178,9 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                                                   GetCandSpan&& get_cands,
                                                   typename Spec::AccumData *accums,
                                                   const typename Spec::CallScalars& cs,
-                                                  EvalOMPPolicy eval_policy)
+                                                  EvalOMPPolicy eval_policy,
+                                                  ModeBNeighborCacheSnapshot *retain = nullptr,
+                                                  const void *local_epoch_entries = nullptr)
 {
     using NeighborData = typename Spec::NeighborData;
     using ScatterData  = typename Spec::ScatterData;
@@ -1298,20 +1334,24 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
     };
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    /* Cached inputs must be invariant during evaluation. A Spec that writes a
-     * separate field (sink_env1's formation veto) still writes through live ctx.P. */
-    constexpr bool cache_eligible = NlrHasModeBCacheEntry<Spec>::value &&
-        Spec::write_pattern == WritePattern::ActiveReduceOnly &&
-        !nlr_spec_writes_neighbour_motion_v<Spec> &&
-        !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
-    if constexpr (cache_eligible) {
+    if constexpr (nlr_mode_b_cache_eligible<Spec>) {
+        using Entry = typename Spec::ModeBCacheEntry;
+#ifdef _OPENMP
+        if(local_epoch_entries && N == 1 && omp_in_parallel()) {
+            const auto *packed = static_cast<const Entry *>(local_epoch_entries);
+            evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
+                const int slot = mode_b_neighbor_indices.find_slot(j);
+                return slot >= 0 ? Spec::load_neighbor_cached(ctx, j, packed[slot]) : load_neighbor(aa, k, j, active);
+            });
+            return;
+        }
+#endif
         /* The shared cache must stay outside OpenMP regions, including serialized ones. */
         if(N >= 2 &&
 #ifdef _OPENMP
            !omp_in_parallel() && omp_get_level() == 0 &&
 #endif
            ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
-            using Entry = typename Spec::ModeBCacheEntry;
             auto& cache = mode_b_neighbor_indices;
             auto& entries = mode_b_neighbor_entries<Entry>;
             const Entry *packed = nullptr;
@@ -1331,6 +1371,7 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                 }
             } catch(const std::bad_alloc &) {}
             if(packed) {
+                if(retain) {*retain = {packed, cache.current_epoch};}
                 evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
                     const int slot = cache.pair_slots[cache.row_offsets[aa] + k];
                     return slot >= 0 ? Spec::load_neighbor_cached(ctx, j, packed[slot]) : load_neighbor(aa, k, j, active);
@@ -1341,6 +1382,7 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
     }
 #endif
 
+    (void)retain; (void)local_epoch_entries;
     evaluate(load_neighbor);
 }
 
@@ -1351,7 +1393,8 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
                                        const std::vector<std::vector<int>>& per_active_cands,
                                        typename Spec::AccumData *accums,
                                        const typename Spec::CallScalars& cs,
-                                       EvalOMPPolicy eval_policy)
+                                       EvalOMPPolicy eval_policy,
+                                       ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     evaluate_pairs_post_drift_with_getter<Spec>(
         ctx, actives, N,
@@ -1359,7 +1402,7 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
             const auto& v = per_active_cands[aa];
             return {v.data(), (int)v.size()};
         },
-        accums, cs, eval_policy);
+        accums, cs, eval_policy, retain);
 }
 
 /* ============================================================================
@@ -1709,7 +1752,8 @@ struct NlrPeerAnswerHostWalk {
                        NlrModeBPeerIterCache *peer_cache = nullptr,
                        const std::vector<NlrModeBPeerIterCache::Key> *peer_cache_keys = nullptr,
                        bool peer_cache_populate = true,
-                       bool peer_cache_exact_match = false)
+                       bool peer_cache_exact_match = false,
+                       ModeBNeighborCacheSnapshot *retain = nullptr)
     {
         const int K = (int)peer_actives.size();
         if(K <= 0) return;
@@ -1807,7 +1851,7 @@ struct NlrPeerAnswerHostWalk {
                         const auto &v = cand_miss[mi];
                         return {v.data(), (int)v.size()};
                     },
-                    peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
+                    peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction, retain);
                 return;
             }
         }
@@ -1832,7 +1876,7 @@ struct NlrPeerAnswerHostWalk {
 
         /* Evaluate PEER queries post-drift -> peer_replies, shipped back to home rank. */
         evaluate_pairs_post_drift<Spec>(ctx, peer_actives.data(), K,
-                                          cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
+                                          cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction, retain);
     }
 };
 
@@ -1852,10 +1896,11 @@ static void nlr_motion_targets_open(void)
             endrun(90001040);
             return;
         }
-#ifdef COMPUTE_JERK_IN_GRAVTREE
-        const bool refresh_shadow = host_walk_shadow_is_populated();
+        const bool coherent_shadow = gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent();
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        const bool refresh_shadow = coherent_shadow;
 #else
-        const bool refresh_shadow = nlr_spec_writes_neighbour_mass<Spec>::value && host_walk_shadow_is_populated();
+        const bool refresh_shadow = nlr_spec_writes_neighbour_mass<Spec>::value && coherent_shadow;
 #endif
         gx_motion_target_begin_call(refresh_shadow);
     }
@@ -2326,7 +2371,8 @@ static void mode_b_remote_evaluate_into_buffer(
     bool populate_cache = true,                       /* false for read-only consumer hits */
     int iter_index = 0,                               /* current iteration (envelope inflation applies at iter > 0) */
     NlrModeBPeerIterCache *peer_cache = nullptr,      /* optional receiver-side cross-iter/step candidate cache */
-    bool peer_cache_populate = true)                  /* false for read-only peer-cache consumers */
+    bool peer_cache_populate = true,                 /* false for read-only peer-cache consumers */
+    ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -2836,7 +2882,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     const auto& v = cand_self_tree[mi];
                     return {v.data(), (int)v.size()};
                 },
-                accums_out, cs, EvalOMPPolicy::AllowProduction);
+                accums_out, cs, EvalOMPPolicy::AllowProduction, retain);
             if(progress_xch) {progress_xch->progress();}
         }
     };
@@ -3055,7 +3101,7 @@ static void mode_b_remote_evaluate_into_buffer(
                                                 use_peer_cache ? peer_cache : nullptr,
                                                 use_peer_cache ? &peer_cache_keys : nullptr,
                                                 peer_cache_populate,
-                                                kSymPeerCache);
+                                                kSymPeerCache, retain);
             {
                 std::vector<std::vector<XReply>> replies_for_group(group_peers.size());
                 for(size_t gi = 0; gi < group_peers.size(); gi++) {
@@ -7197,7 +7243,8 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
 template <typename Spec>
 static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg,
                                                      NlrModeBFixedIterCache *iter_cache = nullptr,
-                                                     NlrModeBPeerIterCache *peer_cache = nullptr)
+                                                     NlrModeBPeerIterCache *peer_cache = nullptr,
+                                                     ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     using AccumData = typename Spec::AccumData;
 
@@ -7271,7 +7318,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
         (n_dispatch > 0) ? subgroup_slots.data() : nullptr,
         /*populate_cache=*/true,
         drv.iter_index,
-        peer_cache);
+        peer_cache, true, retain);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
@@ -10510,7 +10557,8 @@ struct NlrModeBPendingSlot {
  * cache admission order when packing accounts for unpruned export nodes. */
 template <typename Spec>
 static int nlr_mode_b_advance_local_slot(NlrIterDriver<Spec>& drv,
-                                        const NlrModeBFixedIterCache& cache, int slot)
+                                        const NlrModeBFixedIterCache& cache, int slot,
+                                        const void *local_epoch_entries)
 {
     constexpr int sg = 0;
     const int i = drv.args.subgroups[sg].active_indices[slot];
@@ -10529,7 +10577,7 @@ static int nlr_mode_b_advance_local_slot(NlrIterDriver<Spec>& drv,
         const int *cands = count > 0 ? cache.cand_data.data() + cache.cand_off[slot] : nullptr;
         evaluate_pairs_post_drift_with_getter<Spec>(drv.ctx, &a, 1,
             [&](int) {return std::make_pair(cands, count);},
-            &accum, drv.cs, EvalOMPPolicy::ForceSerialReference);
+            &accum, drv.cs, EvalOMPPolicy::ForceSerialReference, nullptr, local_epoch_entries);
         const AfterIterContext<Spec> ctx{
             drv.args, sg, slot, call_slot, i, iter, radius, drv.cs, drv.scratch_uvm[sg][slot], drv.ctx
         };
@@ -11043,6 +11091,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * same DispatchPath::ModeB_HostWalker label; the per-subgroup helper
          * picks local vs remote based on NTask. Mode A iter is still
          * hard-stubbed at the path-selection block. */
+        ModeBNeighborCacheSnapshot mode_b_snapshot;
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             /* Skip globally-converged subgroups. Saves
              * per-iter no-op collectives. On iter 0 global_active_per_sg
@@ -11068,7 +11117,13 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                     if (NTask == 1) {
                         nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg, icache);
                     } else {
-                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache);
+                        ModeBNeighborCacheSnapshot *retain = nullptr;
+#if defined(_OPENMP) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+                        if constexpr (local_epochs && nlr_mode_b_cache_eligible<Spec>) {
+                            if(drv.iter_index == 0 && args.num_subgroups == 1) {retain = &mode_b_snapshot;}
+                        }
+#endif
+                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache, retain);
                     }
                     break;
                 }
@@ -11289,13 +11344,24 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         mode_b_pending.erase(keep, mode_b_pending.end());
                     }
                     const int pending = (int)mode_b_pending.size();
+                    const void *local_epoch_entries = nullptr;
+#if defined(_OPENMP) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+                    /* Packing follows drift. Later peer drifts skip these already-current rows,
+                     * and caches rebuilt by a peer batch have their own epoch. The local epoch
+                     * changes only slot state, so it can borrow the final packed rows until join. */
+                    if(mode_b_snapshot.packed && mode_b_snapshot.epoch == mode_b_neighbor_indices.current_epoch &&
+                       !mode_b_neighbor_indices.table.empty()) {
+                        local_epoch_entries = mode_b_snapshot.packed;
+                    }
+#endif
+                    mode_b_snapshot = {};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n))
 #endif
                     for(int k = 0; k < pending; k++) {
                         auto &p = mode_b_pending[k];
                         if(p.next_iter == drv.iter_index) {
-                            p.next_iter = nlr_mode_b_advance_local_slot(drv, mode_b_iter_caches[0], p.slot);
+                            p.next_iter = nlr_mode_b_advance_local_slot(drv, mode_b_iter_caches[0], p.slot, local_epoch_entries);
                         }
                     }
                     mode_b_pending.erase(std::remove_if(mode_b_pending.begin(), mode_b_pending.end(),

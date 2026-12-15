@@ -234,8 +234,8 @@ void do_hermite_prediction(void)
             }
 #endif
             P[i].Pos = P[i].OldPos + (P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/3)) * (dt_grav/2)) * dt_grav;
-            host_walk_shadow_update_particle(i);
             P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/2)) * dt_grav;
+            host_walk_shadow_update_particle(i);
 		}}} // for (int _apl : ActiveParticleList)
     mark_hermite_positions_written();
 }
@@ -259,7 +259,6 @@ void do_hermite_correction(void) // corrector step
                     double dt_grav = get_gravkick_factor(tstart, tend, i, 0);
                     P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].GravAccel) * (dt_grav * 0.5) + (P[i].OldJerk - P[i].GravJerk) * (dt_grav * dt_grav / 12);
                     P[i].Pos = P[i].OldPos + (P[i].Vel + P[i].OldVel) * (dt_grav * 0.5) + (P[i].Hermite_OldAcc - P[i].GravAccel) * (dt_grav * dt_grav / 12);
-                    host_walk_shadow_update_particle(i);
 #ifdef PMGRID
                     //Add the long-range kick from the second half-step, if necessary (since we are overwriting the previous kick operations with the Hermite scheme)
                     if(All.PM_Ti_endstep == All.Ti_Current)	/* need to do long-range kick */
@@ -268,6 +267,7 @@ void do_hermite_correction(void) // corrector step
                         P[i].Vel += P[i].GravPM * dt_grav_pm;
                     }
 #endif
+                    host_walk_shadow_update_particle(i);
 		}}} //     for (int _apl : ActiveParticleList)
     mark_hermite_positions_written();
     if(gas_corrected > 0) {gpu_sidx_notify_owned_changed();}

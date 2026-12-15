@@ -1792,7 +1792,7 @@ static void gx_walk_export_discover(
      * (before payload alloc/Alltoallv) and the receiver walk by the map's estimated cost.
      * Any rank exceeding probe_budget stops its walk and votes through the collective gate
      * below so every rank builds the map and retries once with allow_cold_probe=0. */
-    const double probe_budget = (allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
+    const double probe_budget = (allow_cold_probe > 0 && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
     const auto probe_tp0 = std::chrono::steady_clock::now();
     auto gx_probe_elapsed = [probe_tp0]() -> double {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_tp0).count();
@@ -1983,30 +1983,46 @@ static void gx_walk_export_discover(
      * collectively here, build the source-reach map, and retry once with allow_cold_probe=0.
      * Encode probe_stopped=2 for volume-triggered stops so source_reach_map never treats the
      * truncated duration as an uncensored off-rate. */
+    const long long envelope_count = (long long) tot_s + tot_r;
+    const long long envelope_size = sizeof(struct gx_export_envelope_t);
+    const long long env_bytes = env_range_ok ? envelope_count * envelope_size : 0;
+    const bool can_retry_with_srm = (allow_cold_probe > 0) && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
     if(!probe_stopped) {
-        const long long env_bytes = ((long long)(tot_s > 0 ? tot_s : 0) + (long long)(tot_r > 0 ? tot_r : 0))
-                                    * (long long)sizeof(struct gx_export_envelope_t);
-        if(probe_budget > 0.0) {
-            long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
-            if(max_recv < 262144LL) {max_recv = 262144LL;}
-            if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
-                probe_stopped = 2;
-            }
-        } else if(allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now() &&
-                  (!env_range_ok || env_bytes > (256LL << 20))) {
-            /* Hard memory-safety net when the time-budget cold probe is disarmed (g_E_nogain >= 0):
-             * abort before allocating >256 MiB or overflowing int MPI displacements whenever a map
-             * can be built on this step and retried cleanly. */
+        const long long query_floor = (n_local_queries > 65536LL) ? (long long) n_local_queries : 65536LL;
+        const bool high_fanout = envelope_count > 4LL * query_floor;
+        if(can_retry_with_srm &&
+           (!env_range_ok || env_bytes > (1024LL << 20) ||
+            (env_bytes > (256LL << 20) && high_fanout))) {
+            /* Cap both transport size and disproportionate >256 MiB fan-out without false-tripping small exchanges. */
             probe_stopped = 2;
         }
     }
     {
-        int range_probe_loc[2] = {env_range_ok, probe_stopped ? 0 : 1};
-        int range_probe_all[2] = {0, 0};
-        MPI_Allreduce(range_probe_loc, range_probe_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(range_probe_all[1] == 0) {
-            /* At least one rank hit the cold-probe time or envelope-volume budget during the
-             * sender walk: abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
+        /* The headroom probe is collective, including ranks with no local envelopes. */
+        const long long alloc_bytes = env_range_ok ? (env_bytes + ((tot_s == 0) + (tot_r == 0)) * envelope_size) : 0;
+        const long long headroom_bytes = (search_mode != NGB_SEARCH_ONEWAY) ? (2LL * alloc_bytes) : alloc_bytes;
+        long long node_headroom_bytes = headroom_bytes;
+        if(GizmoNodeComm != MPI_COMM_NULL) {
+            MPI_Allreduce(&headroom_bytes, &node_headroom_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+        }
+        int range_probe_loc[4] = {env_range_ok, probe_stopped ? 0 : 1, can_retry_with_srm, node_headroom_bytes <= (256LL << 20)};
+        int range_probe_all[4] = {};
+        MPI_Allreduce(range_probe_loc, range_probe_all, 4, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(range_probe_all[0] && range_probe_all[1] && !range_probe_all[3]) {
+            if(!gizmo_node_headroom_admits(headroom_bytes)) {
+                if(range_probe_all[2]) {
+                    probe_stopped = 2;
+                } else {
+                    gx_clear_and_trim_sender_scratch();
+                    free(sc); free(sd); free(rc); free(rd);
+                    if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
+                    return;
+                }
+            }
+        }
+        if(range_probe_all[1] == 0 || probe_stopped == 2) {
+            /* A cold-probe limit or the headroom check triggered an SRM retry.
+             * Abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
              * the stopped-probe vote through the existing source-reach gate, build the map now,
              * and retry once with allow_cold_probe=0. */
             gx_clear_and_trim_sender_scratch();

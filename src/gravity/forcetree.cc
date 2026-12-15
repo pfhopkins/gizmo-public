@@ -2962,6 +2962,18 @@ void force_treewalk_begin_stellar_source_cache(void)
 #define GRAV_WALK_MEMBER_IN_PLAY (-2)   /* resume_at value of a member taking part in the traversal (-1 is a valid tree index meaning "end of walk") */
 #define GRAV_WALK_MEMBER_NEVER   (-3)   /* resume_at value of a member that never takes part */
 
+struct GravWalkLeafState {
+    const HostWalkShadowParticle *shadow;
+    integertime time;
+    int type;
+};
+
+struct GravWalkLeafSource {
+    Vec3<double> pos, vel;
+    double mass;
+    GravWalkLeafState state;
+};
+
 /* Per-thread workspace of a packet walk: the members, the run of accepted records, and one
  * mask word set per record naming the members that accepted it. Members and masks are sized
  * from the packet capacity the caller chose, so a large configured packet size costs nothing
@@ -2974,6 +2986,7 @@ size_t force_treewalk_workspace_bytes_per_thread(int cap)
     if(cap < 1) {cap = 1;}
     return grav_walk_round64(cap * sizeof(struct grav_walk_member_t))
          + grav_walk_round64(GRAVTREE_WALK_RECORD_CHUNK * sizeof(grav_walk_record_t))
+         + grav_walk_round64(GRAVTREE_WALK_RECORD_CHUNK * sizeof(GravWalkLeafSource))
          + grav_walk_round64((size_t) GRAVTREE_WALK_RECORD_CHUNK * grav_walk_mask_words(cap) * sizeof(unsigned long long))
          + grav_walk_round64(2 * grav_walk_mask_words(cap) * sizeof(unsigned long long))
 #if defined(RT_USE_GRAVTREE) || defined(COSMIC_RAY_SUBGRID_LEBRON)
@@ -3014,32 +3027,104 @@ struct TreeLeafDirtyBatch {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-void tree_leaf_bring_current_slow(int i, integertime time, const HostWalkShadowParticle *shadow,
-                                  TreeLeafDirtyBatch &dirty)
+void tree_leaf_bring_current(int i, integertime time, TreeLeafDirtyBatch &dirty)
 {
-    const integertime *clock = shadow ? &shadow->Ti_current : &P[i].Ti_current;
     bool drifted = false;
     {
         std::lock_guard<std::mutex> guard(
             tree_leaf_drift_locks[(unsigned int)i & (TREE_LEAF_DRIFT_LOCKS - 1)].mtx);
-        drifted = __atomic_load_n(&P[i].Ti_current, __ATOMIC_ACQUIRE) != time;
-        if(drifted) {
-            /* The host drift publishes P's clock after its fields, then packs and
-             * publishes the shadow clock. Readers acquire the clock of their view. */
-            drift_particle(i, time);
-        } else if(shadow && __atomic_load_n(clock, __ATOMIC_RELAXED) != time) {
-            host_walk_shadow_update_particle(i);
-        }
+        drifted = __atomic_load_n(&P[i].Ti_current, __ATOMIC_ACQUIRE) < time;
+        if(drifted) {drift_particle(i, time);}
     }
     if(drifted) {dirty.add(i);}
 }
 
-inline void tree_leaf_bring_current(int i, integertime time, const HostWalkShadowParticle *shadow,
-                                    TreeLeafDirtyBatch &dirty)
+/* Inspect each visited leaf before the target-specific acceptance test. An exceptional
+ * drift repacks the shadow after publishing the live clock. Read that shadow only after
+ * it publishes the walk time. */
+inline GravWalkLeafState grav_walk_leaf_state(int i, integertime time, const HostWalkShadowParticle *shadow,
+                                              TreeLeafDirtyBatch &dirty)
 {
-    const integertime *clock = shadow ? &shadow->Ti_current : &P[i].Ti_current;
-    if(__atomic_load_n(clock, __ATOMIC_ACQUIRE) == time) {return;}
-    tree_leaf_bring_current_slow(i, time, shadow, dirty);
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+    const bool may_repack = true;
+#else
+    const bool may_repack = false
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        || P[i].Type == 5
+#endif
+#if (defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS)) || (defined(RT_USE_GRAVTREE) && defined(RT_FREEFREE))
+        || P[i].Type == 0
+#endif
+        ;
+#endif
+    if(shadow && may_repack && __atomic_load_n(&shadow->Ti_current, __ATOMIC_ACQUIRE) != time) {shadow = nullptr;}
+    if(shadow && (shadow->Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK)) {shadow = nullptr;}
+    integertime source_time = __atomic_load_n(shadow ? &shadow->Ti_current : &P[i].Ti_current, __ATOMIC_ACQUIRE);
+    if(source_time > time) {endrun(90001051);}
+    const int type = shadow ? shadow->Type : P[i].Type;
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+    const bool needs_drift = source_time < time;
+#else
+    const bool needs_drift = source_time < time && (false
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        || (type == 5 && is_super_timestepped_sink(i, P))
+#endif
+#if defined(RT_USE_GRAVTREE) && defined(RT_FREEFREE)
+        || type == 0
+#elif defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS)
+        || (type == 0 && P[i].Mass > 0)
+#endif
+        );
+#endif
+    if(needs_drift) {
+        tree_leaf_bring_current(i, time, dirty);
+        source_time = time;
+    }
+    return {shadow, source_time, type};
+}
+
+template<bool need_velocity>
+inline GravWalkLeafSource grav_walk_leaf_source(int i, const GravWalkLeafState &state, integertime time,
+                                                const DriftKickTableView &tables)
+{
+    GravWalkLeafSource out = {};
+    out.state = state;
+    const auto *leaf = state.shadow;
+    if(state.time >= time) {
+        out.pos = leaf ? Vec3<double>{leaf->Pos[0], leaf->Pos[1], leaf->Pos[2]} : P[i].Pos;
+        out.mass = leaf ? leaf->Mass : P[i].GravitatingMass();
+        if constexpr (need_velocity) {
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+            out.vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : P[i].Vel;
+#else
+            out.vel = P[i].Vel;
+#endif
+        }
+        return out;
+    }
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    if(leaf && host_walk_shadow_has_straight_drift(*leaf)) {
+        out.pos = host_walk_shadow_drift_position(*leaf, get_drift_factor_impl(state.time, time, 1.0, &tables));
+        if constexpr (need_velocity) {out.vel = Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]};}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        out.mass = leaf->Mass > 0 ? leaf->Mass : 0.0;
+#else
+        out.mass = leaf->Mass;
+#endif
+        return out;
+    }
+#endif
+    particle_motion_prediction motion(P, CellP, i);
+    predict_particle_motion(motion, time, &tables);
+    out.pos = motion.pos_;
+    if constexpr (need_velocity) {out.vel = motion.vel_;}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    const volatile int source_gravitates = P[i].GravitatingMass() > 0;
+    out.mass = source_gravitates ? motion.mass_ : 0.0;
+#else
+    out.mass = motion.mass_;
+#endif
+    return out;
 }
 }
 
@@ -3056,9 +3141,8 @@ inline void tree_leaf_bring_current(int i, integertime time, const HostWalkShado
  * aggregates that arrived without children) never descend and are judged per member as
  * before.
  *
- * Every source is drifted during the traversal, once, before any record naming it is
- * appended, and drifting is idempotent within a step, so the state an element is evaluated
- * at is the state it had when it was accepted, whichever member accepted it.
+ * Each accepted leaf record carries one prediction at the walk time, shared by every
+ * member that accepted it. Nodes are brought to the walk time before acceptance.
  *
  * Nothing a packet of several targets produces reaches the particles, the cost counters or
  * the import diagnostics until the whole packet has completed. A packet that meets a
@@ -3074,6 +3158,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     struct NODE *nop = 0;
     int no, nexp, task, treeBase = All.TreeNodeIndexBase, treeSlots = All.TreeParticleSlots;
     long bunchSize = All.BunchSize; int maxNodes = MaxNodes; int maxForeignNodes = MaxForeignNodes; integertime ti_Current = All.Ti_Current;    /* maxForeignNodes shifts pseudo-particle range above the foreign-node range */
+    const DriftKickTableView drift_tables = drift_kick_table_view_host();
     const int target = targets[0];   /* the target the import detector records for a packet of one (n_targets == 1 is the only case that reaches it) */
 #ifdef RT_USE_TREECOL_FOR_NH
     double angular_bin_size = 4*M_PI / RT_USE_TREECOL_FOR_NH;
@@ -3114,6 +3199,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     char *ws = (char *) workspace;
     struct grav_walk_member_t *members = (struct grav_walk_member_t *) ws; ws += grav_walk_round64(cap * sizeof(struct grav_walk_member_t));
     grav_walk_record_t *records = (grav_walk_record_t *) ws; ws += grav_walk_round64(GRAVTREE_WALK_RECORD_CHUNK * sizeof(grav_walk_record_t));
+    GravWalkLeafSource *leaf_sources = (GravWalkLeafSource *) ws; ws += grav_walk_round64(GRAVTREE_WALK_RECORD_CHUNK * sizeof(GravWalkLeafSource));
     unsigned long long *masks = (unsigned long long *) ws; ws += grav_walk_round64((size_t) GRAVTREE_WALK_RECORD_CHUNK * mask_words * sizeof(unsigned long long));
     /* the node's scratch masks: one word each for a packet of one (a register), otherwise a word per
        64 members the workspace holds, kept in the workspace */
@@ -3355,38 +3441,15 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
                 if(no < treeSlots) /* this is a particle, we will use it */
                 {
-                    const HostWalkShadowParticle *candidate = walk_shadow && no < shadow_n ? &walk_shadow[no] : nullptr;
-                    if((candidate ? __atomic_load_n(&candidate->Ti_current, __ATOMIC_ACQUIRE)
-                                  : __atomic_load_n(&P[no].Ti_current, __ATOMIC_ACQUIRE)) != ti_Current) {endrun(90001051);}
-                    const HostWalkShadowParticle *leaf = candidate && !(candidate->Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK)
-                        ? candidate : nullptr;
-                    const int src_type = leaf ? leaf->Type : P[no].Type;
-                    Vec3<double> src_pos = leaf ? Vec3<double>{leaf->Pos[0], leaf->Pos[1], leaf->Pos[2]} : P[no].Pos;
-#if defined(COMPUTE_JERK_IN_GRAVTREE)
-                    Vec3<double> src_vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : Vec3<double>(P[no].Vel);
-#elif defined(HERMITE_INTEGRATION)
-                    Vec3<double> src_vel = P[no].Vel;
-#endif
-#ifdef HERMITE_INTEGRATION
-                    /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
-                       step is second-order wrong where it stands; evaluate it from its own start-of-step
-                       state instead. Single sources only: one absorbed into a node multipole still
-                       contributes from the node's drifted centre of mass. Under
-                       SINGLE_STAR_DIRECT_GRAVITY_RADIUS the close star pairs this matters most for are
-                       force-opened to singles and so do take this branch. Nothing is written back. */
-                    if(hermite_source_needs_prediction(no, P, HermiteWalk)) {
-                        hermite_predict_source_state(no, P, HermiteWalk, &HermiteWalkTables, src_pos, src_vel);
-                    }
-#endif
+                    const auto &source = leaf_sources[irec];
+                    const auto *leaf = source.state.shadow;
+                    const int src_type = source.state.type;
+                    const Vec3<double> &src_pos = source.pos;
                     dr = src_pos - pos;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     src.is_stellar_source = (ptype == 4 && src_type == 4) ? 1 : 0;
                     if(src.is_stellar_source) {
-#if defined(HERMITE_INTEGRATION) || defined(COMPUTE_JERK_IN_GRAVTREE)
-                        src.stellar_velocity = src_vel;
-#else
-                        src.stellar_velocity = P[no].Vel;
-#endif
+                        src.stellar_velocity = source.vel;
 #ifdef BOX_SHEARING
                         NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, src_pos, src.stellar_velocity, -1);
 #endif
@@ -3394,28 +3457,21 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
-                    mass = leaf ? leaf->Mass : P[no].GravitatingMass();
+                    mass = source.mass;
 
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
                     r_source = grav_spherical_symmetry_r_from_center(src_pos[0],src_pos[1],src_pos[2],center[0],center[1],center[2]);
 #endif
 #if defined(COMPUTE_JERK_IN_GRAVTREE)
-                    dv = src_vel - vel;
+                    dv = source.vel - vel;
 #elif defined(SINK_DYNFRICTION_FROMTREE)
-                    if(ptype == 5) {
-#ifdef HERMITE_INTEGRATION
-                        dv = src_vel - vel;
-#else
-                        const Vec3<double> df_vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : P[no].Vel;
-                        dv = df_vel - vel;
-#endif
-                    }
+                    if(ptype == 5) {dv = source.vel - vel;}
 #endif
 #if defined(SINK_DYNFRICTION_FROMTREE)
                     m_j_eff_for_df = mass;
 #endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                    if(src_type == 0) {gasmass = leaf ? leaf->Mass : P[no].Mass;}
+                    if(src_type == 0) {gasmass = mass;}
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
                     if(src_type == 5) {gasmass = P[no].Sink_Mass_Reservoir;} // gas at the inner edge of a disk should not see a hole due to the sink
 #endif
@@ -3443,13 +3499,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                            || ptype == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES
 #endif
                         ) {
-#if defined(HERMITE_INTEGRATION) || defined(COMPUTE_JERK_IN_GRAVTREE)
-                            prox_src.motion.vel = src_vel;
-#elif defined(SINK_DYNFRICTION_FROMTREE)
-                            prox_src.motion.vel = leaf ? Vec3<double>{leaf->Vel[0], leaf->Vel[1], leaf->Vel[2]} : P[no].Vel;
-#else
-                            prox_src.motion.vel = P[no].Vel;
-#endif
+                            prox_src.motion.vel = source.vel;
 #if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
                             prox_src.motion.acc = P[no].Acc_Total_PrevStep;
 #endif
@@ -3462,8 +3512,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif // SINK_CALC_DISTANCES
 
 #if defined(RT_USE_GRAVTREE) || defined(COSMIC_RAY_SUBGRID_LEBRON)
-                        /* the source's RT / sink / CR payload through the shared gates (gravtree_moment_sources.h),
-                           from the drifted state; derived once per run for the members that consume it, so a
+                        /* The source's RT / sink / CR payload through the shared gates (gravtree_moment_sources.h),
+                           derived once per run for the members that consume it, so a
                            target that is not a valid RT receiver does no luminosity work it never did */
                         int need_source_payload = 0;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
@@ -3477,7 +3527,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
                             /* The shadow is available only on coherent device-resident storage.
                              * Type 4 luminosity reads stellar properties and All, which stay fixed
-                             * through this walk. Gas emission can change with the drifted gas state. */
+                             * through this walk. Gas emission is evaluated per run. */
                             if(leaf && src_type == 4) {
                                 auto& entry = stellar_source_cache[(unsigned)no & (stellar_source_cache_size - 1)];
                                 if(entry.epoch != stellar_source_cache_epoch || entry.leaf != no) {
@@ -3533,6 +3583,14 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                         if(ptype_sec==0) {zeta_sec=leaf ? leaf->AgsZeta : P[no].AGS_zeta;}
 #elif defined(ADAPTIVE_GRAVSOFT_FORALL)
                         zeta_sec=leaf ? leaf->AgsZeta : P[no].AGS_zeta;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+                        /* ags_density_isactive_P resets zeta for these types on a real drift. */
+                        if(source.state.time < ti_Current && !((1u << src_type) & ADAPTIVE_GRAVSOFT_FORALL)
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+                           && !CBE_INTEGRATOR_RAD_DOES_TYPE(src_type)
+#endif
+                          ) {zeta_sec = 0;}
 #endif
                     } // closes (if((r2 > 0) && (mass > 0))) check
 
@@ -3846,8 +3904,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
         if(no < treeSlots) /* this is a particle, we will use it */
         {
             /* the index of the node is the index of the particle */
-            const HostWalkShadowParticle *leaf_clock = walk_shadow && no < shadow_n ? &walk_shadow[no] : nullptr;
-            tree_leaf_bring_current(no, ti_Current, leaf_clock, dirty_leaves);
+            const auto *shadow = walk_shadow && no < shadow_n ? &walk_shadow[no] : nullptr;
+            const auto state = grav_walk_leaf_state(no, ti_Current, shadow, dirty_leaves);
             for(int w = 0; w < mask_words; w++) {accept_mask[w] = 0;}
             int any_accept = 0;
             for(int m = 0; m < n_members; m++)
@@ -3856,12 +3914,27 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
                 /* star-star pairs are summed exactly in star_direct_gravity_compute(); taking them
                    here as well would double every such force */
-                if((open_of(m).ptype == 5) && ((leaf_clock ? leaf_clock->Type : P[no].Type) == 5)) {continue;}
+                if((open_of(m).ptype == 5) && (state.type == 5)) {continue;}
 #endif
                 GRAV_WALK_MASK_SET(accept_mask, m); any_accept = 1;
             }
             if(any_accept)
             {
+#if defined(HERMITE_INTEGRATION) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE) || \
+    defined(STELLAR_DILATION_LOCAL_FRAME) || (defined(SINK_CALC_DISTANCES) && \
+    (defined(SPECIAL_POINT_WEIGHTED_MOTION) || defined(SPECIAL_POINT_MOTION) || defined(SINGLE_STAR_TIMESTEPPING)))
+                constexpr bool need_velocity = true;
+#else
+                constexpr bool need_velocity = false;
+#endif
+                auto source = grav_walk_leaf_source<need_velocity>(no, state, ti_Current, drift_tables);
+#ifdef HERMITE_INTEGRATION
+                /* A Hermite-owned source outside the active set is evaluated from its own start-of-step state. */
+                if(hermite_source_needs_prediction(no, P, HermiteWalk)) {
+                    hermite_predict_source_state(no, P, HermiteWalk, &HermiteWalkTables, source.pos, source.vel);
+                }
+#endif
+                new (&leaf_sources[n_records]) GravWalkLeafSource(source);
                 records[n_records].no = no; records[n_records].kind = GRAV_NODE_LOCAL; records[n_records].leaf_tag = LET_LEAF_TAG_NODE;
                 if(!packet_of_one) {for(int w = 0; w < mask_words; w++) {masks[(size_t) n_records * mask_words + w] = accept_mask[w];}}
                 n_records++;
@@ -4227,6 +4300,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex)
 {
     TreeLeafDirtyBatch dirty_leaves;
+    const integertime ti_Current = All.Ti_Current;
+    const DriftKickTableView drift_tables = drift_kick_table_view_host();
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    const auto *host_tree = mode_b_host_tree_view_if_ready();
+    const int *nextnode_host = host_tree && host_tree->nextnode ? host_tree->nextnode : Nextnode;
     struct NODE *nop = 0;
     int signx, signy, signz, nexp, openflag, task, no, cost;
     double mass, r2, u;   /* u: scratch in the periodic-boundary shortcut; interp locals now in the SSOT helper */
@@ -4258,12 +4337,11 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                 endrun(90001024); no = -1; continue;}
             if(no < All.TreeParticleSlots)    /* single particle */
             {
-                /* the index of the node is the index of the particle */
-                /* observe the sign */
-                tree_leaf_bring_current(no, All.Ti_Current, nullptr, dirty_leaves);
-
-                dr = P[no].Pos - pos;
-                mass = P[no].GravitatingMass();
+                const auto *shadow = walk_shadow && no < shadow_n ? &walk_shadow[no] : nullptr;
+                const auto state = grav_walk_leaf_state(no, ti_Current, shadow, dirty_leaves);
+                const auto source = grav_walk_leaf_source<false>(no, state, ti_Current, drift_tables);
+                dr = source.pos - pos;
+                mass = source.mass;
             }
             else            /* we have an  internal node */
             {
@@ -4311,7 +4389,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] = DomainNodeIndex[no - (All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)];
 
                     if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                    no = Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
+                    no = nextnode_host[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
                     continue;
                 }
 
@@ -4353,7 +4431,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
             GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
 
             if(no < All.TreeParticleSlots)
-            {no = Nextnode[no];}
+            {no = nextnode_host[no];}
             else            /* we have an internal node. Need to check opening criterion */
             {
                 openflag = 0;

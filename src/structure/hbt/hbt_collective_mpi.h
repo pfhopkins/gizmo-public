@@ -1,8 +1,8 @@
 #ifndef HBT_COLLECTIVE_MPI_H
 #define HBT_COLLECTIVE_MPI_H
 /* Collective processing of one large FOF group by all ranks of a communicator; in a CPU build bitwise the one-rank result of
-   hbt_process_group (the sets shared here are unbound on the host, so a device build can differ from its one-rank result at
-   round-off). The owner holds the group and runs hbt_process_group with the runner of hbt_coll_owner; every other rank
+   hbt_process_group. Device builds can offload tree walks over the owned targets. The owner holds the group and runs
+   hbt_process_group with the runner of hbt_coll_owner; every other rank
    calls hbt_coll_serve with the same parameters. The group is never replicated:
    - candidates (except the background) up to coll_min members: each sent to one rank (candidate t to rank t mod size) with its
      members (position, velocity, mass, kernel radius, thermal energy) and unbound there on its own copy (hbt_unbind_compact);
@@ -21,24 +21,31 @@
 
 #define HBT_COLL_MAX_MEMBERS (INT_MAX / 9)
 
-/* hbt_dist_comm over an MPI communicator */
-static inline hbt_dist_comm hbt_coll_comm(MPI_Comm comm)
+static inline int hbt_coll_max_status(MPI_Comm comm, int status)
 {
-    hbt_dist_comm c; MPI_Comm_rank(comm, &c.rank); MPI_Comm_size(comm, &c.size);
+    MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
+    return status;
+}
+
+/* hbt_dist_comm over an MPI communicator */
+static inline hbt_dist_comm hbt_coll_comm(MPI_Comm comm, int rank)
+{
+    hbt_dist_comm c; c.rank = rank; MPI_Comm_size(comm, &c.size);
+    c.max_status = [comm](int status) {return hbt_coll_max_status(comm, status);};
     c.sum = [comm](std::vector<long long> &v) {MPI_Allreduce(MPI_IN_PLACE, v.data(), (int)v.size(), MPI_LONG_LONG, MPI_SUM, comm);};
-    c.gather_d = [comm](const std::vector<double> &mine, std::vector<double> &all)
+    c.gather_d = [comm](const std::vector<double> &mine, std::vector<double> &all, int *cn, int *ds)
     {
-        int size; MPI_Comm_size(comm, &size); int nm = (int)mine.size(); std::vector<int> cn(size), ds(size);
-        MPI_Allgather(&nm, 1, MPI_INT, cn.data(), 1, MPI_INT, comm);
+        int size; MPI_Comm_size(comm, &size); int nm = (int)mine.size();
+        MPI_Allgather(&nm, 1, MPI_INT, cn, 1, MPI_INT, comm);
         long long tot = 0; for(int t = 0; t < size; t++) {ds[t] = (int)tot; tot += cn[t];}
-        all.resize((size_t)tot + 1); MPI_Allgatherv(mine.data(), nm, MPI_DOUBLE, all.data(), cn.data(), ds.data(), MPI_DOUBLE, comm); all.resize((size_t)tot);
+        all.resize((size_t)tot + 1); MPI_Allgatherv(mine.data(), nm, MPI_DOUBLE, all.data(), cn, ds, MPI_DOUBLE, comm); all.resize((size_t)tot);
     };
-    c.gather_ll = [comm](const std::vector<long long> &mine, std::vector<long long> &all)
+    c.gather_ll = [comm](const std::vector<long long> &mine, std::vector<long long> &all, int *cn, int *ds)
     {
-        int size; MPI_Comm_size(comm, &size); int nm = (int)mine.size(); std::vector<int> cn(size), ds(size);
-        MPI_Allgather(&nm, 1, MPI_INT, cn.data(), 1, MPI_INT, comm);
+        int size; MPI_Comm_size(comm, &size); int nm = (int)mine.size();
+        MPI_Allgather(&nm, 1, MPI_INT, cn, 1, MPI_INT, comm);
         long long tot = 0; for(int t = 0; t < size; t++) {ds[t] = (int)tot; tot += cn[t];}
-        all.resize((size_t)tot + 1); MPI_Allgatherv(mine.data(), nm, MPI_LONG_LONG, all.data(), cn.data(), ds.data(), MPI_LONG_LONG, comm); all.resize((size_t)tot);
+        all.resize((size_t)tot + 1); MPI_Allgatherv(mine.data(), nm, MPI_LONG_LONG, all.data(), cn, ds, MPI_LONG_LONG, comm); all.resize((size_t)tot);
     };
     return c;
 }
@@ -54,45 +61,90 @@ struct hbt_coll_params
 template <typename Kernel>
 static inline void hbt_coll_set(MPI_Comm comm, int owner, const hbt_coll_params &cp, const Kernel &phi, const hbt_particles *q, const std::vector<long> *set, hbt_set_outcome *o)
 {
-    const hbt_dist_comm c = hbt_coll_comm(comm); const bool me = (c.rank == owner);
+    int rank; MPI_Comm_rank(comm, &rank); const bool me = (rank == owner);
     long long n = me ? (long long)set->size() : 0;
     MPI_Bcast(&n, 1, MPI_LONG_LONG, owner, comm);
     if(me) {*o = hbt_set_outcome();}
     hbt_unbind_params par = cp.up; par.min_len = cp.gp.min_len;
-    if(n < par.min_len) {return;}
-    std::vector<double> rp(3 * (size_t)n), rm((size_t)n), rh((size_t)n);
+    if(n == 0 || n < par.min_len) {return;}
+    hbt_dist_comm c;
+    std::vector<double> rp, rm, rh, own, sendbuf;
+    std::vector<int> cnt, dsp;
+    long o0 = 0, o1 = 0;
+    int alloc_err = 0;
+    try {
+        c = hbt_coll_comm(comm, rank);
+        rp.resize(3 * (size_t)n); rm.resize((size_t)n); rh.resize((size_t)n);
+        hbt_dist_own_range((long)n, rank, c.size, &o0, &o1);
+        own.resize(4 * (size_t)(o1 - o0) + 4);
+        cnt.resize(c.size); dsp.resize(c.size);
+        if(me) {sendbuf.resize(4 * (size_t)n);}
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(hbt_coll_max_status(comm, alloc_err)) {if(me) {o->st = 2;} return;}
     if(me) {for(long long k = 0; k < n; k++) {const long p = (*set)[k]; for(int j = 0; j < 3; j++) {rp[3 * k + j] = q->pos[3 * p + j];} rm[k] = q->mass[p]; rh[k] = q->h[p];}}
     MPI_Bcast(rp.data(), (int)(3 * n), MPI_DOUBLE, owner, comm); MPI_Bcast(rm.data(), (int)n, MPI_DOUBLE, owner, comm); MPI_Bcast(rh.data(), (int)n, MPI_DOUBLE, owner, comm);
-    long o0, o1; hbt_dist_own_range((long)n, c.rank, c.size, &o0, &o1);
-    std::vector<double> own(4 * (size_t)(o1 - o0) + 4), sendbuf; std::vector<int> cnt(c.size), dsp(c.size);
     for(int r = 0; r < c.size; r++) {long a, b; hbt_dist_own_range((long)n, r, c.size, &a, &b); cnt[r] = (int)(4 * (b - a)); dsp[r] = (int)(4 * a);}
     if(me)
     {
-        sendbuf.resize(4 * (size_t)n);
         for(long long k = 0; k < n; k++) {const long p = (*set)[k]; for(int j = 0; j < 3; j++) {sendbuf[4 * k + j] = q->vel[3 * p + j];} sendbuf[4 * k + 3] = q->utherm[p];}
     }
     MPI_Scatterv(sendbuf.data(), cnt.data(), dsp.data(), MPI_DOUBLE, own.data(), cnt[c.rank], MPI_DOUBLE, owner, comm);
     std::vector<double>().swap(sendbuf);
-    const long no = o1 - o0; std::vector<double> vel(3 * (size_t)no + 3), uth((size_t)no + 1), pot((size_t)no + 1), en((size_t)no + 1);
+    const long no = o1 - o0; std::vector<double> vel, uth, pot, en;
+    try {
+        vel.resize(3 * (size_t)no + 3); uth.resize((size_t)no + 1);
+        pot.resize((size_t)no + 1); en.resize((size_t)no + 1);
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(c.max_status(alloc_err)) {if(me) {o->st = 2;} return;}
     for(long k = 0; k < no; k++) {for(int j = 0; j < 3; j++) {vel[3 * k + j] = own[4 * k + j];} uth[k] = own[4 * k + 3];}
     std::vector<double>().swap(own);
     hbt_particles rq; rq.pos = rp.data(); rq.vel = nullptr; rq.mass = rm.data(); rq.h = rh.data(); rq.utherm = nullptr;
-    hbt_tree_potential<Kernel> prov; prov.q = rq; prov.box = par.box; prov.phi = phi; prov.par = cp.tp;
     std::vector<long> d; hbt_unbind_info info;
-    const long nb = hbt_unbind_dist(par, rq, (long)n, o0, o1, vel.data(), uth.data(), prov, c, d, pot.data(), en.data(), &info);
+    auto unbind = [&](auto &prov, const auto &sum_part)
+    {
+        prov.q = rq; prov.box = par.box; prov.phi = phi; prov.par = cp.tp;
+        auto sum = [&](auto... args) {return sum_part(prov, args...);};
+        return hbt_unbind_dist(par, rq, (long)n, o0, o1, vel.data(), uth.data(), sum, c, d, pot.data(), en.data(), &info);
+    };
+    long nb = 0;
+    bool use_cpu = true;
+#ifdef HBT_GIZMO_DEVICE_POTENTIAL
+    if(c.max_status(!hbt_gizmo_device_enabled()) == 0)
+    {
+        HBT_GIZMO_DEVICE_POTENTIAL<Kernel> prov;
+        nb = unbind(prov, [](const auto &p, auto... args) {return p.sum_part(args...);});
+        use_cpu = info.status == hbt_dist_gpu_fallback;
+    }
+#endif
+    if(use_cpu)
+    {
+        hbt_tree_potential<Kernel> prov;
+        nb = unbind(prov, [](const auto &p, auto... args) {p.sum_part(args...); return true;});
+    }
     if(info.status != 0) {if(me) {o->st = 2;} return;}
     if(nb < par.min_len) {return;}
     /* potential and energy of the own bound members, in list order, to the owner */
     std::vector<double> mine;
-    for(long k = 0; k < nb; k++) {if(d[k] >= o0 && d[k] < o1) {mine.push_back(pot[d[k] - o0]); mine.push_back(en[d[k] - o0]);}}
-    int nm = (int)mine.size(); std::vector<int> gc(c.size), gd(c.size);
-    MPI_Gather(&nm, 1, MPI_INT, gc.data(), 1, MPI_INT, owner, comm);
+    try {
+        for(long k = 0; k < nb; k++) {if(d[k] >= o0 && d[k] < o1) {mine.push_back(pot[d[k] - o0]); mine.push_back(en[d[k] - o0]);}}
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(c.max_status(alloc_err)) {if(me) {o->st = 2;} return;}
+    int nm = (int)mine.size();
+    MPI_Gather(&nm, 1, MPI_INT, cnt.data(), 1, MPI_INT, owner, comm);
     std::vector<double> all;
-    if(me) {long long t = 0; for(int r = 0; r < c.size; r++) {gd[r] = (int)t; t += gc[r];} all.resize((size_t)t + 1);}
-    MPI_Gatherv(mine.data(), nm, MPI_DOUBLE, all.data(), gc.data(), gd.data(), MPI_DOUBLE, owner, comm);
+    try {
+        if(me)
+        {
+            long long t = 0; for(int r = 0; r < c.size; r++) {dsp[r] = (int)t; t += cnt[r];}
+            all.resize((size_t)t + 1);
+            o->mem.resize(nb); o->pot.resize(nb); o->en.resize(nb);
+        }
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(c.max_status(alloc_err)) {if(me) {*o = hbt_set_outcome(); o->st = 2;} return;}
+    MPI_Gatherv(mine.data(), nm, MPI_DOUBLE, all.data(), cnt.data(), dsp.data(), MPI_DOUBLE, owner, comm);
     if(me)
     {
-        o->st = 1; o->mem.resize(nb); o->pot.resize(nb); o->en.resize(nb);
+        o->st = 1;
         for(long k = 0; k < nb; k++) {o->mem[k] = (*set)[d[k]]; o->pot[k] = all[2 * k]; o->en[k] = all[2 * k + 1];}
     }
 }
@@ -104,7 +156,17 @@ static inline void hbt_coll_cands(MPI_Comm comm, int owner, const hbt_coll_param
     int rank, size; MPI_Comm_rank(comm, &rank); MPI_Comm_size(comm, &size); const bool me = (rank == owner);
     long long nc = me ? (long long)sets->size() : 0;
     MPI_Bcast(&nc, 1, MPI_LONG_LONG, owner, comm);
-    std::vector<long long> plan(2 * (size_t)nc + 2);   /* destination, length */
+    if(nc == 0) {return;}
+    std::vector<long long> plan;   /* destination, length */
+    int alloc_err = 0;
+    try {
+        plan.resize(2 * (size_t)nc + 2);
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(hbt_coll_max_status(comm, alloc_err))
+    {
+        if(me) {for(long long t = 0; t < nc; t++) {if((long)(*sets)[t].size() >= cp.gp.min_len) {(*out)[t].st = 2;}}}
+        return;
+    }
     if(me)
     {
         for(long long t = 0; t < nc; t++)
@@ -115,26 +177,44 @@ static inline void hbt_coll_cands(MPI_Comm comm, int owner, const hbt_coll_param
     }
     MPI_Bcast(plan.data(), (int)(2 * nc), MPI_LONG_LONG, owner, comm);
     for(long long t = 0; t < nc; t++) {if(plan[2 * t] == -1) {hbt_coll_set(comm, owner, cp, phi, q, me ? &(*sets)[t] : nullptr, me ? &(*out)[t] : nullptr);}}
-    /* the others: members (9 doubles each) to their rank */
-    std::vector<int> cnt(size, 0), dsp(size, 0); long long mylen = 0;
-    for(long long t = 0; t < nc; t++) {if(plan[2 * t] >= 0) {cnt[plan[2 * t]] += (int)(9 * plan[2 * t + 1]); if(plan[2 * t] == rank) {mylen += plan[2 * t + 1];}}}
-    for(int r = 1; r < size; r++) {dsp[r] = dsp[r - 1] + cnt[r - 1];}
-    std::vector<double> sendbuf, mine(9 * (size_t)mylen + 9);
-    if(me)
+    auto compact_failed = [&]()
     {
-        sendbuf.resize((size_t)dsp[size - 1] + cnt[size - 1] + 1); std::vector<long long> cur(dsp.begin(), dsp.end());
-        for(long long t = 0; t < nc; t++)
+        if(!hbt_coll_max_status(comm, alloc_err)) {return false;}
+        if(me)
         {
-            if(plan[2 * t] < 0) {continue;}
-            long long &c = cur[plan[2 * t]];
-            for(long p : (*sets)[t]) {for(int j = 0; j < 3; j++) {sendbuf[c + j] = q->pos[3 * p + j]; sendbuf[c + 3 + j] = q->vel[3 * p + j];} sendbuf[c + 6] = q->mass[p]; sendbuf[c + 7] = q->h[p]; sendbuf[c + 8] = q->utherm[p]; c += 9;}
+            for(long long t = 0; t < nc; t++)
+            {
+                if(plan[2 * t] < 0) {continue;}
+                hbt_set_outcome &o = (*out)[t]; o = hbt_set_outcome(); o.st = 2;
+            }
         }
-    }
+        return true;
+    };
+    /* the others: members (9 doubles each) to their rank */
+    std::vector<int> cnt, dsp;
+    std::vector<double> sendbuf, mine;
+    try {
+        cnt.resize(size); dsp.resize(size);
+        for(long long t = 0; t < nc; t++) {if(plan[2 * t] >= 0) {cnt[plan[2 * t]] += (int)(9 * plan[2 * t + 1]);}}
+        for(int r = 1; r < size; r++) {dsp[r] = dsp[r - 1] + cnt[r - 1];}
+        mine.resize((size_t)cnt[rank] + 9);
+        if(me)
+        {
+            sendbuf.resize((size_t)dsp[size - 1] + cnt[size - 1] + 1); std::vector<long long> cur(dsp.begin(), dsp.end());
+            for(long long t = 0; t < nc; t++)
+            {
+                if(plan[2 * t] < 0) {continue;}
+                long long &c = cur[plan[2 * t]];
+                for(long p : (*sets)[t]) {for(int j = 0; j < 3; j++) {sendbuf[c + j] = q->pos[3 * p + j]; sendbuf[c + 3 + j] = q->vel[3 * p + j];} sendbuf[c + 6] = q->mass[p]; sendbuf[c + 7] = q->h[p]; sendbuf[c + 8] = q->utherm[p]; c += 9;}
+            }
+        }
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(compact_failed()) {return;}
     MPI_Scatterv(sendbuf.data(), cnt.data(), dsp.data(), MPI_DOUBLE, mine.data(), cnt[rank], MPI_DOUBLE, owner, comm);
     std::vector<double>().swap(sendbuf);
     /* unbinding of the own ones; outcome [t, st, nb, nb x (position in the set, pot, energy)] */
     std::vector<double> res;
-    {
+    try {
         hbt_unbind_params par = cp.up; par.min_len = cp.gp.min_len;
         long long off = 0;
         for(long long t = 0; t < nc; t++)
@@ -148,20 +228,29 @@ static inline void hbt_coll_cands(MPI_Comm comm, int owner, const hbt_coll_param
             res.push_back((double)t); res.push_back((double)o.st); res.push_back((double)o.mem.size());
             for(size_t k = 0; k < o.mem.size(); k++) {res.push_back((double)o.mem[k]); res.push_back(o.pot[k]); res.push_back(o.en[k]);}
         }
-    }
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(compact_failed()) {return;}
     std::vector<double>().swap(mine);
-    int nr = (int)res.size(); std::vector<int> gc(size), gd(size);
-    MPI_Gather(&nr, 1, MPI_INT, gc.data(), 1, MPI_INT, owner, comm);
+    int nr = (int)res.size();
+    MPI_Gather(&nr, 1, MPI_INT, cnt.data(), 1, MPI_INT, owner, comm);
     std::vector<double> all;
-    if(me) {long long s = 0; for(int r = 0; r < size; r++) {gd[r] = (int)s; s += gc[r];} all.resize((size_t)s + 1);}
-    MPI_Gatherv(res.data(), nr, MPI_DOUBLE, all.data(), gc.data(), gd.data(), MPI_DOUBLE, owner, comm);
-    if(!me) {return;}
-    for(size_t j = 0; j + 2 < all.size();)
-    {
-        const size_t t = (size_t)all[j]; hbt_set_outcome &o = (*out)[t]; o.st = (int)all[j + 1]; const long nb = (long)all[j + 2]; j += 3;
-        o.mem.resize(nb); o.pot.resize(nb); o.en.resize(nb);
-        for(long k = 0; k < nb; k++, j += 3) {o.mem[k] = (*sets)[t][(size_t)all[j]]; o.pot[k] = all[j + 1]; o.en[k] = all[j + 2];}
-    }
+    try {
+        if(me) {long long s = 0; for(int r = 0; r < size; r++) {dsp[r] = (int)s; s += cnt[r];} all.resize((size_t)s + 1);}
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    if(compact_failed()) {return;}
+    MPI_Gatherv(res.data(), nr, MPI_DOUBLE, all.data(), cnt.data(), dsp.data(), MPI_DOUBLE, owner, comm);
+    try {
+        if(me)
+        {
+            for(size_t j = 0; j + 2 < all.size();)
+            {
+                const size_t t = (size_t)all[j]; hbt_set_outcome &o = (*out)[t]; o.st = (int)all[j + 1]; const long nb = (long)all[j + 2]; j += 3;
+                o.mem.resize(nb); o.pot.resize(nb); o.en.resize(nb);
+                for(long k = 0; k < nb; k++, j += 3) {o.mem[k] = (*sets)[t][(size_t)all[j]]; o.pot[k] = all[j + 1]; o.en[k] = all[j + 2];}
+            }
+        }
+    } catch(const std::bad_alloc &) {alloc_err = 1;}
+    compact_failed();
 }
 
 /* the owner's runner for hbt_process_group (q: the group's arrays, indexed by list position) */
