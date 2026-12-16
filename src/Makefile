@@ -1357,7 +1357,12 @@ endif
 # single-star records (GALSF_RESOLVEDISM): per-star slots that follow the particle through exchange, restart and snapshots
 ifeq (GALSF_RESOLVEDISM,$(findstring GALSF_RESOLVEDISM,$(CONFIGVARS)))
 OBJS     += galaxy_sf/single_star_record.o
-INCL     += galaxy_sf/single_star_record.h
+INCL     += galaxy_sf/single_star_record.h galaxy_sf/single_star_imf.h galaxy_sf/single_star_sf_event.h
+endif
+# single stars sampled from the IMF (GALSF_RESOLVEDISM_SAMPLE_IMF): the gas collection runs as neighbour loops
+ifeq (GALSF_RESOLVEDISM_SAMPLE_IMF,$(findstring GALSF_RESOLVEDISM_SAMPLE_IMF,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/sfr_collect_gas.o
+INCL     += galaxy_sf/sfr_collect_gas_loop.h
 endif
 
 # single-star stellar evolution tables (stella-tables, installed with scripts/get_stella_tables.sh); the lookups are
@@ -1503,6 +1508,8 @@ galaxy_sf/stellar_evolution_tables.o: galaxy_sf/stellar_evolution_tables.cc $(IN
 galaxy_sf/photoion_per_direction.o: galaxy_sf/photoion_per_direction.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 galaxy_sf/stella_radpressure.o: galaxy_sf/stella_radpressure.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/sfr_collect_gas.o: galaxy_sf/sfr_collect_gas.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

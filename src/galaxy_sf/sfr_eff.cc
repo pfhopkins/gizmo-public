@@ -11,6 +11,10 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#include "single_star_imf.h"
+#include "single_star_sf_event.h"
+#endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
 static constexpr uint64_t NEW_SINK_SPIN_RNG_SALT = gizmo_loop_rng_salt("new_sink_spin"); /* the spin direction of a sink made here */
 #endif
@@ -399,17 +403,69 @@ void update_internalenergy_for_galsf_effective_eos(int i, double tcool, double t
 
 
 
+/* spawn a new star particle of the given mass from gas cell i (the cell keeps the rest of its mass): a new index after
+   the existing particles, linked into i's timebin, with a child ID, inserted into the standing tree. Returns its index,
+   or -1 if it cannot be placed now (it can form after the next tree rebuild). stars_spawned = spawns so far this call. */
+int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned)
+{
+    int i_star = NumPart + stars_spawned;
+    if(!gizmo_particle_index_fits_live_tree(i_star))
+    {
+        /* Storage has room, but the tree standing right now cannot index this
+         * slot, and a star has to be inserted into it.  Skip this one and let it
+         * form after the next rebuild -- the same deferral the code already takes
+         * when it declines to spawn. */
+        PRINT_WARNING("On Task=%d we skip spawning a star at index %d: the standing tree has only %d particle slots. It can form after the next tree rebuild.",ThisTask, i_star, All.TreeParticleSlots);
+        fflush(stdout);
+        return -1;
+    }
+    if(i_star >= All.MaxPart)
+    {
+        PRINT_WARNING("On Task=%d with NumPart=%d we try to spawn %d particles. Sorry, no space left...(All.MaxPart=%d)",ThisTask, NumPart, stars_spawned, All.MaxPart);
+        fflush(stdout);
+        endrun(8888);
+        return -1; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so skipping can't desync the post-loop Allreduces; drains at the next poll. */
+    }
+    P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
+    wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
+    ActiveParticleList.push_back(i_star);
+    NumForceUpdate++;
+    TimeBinCount[P[i_star].TimeBin]++;
+    PrevInTimeBin[i_star] = i;
+    NextInTimeBin[i_star] = NextInTimeBin[i];
+    if(NextInTimeBin[i] >= 0) {PrevInTimeBin[NextInTimeBin[i]] = i_star;}
+    NextInTimeBin[i] = i_star;
+    if(LastInTimeBin[P[i].TimeBin] == i) {LastInTimeBin[P[i].TimeBin] = i_star;}
+    assign_child_identity(i, i_star); // particle 'i' retains its child number; the new one gets a number unique within this ID
+    P[i_star].Mass = mass_of_star; /* i_star = NumPart+stars_spawned (>= MaxPartGas); no CellP[i_star] write — CellP[] is sized All.MaxPartGas */
+    P[i].Mass -= P[i_star].Mass; CellP[i].Mass = P[i].Mass; /* i is still gas here */
+    if(P[i].Mass<0) {P[i].Mass=0;} CellP[i].Mass = P[i].Mass;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    CellP[i].MassTrue -= P[i_star].Mass;
+    if(CellP[i].MassTrue<0) {CellP[i].MassTrue=0;}
+#endif
+    force_add_element_to_tree(i, i_star);
+    return i_star;
+}
+
+
 /* parent routine for star formation. for 'effective equation of state' models for star-forming gas, this also updates their effective EOS parameters */
 void star_formation_parent_routine(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {return;}
     int bin, stars_spawned, stars_converted;
     long long tot_spawned, tot_converted;   /* summed over ranks */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    long long stars_awaiting_gas_collection = 0, tot_awaiting_gas_collection = 0; /* spawned single stars that single_stars_collect_gas() keeps or removes again (this task, all tasks) */
+#endif
     unsigned int bits; double rate_in_msunperyear, sfrrate, totsfrrate, sum_sm, total_sm, rate, sum_mass_stars, total_sum_mass_stars;
     int num_sink_formed=0, tot_sink_formed=0;   /* zero in builds that cannot form sinks; counted with the stars below */
     for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {TimeBinSfr[bin] = 0;}}
     stars_spawned = stars_converted = 0; sum_sm = sum_mass_stars = 0;
     for(bits = 0; GALSF_GENERATIONS > (1 << bits); bits++);
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    std::vector<double> sf_event_mass; /* stellar masses [Msun] formed by one SF event */
+#endif
 
     auto execute_star_formation = [&](int i, int number_of_stars_generated, double mass_of_star) -> bool {
 #ifdef SINK_SEED_FROM_LOCALGAS
@@ -490,43 +546,8 @@ void star_formation_parent_routine(void)
 #endif
                     } else {
                         /* here we spawn a new star particle, so have to do some extra work to note that the total number of particles in the code is modified, and create the new particle */
-                        i_star = NumPart + stars_spawned;
-                        if(!gizmo_particle_index_fits_live_tree(i_star))
-                        {
-                            /* Storage has room, but the tree standing right now cannot index this
-                             * slot, and a star has to be inserted into it.  Skip this one and let it
-                             * form after the next rebuild -- the same deferral the code already takes
-                             * when it declines to spawn. */
-                            PRINT_WARNING("On Task=%d we skip spawning a star at index %d: the standing tree has only %d particle slots. It can form after the next tree rebuild.",ThisTask, i_star, All.TreeParticleSlots);
-                            fflush(stdout);
-                            return false;
-                        }
-                        if(i_star >= All.MaxPart)
-                        {
-                            PRINT_WARNING("On Task=%d with NumPart=%d we try to spawn %d particles. Sorry, no space left...(All.MaxPart=%d)",ThisTask, NumPart, stars_spawned, All.MaxPart);
-                            fflush(stdout);
-                            endrun(8888);
-                            return false; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so returning false to continue can't desync the post-loop Allreduces; drains at the next poll. */
-                        }
-                        P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
-                        wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
-                        ActiveParticleList.push_back(i_star);
-                        NumForceUpdate++;
-                        TimeBinCount[P[i_star].TimeBin]++;
-                        PrevInTimeBin[i_star] = i;
-                        NextInTimeBin[i_star] = NextInTimeBin[i];
-                        if(NextInTimeBin[i] >= 0) {PrevInTimeBin[NextInTimeBin[i]] = i_star;}
-                        NextInTimeBin[i] = i_star;
-                        if(LastInTimeBin[P[i].TimeBin] == i) {LastInTimeBin[P[i].TimeBin] = i_star;}
-                        assign_child_identity(i, i_star); // particle 'i' retains its child number; the new one gets a number unique within this ID
-                        P[i_star].Mass = mass_of_star; /* i_star = NumPart+stars_spawned (>= MaxPartGas); no CellP[i_star] write — CellP[] is sized All.MaxPartGas */
-                        P[i].Mass -= P[i_star].Mass; CellP[i].Mass = P[i].Mass; /* i is still gas here */
-                        if(P[i].Mass<0) {P[i].Mass=0;} CellP[i].Mass = P[i].Mass;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                        CellP[i].MassTrue -= P[i_star].Mass;
-                        if(CellP[i].MassTrue<0) {CellP[i].MassTrue=0;}
-#endif
-                        force_add_element_to_tree(i, i_star);
+                        i_star = spawn_star_from_gas(i, mass_of_star, stars_spawned);
+                        if(i_star < 0) {return false;}
                         stars_spawned++;
                     }
 
@@ -681,6 +702,10 @@ void star_formation_parent_routine(void)
         double mass_of_star;
         double sfr_added;
         double sm_added;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        double M_drawn;   /* [Msun] the mass-weighted draw */
+        double prob;      /* (m_cell / M_drawn) pfac */
+#endif
     };
     static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
 
@@ -714,11 +739,34 @@ void star_formation_parent_routine(void)
             CellP[idx].Sfr = res.sm / res.dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
             res.sfr_added = CellP[idx].Sfr;
 
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (P may exceed 1 when M_star < m_cell) */
+            res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
+            res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac;
+            res.form_star = 1; /* the event decides how many stars form, none included */
+#else
             const double prob_i = P[idx].Mass / res.mass_of_star * res.pfac;
             if(particle_random_number(idx, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, 0) < prob_i) {res.form_star = 1;}
+#endif
         }
         return res;
     };
+
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    /* one event of expected mass X = m_cell pfac: ceil(X/M_lo) sub-events (single_star_sf_event.h), sub-event k on draw index k;
+       the stars are spawned with zero mass and collect their drawn mass after the loop. Returns whether any sub-event was accepted. */
+    auto execute_single_star_event = [&](int i, const SfEvalResult &res) -> bool {
+        const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
+        auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
+        auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
+        single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, res.M_drawn, draw_k, accept_k, sf_event_mass);
+        for(double M_star : sf_event_mass)
+        {
+            int i_star = spawn_star_from_gas(i, 0, stars_spawned);
+            if(i_star >= 0) {single_star_attach_to_new_star(i_star, i, M_star); stars_spawned++; stars_awaiting_gas_collection++;}
+        }
+        return !sf_event_mass.empty();
+    };
+#endif
 
     int *gpu_sf_cands = NULL;
     int gpu_sf_ncands = 0;
@@ -736,7 +784,11 @@ void star_formation_parent_routine(void)
     const long n_act_sf = (long) sf_list_size;
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_sf))
     {
-        struct SfCandidate { long order; int i; int n_gen; double mass_of_star; };
+        struct SfCandidate { long order; int i; int n_gen; double mass_of_star;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+            SfEvalResult res;
+#endif
+        };
         std::vector<SfCandidate> cands;
         int cand_oom = 0;
         const int sf_chunk = gizmo_omp_particle_chunk(n_act_sf);
@@ -762,7 +814,11 @@ void star_formation_parent_routine(void)
                         local_tb_sfr[P[idx].TimeBin] += res.sfr_added;
                         if(res.form_star)
                         {
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                            try { local_cands.push_back({k, idx, res.n_gen, res.mass_of_star, res}); }
+#else
                             try { local_cands.push_back({k, idx, res.n_gen, res.mass_of_star}); }
+#endif
                             catch(const std::bad_alloc &) { local_oom = 1; }
                         }
                     }
@@ -792,7 +848,11 @@ void star_formation_parent_routine(void)
             std::sort(cands.begin(), cands.end(), [](const SfCandidate &a, const SfCandidate &b) { return a.order < b.order; });
             for(const SfCandidate &cand : cands)
             {
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                (void) execute_single_star_event(cand.i, cand.res);
+#else
                 (void) execute_star_formation(cand.i, cand.n_gen, cand.mass_of_star);
+#endif
             }
         }
     }
@@ -820,7 +880,11 @@ void star_formation_parent_routine(void)
 #endif
                     if(res.form_star)
                     {
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                        if(execute_single_star_event(i, res)) {continue;}
+#else
                         if(!execute_star_formation(i, res.n_gen, res.mass_of_star)) {continue;}
+#endif
                     }
 #if defined(METALS) && defined(GALSF_EFFECTIVE_EQS)
                     if(P[i].Type == 0)
@@ -847,8 +911,14 @@ void star_formation_parent_routine(void)
     
     report_child_identity_top_bit();
     {   /* every count this pass changed, in one reduction */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        long long local[4] = {stars_spawned, stars_converted, num_sink_formed, stars_awaiting_gas_collection}, total[4];
+        MPI_Allreduce(local, total, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        tot_awaiting_gas_collection = total[3];
+#else
         long long local[3] = {stars_spawned, stars_converted, num_sink_formed}, total[3];
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
         tot_spawned = total[0]; tot_converted = total[1]; tot_sink_formed = (int) total[2];
     }
 #if defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
@@ -870,6 +940,9 @@ void star_formation_parent_routine(void)
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
     } //(tot_spawned > 0 || tot_converted > 0)
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    sum_mass_stars += single_stars_collect_gas(tot_spawned, tot_awaiting_gas_collection); /* new single stars take their drawn mass from the gas around them */
+#endif
     
     for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
     

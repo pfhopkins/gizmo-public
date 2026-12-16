@@ -244,6 +244,11 @@ void stellar_evolution_tables_load(void)
             err |= stbl_read(w, "elem_ej_wind_total", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_wind_total, STBL_NZ, STBL_NM, STBL_NELEM);
             H5Fclose(w);
         }
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        if(!err && !(All.IMFSampleMaxMass <= StellarTbl.M[STBL_NM - 1])) { /* lookups clamp to the grid: a heavier star would be read as the top grid star */
+            printf("ERROR: IMFSampleMaxMass = %g Msun is above the largest initial mass of the stellar tables, %g Msun (M_init in %s)\n", All.IMFSampleMaxMass, StellarTbl.M[STBL_NM - 1], All.StellarTablesFile);
+            err = 1;}
+#endif
     }
     MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
     if(err) {gizmo_request_controlled_stop(7802, "stellar evolution tables: not read (the lines above say which file or dataset)", __FILE__, __LINE__, __FUNCTION__); return;}

@@ -2324,6 +2324,24 @@
 #endif
 
 /* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_SUBGRID_WINDS))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: incompatible with GALSF_EFFECTIVE_EQS and GALSF_SUBGRID_WINDS (star formation of an unresolved medium: its enrichment and wind kick would act on the cell that forms single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINK_PARTICLES)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with SINK_PARTICLES (new stars collecting gas next to accreting sinks)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(RADTRANSFER)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with RADTRANSFER (no luminosities of single stars and no handling of the donors' radiation)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(BOX_SHEARING) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with BOX_SHEARING (donors across the shearing boundary) and CBE_INTEGRATOR_ON_GAS_MESH (the donors' moments)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(GENERAL_RELATIVITY)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with GENERAL_RELATIVITY (the donors' conserved quantities)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM)
+#define GALSF_RESOLVEDISM /* the sampled stars carry their drawn mass in the single-star record */
+#endif
 #if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
 #error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
 #endif
