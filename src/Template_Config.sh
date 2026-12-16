@@ -217,6 +217,7 @@
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Pure-Tree Options for Direct N-body of small-N groups (recommended for hard binaries, etc)
 #GRAVITY_ACCURATE_FEWBODY_INTEGRATION # enables a suite: GRAVITY_HYBRID_OPENING_CRIT, TIDAL_TIMESTEP_CRITERION, to more accurately follow few-body point-like dynamics in the tree. currently compatible only with pure-tree gravity.
+#KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). Covers the build and the start-up check only: no particle is integrated with it. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
 ## ----------------------------------------------------------------------------------------------------
 # -------------------------------------- arbitrary time-dependent dark energy equations-of-state, expansion histories, or gravitational constants
 #GR_TABULATED_COSMOLOGY         # enable reading tabulated cosmological/gravitational parameters (top-level switch)

@@ -2501,3 +2501,7 @@
 #if !defined(GALSF) && (defined(KEEP_CHILD_IDS_IN_ICS) || defined(CONVERT_OLD_CHILD_IDS) || defined(CHILD_IDS_REPEATS_WARN_ONLY))
 #error "KEEP_CHILD_IDS_IN_ICS, CONVERT_OLD_CHILD_IDS and CHILD_IDS_REPEATS_WARN_ONLY act on the child-identity check of star-forming builds (GALSF) only"
 #endif
+
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_precompiler_logic.h"
+#endif

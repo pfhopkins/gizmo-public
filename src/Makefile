@@ -1493,6 +1493,11 @@ build: $(EXEC)
 
 .PHONY: all check build clean
 
+# KETJU: the MSTAR library (installed with scripts/get_ketju.sh) and its interface
+ifneq ($(filter KETJU_REGULARIZATION,$(CONFIGVARS)),)
+include gravity/ketju/Makefile.ketju
+endif
+
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
 
@@ -1667,7 +1672,7 @@ compile_time_info.cc: $(CONFIG) declarations/precompiler_logic.h Template_Config
 
 clean:
 	find . -name '*.o' -type f -delete
-	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h
+	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h gravity/ketju/ketju_install_used.txt
 ## NOTE: nuke ALL object files generically (not just $(OBJS)/$(GPU_OBJS)/$(FOBJS)
 ## for the active Config). The OBJS lists depend on the current Config.sh, so a
 ## Config-scoped clean leaves stale .o behind when switching between Configs

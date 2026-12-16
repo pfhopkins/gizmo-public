@@ -20,6 +20,9 @@
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../galaxy_sf/single_star_imf.h"
 #endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_mstar_kokkos.h"
+#endif
 
 
 /*! \file begrun.c
@@ -304,6 +307,11 @@ void begrun(void)
     stellar_evolution_tables_init(); /* the installed tables are checked against their recorded hashes */
     if(gizmo_poll_controlled_stop()) return;
     stellar_evolution_tables_load();
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
+#ifdef KETJU_REGULARIZATION
+    kj_mstar_startup(); /* the installed MSTAR library: commit in the log, checked before any work is done */
     if(gizmo_poll_controlled_stop()) return;
 #endif
 

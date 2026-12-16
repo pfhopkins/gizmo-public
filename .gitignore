@@ -13,6 +13,7 @@
 GIZMO_config.h
 compile_time_info.cc
 src/.build_clean_stamp
+src/gravity/ketju/ketju_install_used.txt
 /src/GIZMO
 /src/Config.sh
 /src/Config.sh.*
