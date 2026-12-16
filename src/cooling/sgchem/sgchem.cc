@@ -3,6 +3,9 @@
 #include "../../GIZMO_config.h"
 #include "../../declarations/precompiler_logic.h"
 #include "sgchem_network.h"
+#include "chem_thermal.h"
+#include "chem_photo.h"
+#include "chem_cooling.h"
 
 #ifdef SGCHEM
 #warning "SGCHEM: only library layers of the chemistry exist so far; nothing calls them and gas still cools with the default network"

@@ -122,6 +122,7 @@ struct ChemCell {
     double redshift;            /* for the CMB temperature */
     /* gas-phase elements per hydrogen nucleus */
     double abhe, abundc, abundo, abundsi, abundD;
+    double metals[CHEM_NMETAL]; /* mass fractions of C N O Ne Mg Si S Ca Fe, for their cooling */
     /* radiation, dust, cosmic rays */
     double G0, G0_LW, G0_dust;  /* far-UV field in Habing units: 6-13.6 eV, 11.2-13.6 eV, and the field that heats the grains */
     double AV_ext;              /* extinction outside the cell */
