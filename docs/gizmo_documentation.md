@@ -121,6 +121,7 @@
         + [CHIMES Chemistry Network](#params-optional-chimes)
         + [Driven Turbulence (Large-Eddy Simulations)](#params-optional-turb)
         + [Non-Standard Dark Matter, Dark Energy, Gravity, or Expansion](#params-optional-expansion)
+        + [Regularised Few-Body Integration (KETJU)](#params-optional-ketju)
         + [Solid Body and Impact Simulations](#params-optional-impact)
     + [Developer-Mode Parameters](#params-debug)
 9. [Snapshot & Initial Condition Files](#snaps)
@@ -1567,7 +1568,7 @@ These options all pertain to the gravity solver in the code. They determine how 
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Pure-Tree Options for Direct N-body of small-N groups (recommended for hard binaries, etc)
 #GRAVITY_ACCURATE_FEWBODY_INTEGRATION # enables a suite: GRAVITY_HYBRID_OPENING_CRIT, TIDAL_TIMESTEP_CRITERION, to more accurately follow few-body point-like dynamics in the tree. currently compatible only with pure-tree gravity.
-#KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). Covers the build and the start-up check only: no particle is integrated with it. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
+#KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). Covers the build, the start-up check, the parameters and the particle fields: no particle is integrated with it. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Tree-Walk Precision (performance optimization)
 #GRAVITY_MIXED_PRECISION           # store selected GPU gravity-tree mirror fields and moments as float while positions and force accumulators remain double. Debug/performance option for the GPU tree path; default OFF. Follows pkdgrav3/Bonsai conventions.
@@ -1580,7 +1581,7 @@ These options all pertain to the gravity solver in the code. They determine how 
 
 **GRAVITY\_ACCURATE\_FEWBODY\_INTEGRATION**: Normally, the default error tolerances in GIZMO's tree-gravity solver will allow relatively large degradation of tight binary orbits if they form, because it is optimized for many-body dynamics with softened gravity (where individual resolution elements are not point-masses). If high accuracy in close few-body encounters is desired, a few flags will ensure this: several of these are rolled together into this convenience flag , which includes **GRAVITY\_HYBRID\_OPENING\_CRIT** (uses both a Barnes-Hut and relative acceleration tree opening criterion, to be more conservative), **LONG\_INTEGER\_TIME** and **STOP\_WHEN\_BELOW\_MINTIMESTEP** (to deal with deeper timestep hierarchies), and **TIDAL\_TIMESTEP\_CRITERION** to timestep carefully through close passages. However, this may drop the timesteps to very small values. To deal with this, the code modules in the `SINGLE_STAR` package allow for some major optimizations, developed by Mike Grudic. This module set is designed for simulations with 'real' point-particle or point-mass-like dynamics, as compared to smoothed gravity, so is only compatible with Tree-only gravity (as opposed to TreePM).
 
-**KETJU\_REGULARIZATION**: Links the code to MSTAR, the algorithmically regularised few-body integrator (logarithmic Hamiltonian, minimum-spanning-tree coordinates, Gragg-Bulirsch-Stoer extrapolation) that the KETJU scheme uses for close groups of stars and black holes. The flag covers the build and the start-up check: the integrator is linked and checked, but no particle is integrated with it, so a run gives the same result with and without the flag. MSTAR is a separate library ([ketju-integrator](https://github.com/Ulli1991/ketju-integrator), C++/Kokkos, GPLv3). `scripts/get_ketju.sh` builds its newest version with the compiler and Kokkos of your `SYSTYPE` and installs it into `~/.ketju`, where `make` finds it (`KETJU_PREFIX` selects another directory, `KETJU_PATH` a particular install); `--update` rebuilds it after a new version, or a change of the Kokkos, the compiler or the MPI; the script replaces only installs it made itself. There is no fixed version: every run prints the MSTAR commit it was linked with (`KETJU: MSTAR commit ...`). An install built without MPI stops the run at start-up. Not compatible with `FORCE_EQUAL_TIMESTEPS` or with adaptive softening of the stars (`ADAPTIVE_GRAVSOFT_FORALL` including bit 16). Cite Rantala et al. 2020 (MNRAS 492, 4131) and Mannerkoski et al. 2023 (MNRAS 524, 4062).
+**KETJU\_REGULARIZATION**: Links the code to MSTAR, the algorithmically regularised few-body integrator (logarithmic Hamiltonian, minimum-spanning-tree coordinates, Gragg-Bulirsch-Stoer extrapolation) that the KETJU scheme uses for close groups of stars and black holes. The flag covers the build, the start-up check, the run parameters (see [here](#params-optional-ketju)) and the fields each particle carries: the integrator is linked and checked, but no particle is integrated with it, so a run gives the same result with and without the flag. MSTAR is a separate library ([ketju-integrator](https://github.com/Ulli1991/ketju-integrator), C++/Kokkos, GPLv3). `scripts/get_ketju.sh` builds its newest version with the compiler and Kokkos of your `SYSTYPE` and installs it into `~/.ketju`, where `make` finds it (`KETJU_PREFIX` selects another directory, `KETJU_PATH` a particular install); `--update` rebuilds it after a new version, or a change of the Kokkos, the compiler or the MPI; the script replaces only installs it made itself. There is no fixed version: every run prints the MSTAR commit it was linked with (`KETJU: MSTAR commit ...`). An install built without MPI stops the run at start-up. Not compatible with `FORCE_EQUAL_TIMESTEPS` or with adaptive softening of the stars (`ADAPTIVE_GRAVSOFT_FORALL` including bit 16). Cite Rantala et al. 2020 (MNRAS 492, 4131) and Mannerkoski et al. 2023 (MNRAS 524, 4062).
 
 **GRAVITY\_MIXED\_PRECISION**: Stores selected GPU gravity-tree mirror fields and moments in single precision through `MyGravFloat`. Particle positions and force accumulators retain double precision. The host tree and its opening criteria are unchanged. The option defaults off and primarily reduces GPU memory and bandwidth. Use full precision for close-binary accuracy studies.
 
@@ -4164,6 +4165,19 @@ Reminder, for a truly 'isothermal' test with sound speed unity, set `EOS_ENFORCE
 Here Column (1) is scale factor ($a=1/(1+z)$). Column (2) is the Dark Energy equation-of-state $w(z)$, used if `GR_TABULATED_COSMOLOGY_W` is enabled. Column (3) is the Hubble function $E(z)$, e.g. for concordance $\Lambda$-CDM is just $E(z) = \sqrt{\Omega_{m}\,a^{-3}+\Omega_{K}\,a^{-2}+\Omega_{\Lambda}}$ -- note the normalization is still set by $H_{0}$ set as usual in the cosmological units of the parameterfile. This is used if `GR_TABULATED_COSMOLOGY_H` is enabled. If you want to use this with "standard" dark energy, just set the $w(z)$ values to $-1$ at all times. Columns (4)-(5) are used only if `GR_TABULATED_COSMOLOGY_G` is enabled. (4) Re-normalizes the gravitational contant $G$ at each time -- the default is the value set in the usual fashion in either the parameterfile above, or by the code, and then it will be multiplied by this number. Column (5) multiples the Hubble function by an appropruate multiplicative correction factor at each time. If you have pre-tabulated the correct $H(z)$ yourself already, just write this into column (3) and set column (5) to unity at all times. 
 
 
+<a name="params-optional-ketju"></a>
+### _Regularised Few-Body Integration (KETJU)_
+
+    %-------------- Parameters for KETJU (KETJU_REGULARIZATION on)
+    KetjuRegionRadius          5e-6     % physical radius of the regions around their centres [code units]; required
+    KetjuMinStarMass           0        % stars of at least this mass [code units] are region centres; 0: none (default)
+    KetjuUseStarStarSoftening  0        % 1: the gravitational softening also acts between the stars of a region (default 0)
+    KetjuIntegrationTolerance  1e-9     % relative tolerance of the MSTAR integration (default 1e-9)
+    KetjuMaxStepCount          100000   % largest number of steps of one MSTAR integration, 0: no limit (default 100000)
+
+A region is the set of stars (and black holes) within `KetjuRegionRadius` of a centre, which MSTAR integrates together. The parameters are read and checked; as no particle is integrated with MSTAR (see [`KETJU_REGULARIZATION`](#config-gravity-numerics)), they do not change a run. On a restart from restart files `KetjuIntegrationTolerance` and `KetjuMaxStepCount` are taken from the parameter file, like other accuracy settings; the others keep the values the run was started with.
+
+
 <a name="params-optional-impact"></a>
 ### _Solid Body and Impact Simulations_ 
 
@@ -5670,7 +5684,7 @@ Pure-gravity collisionless and few-body problems, complementing the hydro-plus-g
 
 **Few-Body Integration** (`test/fewbody`): Tests of the Hermite integrator for sink particles (`SINGLE_STAR_STARFORGE_DEFAULTS` + `IO_HERMITE_SYNC`) on exactly known few-body systems. `test_binary.py` evolves an $e=0.9$, $q=0.1$ Kepler binary. It requires the relative energy error to stay below $1.5\times10^{-3}$ and the spurious centre-of-mass velocity below $5\times10^{-4}$ of the orbital velocity (the ICs have zero total momentum exactly). It also scans `ErrTolIntAccuracy` and requires the energy error to converge at better than first order. A `DISABLE_HERMITE_INTEGRATION` (KDK leapfrog) comparison variant runs only on request (marked slow). `test_triple.py` evolves an inclined, eccentric, unequal-mass hierarchical triple whose inner binary and tertiary sit about 6 timebins apart, and bounds the per-outer-orbit energy error at $1.7\times10^{-4}$. That is a gross-breakage ceiling only; see `README_triple.md` for what it does and does not guard.
 
-**KETJU Binary** (`test/ketju_binary`): A 1.0 + 0.3 Msun binary (a = 1000 AU, e = 0.9) with `KETJU_REGULARIZATION`. It requires the run log to name the MSTAR commit of the install before the first step. The test is skipped where MSTAR is not installed (`scripts/get_ketju.sh`).
+**KETJU Binary** (`test/ketju_binary`): A 1.0 + 0.3 Msun binary (a = 1000 AU, e = 0.9) with `KETJU_REGULARIZATION`. It requires the run log to name the MSTAR commit of the install before the first step, the KETJU parameters to be read, with their defaults reported, and values out of range to be refused. The test is skipped where MSTAR is not installed (`scripts/get_ketju.sh`).
 
 <a name="tests-grav-treeaccuracy"></a>
 ### Gravity Tree Accuracy

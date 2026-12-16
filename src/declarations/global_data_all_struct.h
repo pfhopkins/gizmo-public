@@ -846,6 +846,9 @@ struct global_data_all_processes
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;
 #endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_global_fields.h"
+#endif
 };
 
 #endif /* GLOBAL_DATA_ALL_STRUCT_H */

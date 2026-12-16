@@ -490,6 +490,10 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
 
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_particle_fields.h"
+#endif
+
     /* member functions */
     GIZMO_GPU_FUNCTION inline integertime integertime_step() const { /*!< integer timestep for this particle */
         return dt_step;

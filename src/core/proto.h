@@ -2182,3 +2182,6 @@ int ledger_collect(double *val);
 void energy_step_trace(void);
 #endif
 #endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_proto.h"
+#endif

@@ -30,6 +30,8 @@ Softening_Type3_MaxPhysLimit       1e-3
 Softening_Type4_MaxPhysLimit       1e-3
 Softening_Type5_MaxPhysLimit       1e-3
 
+KetjuRegionRadius                  5e-6
+
 ErrTolIntAccuracy                  0.005
 ErrTolTheta                        0.5
 ErrTolForceAcc                     0.0025

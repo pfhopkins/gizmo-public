@@ -280,6 +280,9 @@ void init(void)
 #ifdef PMGRID
         P[i].GravPM = {};
 #endif
+#ifdef KETJU_REGULARIZATION
+        ketju_init_particle(i);
+#endif
         P[i].Ti_begstep = 0;
         P[i].Ti_current = (integertime)0;
         P[i].TimeBin = 0;

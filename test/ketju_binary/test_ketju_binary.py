@@ -6,7 +6,7 @@ from os import path
 
 import pytest
 
-from gizmo.test import build_and_run_test, variant_suffix
+from gizmo.test import build_and_run_test, parse_params, variant_suffix
 from make_ketju_binary_ics import KPC_UNITS, write_ics
 
 TEST_NAME = "ketju_binary"
@@ -40,3 +40,27 @@ def test_startup_reports_mstar(mstar_commit):
     start, steps, _ = run().partition("Sync-Point 0,")
     assert steps, "no first step in the run log"
     assert re.findall(r"^KETJU: MSTAR commit (\w+) ", start, re.M) == [mstar_commit]
+
+
+def test_parameter_defaults(mstar_commit):
+    """only the region radius is required; the log gives the value every other parameter has got"""
+    log = run()
+    defaults = dict(re.findall(r"^Tag (Ketju\w+) not set in parameter file: defaulting to (\S+)", log, re.M))
+    assert {k: float(v) for k, v in defaults.items()} == {"KetjuMinStarMass": 0, "KetjuUseStarStarSoftening": 0, "KetjuIntegrationTolerance": 1e-9, "KetjuMaxStepCount": 1e5}
+
+
+def test_parameters_are_read(mstar_commit):
+    given = {"KetjuRegionRadius": 4e-6, "KetjuMinStarMass": 5e-12, "KetjuUseStarStarSoftening": 1, "KetjuIntegrationTolerance": 1e-10, "KetjuMaxStepCount": 2000}
+    log = run(params=given)
+    used = parse_params(path.join(TEST_DIR, "output", "parameters-usedvalues"))
+    assert {k: float(used[k]) for k in given} == given
+    assert not re.search(r"Tag '?Ketju\w+'? (was specified, but|not set)", log)
+
+
+@pytest.mark.parametrize("bad", [{"KetjuRegionRadius": 0}, {"KetjuUseStarStarSoftening": 2}], ids=["radius", "softening"])
+def test_value_out_of_range_is_refused(mstar_commit, bad):
+    with pytest.raises(RuntimeError, match="exited with status 1 "):
+        run(params=bad)
+    with open(path.join(TEST_DIR, f"test_{TEST_NAME}.out")) as f:
+        log = f.read()
+    assert "KETJU requires KetjuRegionRadius > 0," in log and "Sync-Point" not in log
