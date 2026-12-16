@@ -415,6 +415,9 @@ double stellar_elem_ej_SN(double logM, double logZ, int elem);   /* [Msun], tabl
 double stellar_elem_ej_AGB(double logM, double logZ, int elem);  /* [Msun], table birth composition */
 double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k, int winds_returned = 0); /* [Msun]: element ejecta of a death, returns the remnant mass; winds_returned: the lifetime winds have left before */
 double stellar_type_ia_yield(double logZ, int elem);             /* [Msun] per Ia */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+double stellar_ia_fdead(double t_yr, double logZ); /* mass fraction of the IMF in white-dwarf progenitors that have died by age t */
+#endif
 #endif
 
 #endif

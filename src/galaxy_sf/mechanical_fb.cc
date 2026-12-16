@@ -189,6 +189,14 @@ void verify_and_assign_local_mechfb_integrals(void)
             m0=CellP[j].MassTrue; CellP[j].MassTrue += dm; /* update conserved mass */
 #endif
             double mf=m0+dm; /* save for below */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+            const double m_ia=LocalGasMechFBInfoTemp[j].m_ia_converted;
+            if(m_ia > 0) { /* this much of the cell becomes Type Ia ejecta, at most all of it: composition only */
+                const double x=DMIN(m_ia/m0, 1.);
+                if(m_ia > m0) {printf("Type Ia: gas cell ID=%llu turns into ejecta as a whole: its share is %g Msun, its mass %g Msun\n", (unsigned long long)P[j].ID, m_ia*UNIT_MASS_IN_SOLAR, m0*UNIT_MASS_IN_SOLAR);}
+                for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (1.-x)*P[j].Metallicity[k] + x*LocalGasMechFBInfoTemp[j].Z_ia_converted[k]/m_ia;}
+            }
+#endif
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (m0/mf)*P[j].Metallicity[k] + (1./mf)*LocalGasMechFBInfoTemp[j].Z_injected[k];} /* update metallicity */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
             update_ISMDustChem_after_mechanical_injection(j, LocalGasMechFBInfoTemp[j].Mass_Where_Dust_Shocked, m0, mf, LocalGasMechFBInfoTemp[j].Z_injected); /* update dust chemistry quantities */

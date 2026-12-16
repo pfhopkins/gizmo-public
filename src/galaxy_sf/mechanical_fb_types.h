@@ -30,6 +30,9 @@ struct MechFBGasDelta
                              * write, so this field does not create standalone
                              * ghost packets). */
     double m_injected, p_injected[3], KE_injected, TE_injected, Z_injected[NUM_METAL_SPECIES];
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    double m_ia_converted, Z_ia_converted[NUM_METAL_SPECIES]; /* gas of the cell that becomes Type Ia ejecta in place, and its metal masses afterwards */
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     double Mass_Where_Dust_Shocked;
 #endif

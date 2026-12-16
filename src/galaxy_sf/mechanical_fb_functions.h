@@ -132,6 +132,9 @@ struct MechFBLocalIn
     MyDouble Msne;
     MyFloat KernelRadius, V_i, SNe_v_ejecta;
     MyFloat Area_weighted_sum[AREA_WEIGHTED_SUM_ELEMENTS];
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    MyDouble m_ia_convert; /* gas mass that becomes Type Ia ejecta in place: table ejecta less the white dwarf; 0 for any other event */
+#endif
     short int TimeBin;  /* source's TimeBin -- accumulated into gas-side
                          * max_source_wakeup so direct-dU receivers can be
                          * marked for positive wakeup at apply time. */
@@ -664,6 +667,13 @@ static void mechanical_fb_pair_kernel(
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
         Kokkos::atomic_add(&gd->Z_injected[k], Mass_j * Metallicity_j[k] - Mass_j_0 * Metallicity_j_0[k]);
     }
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    if(local.m_ia_convert > 0) { /* shared as the ejecta; limited to the cell's mass where it is applied */
+        const double m_conv = pnorm * (double)local.m_ia_convert;
+        Kokkos::atomic_add(&gd->m_ia_converted, m_conv);
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) {Kokkos::atomic_add(&gd->Z_ia_converted[k], m_conv * (double)local.yields[k]);}
+    }
+#endif
 #endif
     for(int k = 0; k < 3; k++) {
         Kokkos::atomic_add(&gd->p_injected[k], (Mass_j * Vel_j[k] - Mass_j_0 * Vel_j_0[k]) / scalars.common.cf_atime);

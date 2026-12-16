@@ -793,7 +793,7 @@ enum iofields
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
 #ifdef GALSF_FB_MECHANICAL
-  IO_SINGLE_STAR_EVENT_BITS,      /* single stars: 0 alive, 1 supernova done, 2 white dwarf, 3 past death in the initial conditions */
+  IO_SINGLE_STAR_EVENT_BITS,      /* single stars: 0 alive, 1 supernova done (Type Ia included), 2 white dwarf, 3 past death in the initial conditions */
 #ifdef GALSF_RESOLVEDISM_WINDS
   IO_SINGLE_STAR_LAST_WIND_LOG_AGE, /* single stars: log10 table age [yr] up to which the winds have left */
   IO_SINGLE_STAR_BIRTH_MASS,      /* single stars: mass after the gas collection [Msun] */

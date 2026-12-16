@@ -2368,6 +2368,9 @@
 #if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM)
 #error "GALSF_RESOLVEDISM_WINDS needs GALSF_RESOLVEDISM (single stars)"
 #endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_TYPE_IA needs GALSF_RESOLVEDISM (single stars)"
+#endif
 #if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
 #error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
 #endif
@@ -2408,6 +2411,12 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_FB_MECHANICAL)
 #error "GALSF_RESOLVEDISM_WINDS: the winds of single stars need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: the Type Ia supernovae of single white dwarfs need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: not implemented yet with GALSF_ISMDUSTCHEM_MODEL (gas turned into Type Ia ejecta would keep its dust)"
 #endif
 #if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP)
 #define GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP /* winds: each grid star is read at the star's fraction of its life, so that all its wind has left at its death */

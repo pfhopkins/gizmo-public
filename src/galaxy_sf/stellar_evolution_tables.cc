@@ -15,6 +15,7 @@
 #include "../core/proto.h"
 #include "../core/gizmo_fatal.h"
 #include "stellar_evolution_tables.h"
+#include "single_star_imf.h"
 
 /* Single-star stellar-evolution tables (stella-tables, github.com/Ulli1991/stella-tables): lifetimes, tracks, band
    luminosities, winds, yields, remnants. Installed outside the repository by scripts/get_stella_tables.sh (a pinned stella-tables
@@ -65,6 +66,9 @@ struct StellarTablesView stellar_tables_host_view(void)
     return v;
 }
 static struct StellarTablesView stbl_host; /* set once the tables are loaded */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+static void stellar_ia_fdead_init(void);
+#endif
 
 /* ========================================================================
  *  Loading: world rank 0 reads; 1D/2D tables are broadcast to every rank, the 3D/4D tables to one rank per node,
@@ -274,6 +278,9 @@ void stellar_evolution_tables_load(void)
     MPI_Win_unlock_all(stbl_win);
     StellarTbl.loaded = 1;
     stbl_host = stellar_tables_host_view();
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    stellar_ia_fdead_init();
+#endif
     stellar_tables_device_build();
     if(ThisTask == 0) {printf("Stellar evolution tables: %d Z x %d M x %d ages, %.0f MB per node\n", STBL_NZ, STBL_NM, STBL_NAGE, nfloat * sizeof(float) / 1e6);}
 }
@@ -377,6 +384,42 @@ double stellar_type_ia_yield(double logZ, int elem)
 {
     return stbl_type_ia_yield(stbl_host, logZ, elem);
 }
+
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+/* f_dead(t, Z) on the metallicities of the tables and a grid of log age: the mass fraction of the sampled IMF in stars that leave a
+   white dwarf and are older than their death at t */
+#define IA_FDEAD_NT 381
+static const double ia_fdead_logt0 = 6.5, ia_fdead_dlogt = 0.01; /* log10 yr: 3.2 Myr to 20 Gyr */
+static double ia_fdead[STBL_NZ][IA_FDEAD_NT];
+static void stellar_ia_fdead_init(void)
+{
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    const double m_min = All.IMFSampleMinMass, m_max = All.IMFSampleMaxMass;
+#else
+    const double m_min = SINGLE_STAR_IMF_MASS_MIN, m_max = SINGLE_STAR_IMF_MASS_MAX_DEFAULT;
+#endif
+    const int nm = 20000; const double l0 = log10(m_min), dl = (log10(m_max) - l0) / nm, total = single_star_imf_cumulative(m_max) - single_star_imf_cumulative(m_min);
+    for(int iz = 0; iz < STBL_NZ; iz++) {
+        double *f = ia_fdead[iz]; const double logZ = StellarTbl.log_Z[iz];
+        for(int it = 0; it < IA_FDEAD_NT; it++) {f[it] = 0;}
+        for(int im = 0; im < nm; im++) {
+            const double logM = l0 + (im + 0.5) * dl;
+            if(stellar_remnant_type(logM, logZ) != REM_WD) {continue;}
+            const double x = (log10(stellar_t_PMS(logM, logZ) + stellar_lifetime(logM, logZ)) - ia_fdead_logt0) / ia_fdead_dlogt;
+            if(x > IA_FDEAD_NT - 1) {continue;} /* lives longer than the grid */
+            f[(x > 0) ? (int)ceil(x) : 0] += (single_star_imf_cumulative(pow(10., l0 + (im + 1) * dl)) - single_star_imf_cumulative(pow(10., l0 + im * dl))) / total;
+        }
+        for(int it = 1; it < IA_FDEAD_NT; it++) {f[it] += f[it - 1];}
+    }
+}
+
+double stellar_ia_fdead(double t_yr, double logZ)
+{
+    int iz; double fz; stbl_idx_bsearch(StellarTbl.log_Z, STBL_NZ, logZ, &iz, &fz);
+    const double x = DMAX(0., DMIN((log10(t_yr) - ia_fdead_logt0) / ia_fdead_dlogt, IA_FDEAD_NT - 1.)); const int it = IMIN((int)x, IA_FDEAD_NT - 2); const double ft = x - it;
+    return (1 - fz) * ((1 - ft) * ia_fdead[iz][it] + ft * ia_fdead[iz][it + 1]) + fz * ((1 - ft) * ia_fdead[iz + 1][it] + ft * ia_fdead[iz + 1][it + 1]);
+}
+#endif
 
 /* Absolute element ejecta tables [Msun] — X_init baked in by table builder.
  * These are the runtime quantities for SN/AGB metal injection. */

@@ -8,6 +8,7 @@
 #include <new>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_rng.h"
 #include "single_star_record.h"
 #include "stellar_evolution_tables.h"
 
@@ -20,6 +21,9 @@
  * its share of mass and radial momentum, and the kinetic energy it does not gain as heat. A death that deposited nothing stays
  * pending and is counted. GALSF_RESOLVEDISM_WINDS: a star of 8 Msun and up returns the table's winds on each of its steps through
  * the same mode at the table's wind speed; what it still owes at the end of its life leaves one step before the death.
+ * GALSF_RESOLVEDISM_TYPE_IA: a white dwarf explodes with the probability per step of a t^-1 delay-time distribution, as a supernova (mode
+ * 0, 1e51 erg of heat) that leaves nothing: the dwarf leaves as Type Ia ejecta, and what the table's ejecta are more than its mass is
+ * gas of the kernel that becomes Type Ia ejecta in place.
  * A star already past its death in the initial conditions is marked at start-up, without an event. Rows of single_star_events.txt are
  * written at the end of the step. */
 
@@ -41,7 +45,7 @@ void single_star_events_open(void)
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "single_star_events.txt");
     if(!(FdSingleStarEvents = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("error in opening file '%s'\n", buf); endrun(1);}
     fseek(FdSingleStarEvents, 0, SEEK_END);
-    if(ftell(FdSingleStarEvents) == 0) {fprintf(FdSingleStarEvents, "# time ID child generation kind(1=SN,2=AGB,3=past death at start: no event,4=death pending) remnant_type M_drawn[Msun] M_particle_at_death[Msun] M_ejecta[Msun] M_remnant[Msun] E_nominal[erg] M_Z_ejecta[Msun] mass_residual[Msun] no_deposit_steps\n"); fflush(FdSingleStarEvents);}
+    if(ftell(FdSingleStarEvents) == 0) {fprintf(FdSingleStarEvents, "# time ID child generation kind(1=SN,2=AGB,3=past death at start: no event,4=death pending,5=Type Ia) remnant_type M_drawn[Msun] M_particle_at_death[Msun] M_ejecta[Msun] M_remnant[Msun] E_nominal[erg] M_Z_ejecta[Msun] mass_residual[Msun] no_deposit_steps\n"); fflush(FdSingleStarEvents);}
 }
 
 /* stores a row of star i (callers in a threaded loop hold the lock); false, with a stop request, if it could not be stored */
@@ -124,13 +128,53 @@ static void single_star_wind_state_at_start(int i)
 }
 #endif
 
-/* the death of star i, from its record (the mass before the loop) and the tables */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+/* delay-time distribution (Maoz & Mannucci 2012, Maoz & Graur 2017): rate proportional to 1/t from 40 Myr on. The number is nominal: dwarfs that
+   have exploded no longer contribute, which leaves 1.6e-3 per Msun formed */
+static constexpr double IA_T_MIN_GYR = 0.04, IA_T_MAX_GYR = 13.7, IA_N_PER_MSUN = 1.664e-3;
+static constexpr uint64_t SINGLE_STAR_IA_RNG_SALT = gizmo_loop_rng_salt("single_star_type_ia");
+
+/* probability that the white dwarf in slot s explodes within dt [Gyr] at age t [Gyr]: the rate per mass formed, given to the progenitors already
+   dead (fraction f_dead of the mass formed) by their drawn mass */
+static double single_star_type_ia_probability(int s, double t, double dt)
+{
+    if(!(t >= IA_T_MIN_GYR) || !(dt > 0)) {return 0;}
+    const double f_dead = DMAX(stellar_ia_fdead(t * 1.e9, log10(DMAX(SingleStars.Z_birth[s], 1e-10))), 1.e-6);
+    return IA_N_PER_MSUN / log(IA_T_MAX_GYR / IA_T_MIN_GYR) * (dt / t) * SingleStars.M_drawn[s] / f_dead;
+}
+
+/* the table's Type Ia ejecta [Msun] by element for the star in slot s; returns their sum */
+static double single_star_type_ia_ejecta(int s, double *y)
+{
+    const double logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10)); double sum = 0;
+    for(int k = 0; k < STBL_NELEM; k++) {y[k] = DMAX(stellar_type_ia_yield(logZ, k), 0); sum += y[k];}
+    return sum;
+}
+
+/* gas [code] that becomes Type Ia ejecta in place at the event of star i: the table's ejecta less the white dwarf; 0 if it has no Type Ia */
+double single_star_type_ia_converted_gas(int i)
+{
+    if(P[i].StarIdx <= 0) {return 0;}
+    const int s = single_star_slot(P[i].StarIdx); double y[STBL_NELEM];
+    if(SingleStars.event_bits[s] != SINGLE_STAR_EVENT_AGB_DONE) {return 0;}
+    return DMAX(single_star_type_ia_ejecta(s, y) / UNIT_MASS_IN_SOLAR - SingleStars.M_at_SN_trigger[s], 0);
+}
+#endif
+
+/* the death of star i, or the Type Ia of a white dwarf, from its record (the mass before the loop) and the tables */
 static void single_star_event_of(int i, struct single_star_event *ev)
 {
     const int s = single_star_slot(P[i].StarIdx);
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     ev->remnant_type = stellar_remnant_type(logM, logZ);
     ev->M_death = SingleStars.M_at_SN_trigger[s] * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    if(SingleStars.event_bits[s] == SINGLE_STAR_EVENT_AGB_DONE) { /* all of the dwarf, with the composition of the table's ejecta */
+        const double sum = single_star_type_ia_ejecta(s, ev->y);
+        for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] *= (sum > 0) ? ev->M_death / sum : 0;}
+        ev->M_rem = 0; ev->Mej = ev->M_death; ev->E = 1.e51; return;
+    }
+#endif
 #ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
     ev->E = StellarTbl.sn_energy_erg[ev->remnant_type];
 #else
@@ -176,11 +220,24 @@ static inline bool single_star_death_age(int s, double *t_pms, double *t_life)
     return (*t_life > 0) && isfinite(*t_pms + *t_life);
 }
 
-/* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due.
+/* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due, or a Type Ia.
    Returns the rate that makes one event of this step [1/(Msun Myr)], for the columns of MechFeedbackEvents.txt */
 double single_star_eventrates(int i, double dt)
 {
     const int s = single_star_slot(P[i].StarIdx);
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    if(SingleStars.event_bits[s] == SINGLE_STAR_EVENT_AGB_DONE) {
+        if(SingleStars.M_at_SN_trigger[s] > 0) { /* pending: a source again after trunk's counting */
+#ifdef _OPENMP
+#pragma omp critical(single_star_event_rows)
+#endif
+            {try {ssfb_pending.push_back(i);} catch(const std::bad_alloc &) {ssfb_stop = 2;}}
+            return 0;
+        }
+        if(!(single_star_random_number(i, SINGLE_STAR_IA_RNG_SALT, (uint64_t)All.Ti_Current, 0) < single_star_type_ia_probability(s, single_star_age_yr(i) * 1.e-9, dt * UNIT_TIME_IN_GYR))) {return 0;}
+        SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; return 1. / (P[i].Mass * UNIT_MASS_IN_SOLAR * dt * UNIT_TIME_IN_MYR);
+    }
+#endif
     if(SingleStars.event_bits[s]) {return 0;} /* dead */
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     double t_pms, t_life; const int bad = !single_star_death_age(s, &t_pms, &t_life), pending = (SingleStars.M_at_SN_trigger[s] > 0);
@@ -323,11 +380,11 @@ void single_star_feedback_finish(int loop_ran)
             printf("single star ID=%llu child=%llu generation=%d: mass after its death %.17g Msun, table remnant %.17g Msun (mass before %.17g, table ejecta %.17g)\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, M_now, ev.M_rem, ev.M_death, ev.Mej);
             ssfb_stop = 3; continue;
         }
-        const int gone = (ev.remnant_type == REM_PISN);
+        const int type_ia = (SingleStars.event_bits[s] == SINGLE_STAR_EVENT_AGB_DONE), gone = (type_ia || ev.remnant_type == REM_PISN);
         const double x[6] = {removed, gone ? 0 : M_now, (removed > 0) ? ev.E : 0., z, M_now - ev.M_rem, (double)SingleStars.no_deposit_count[s]};
-        const int done = (ev.remnant_type == REM_WD) ? SINGLE_STAR_EVENT_AGB_DONE : SINGLE_STAR_EVENT_SN_DONE;
-        if(!single_star_row(i, s, done, ev.remnant_type, ev.M_death, x)) {continue;} /* no row: the state stays, the run stops */
-        if(gone) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} /* pair instability: nothing is left */
+        const int done = (ev.remnant_type == REM_WD && !type_ia) ? SINGLE_STAR_EVENT_AGB_DONE : SINGLE_STAR_EVENT_SN_DONE;
+        if(!single_star_row(i, s, type_ia ? 5 : done, ev.remnant_type, ev.M_death, x)) {continue;} /* no row: the state stays, the run stops */
+        if(gone) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} /* pair instability, Type Ia: nothing is left */
         SingleStars.event_bits[s] = done; SingleStars.M_at_SN_trigger[s] = 0; SingleStars.no_deposit_count[s] = 0;
         P[i].SNe_ThisTimeStep = 0; P[i].MassReturn_ThisTimeStep = 0;
     }
