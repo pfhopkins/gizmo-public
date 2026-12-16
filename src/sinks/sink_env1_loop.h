@@ -61,7 +61,7 @@ struct SinkEnv1CallScalars {
     NlrCommonScalars common;            /* cf_atime, cf_a2inv, cf_a3inv, G, ... */
     double           sink_radius_grav;  /* SinkParticle_GravityKernelRadius */
     int              owner_task;        /* rank owning the actives this call builds; see load_active */
-    MyIDType         spawned_wind_cell_id;
+    MyIDType         spawned_wind_cell_id = 0;
 };
 
 /* Active-particle state passed into the pair body. Trivially copyable for
