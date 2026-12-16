@@ -962,6 +962,9 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
 #ifdef GALSF_FB_TURNOFF_COOLING
                 if(kc[idx].DelayTimeCoolingSNe > 0) {keep = 1;}
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+                if((kc[idx].SingleStarSFCooldown > 0) || kc[idx].SingleStarSpawnBlock) {keep = 1;} /* the cool-down clock and spawn block advance at every density */
+#endif
             }
             d_flags[k] = keep;
         });

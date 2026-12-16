@@ -192,6 +192,27 @@ double return_probability_of_this_forming_sink_from_seed_model(int i)
 
 
 
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+/* 1 if cell i may form single stars at all: asked by the rate below and by the instant cutoff, which overrides only the Jeans test and the rate */
+static int single_star_sf_cell_allowed(int i)
+{
+#ifdef GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY
+    if(P[i].Particle_DivVel * All.cf_a2inv + (All.ComovingIntegrationOn ? 3 * All.cf_hubble_a : 0) >= 0) {return 0;} /* physical flow (Hubble flow included) diverging or static: no SF */
+#endif
+    return 1;
+}
+
+/* 1 if cell i is above the hydrogen density nHcutoffSF and may form stars: it forms its star(s) in this step, also during a cool-down */
+static int single_star_sf_above_cutoff(int i)
+{
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+    return (CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS > All.nHcutoffSF) && single_star_sf_cell_allowed(i);
+#else
+    (void)i; return 0;
+#endif
+}
+#endif
+
 /* Routine to actually determine the SFR assigned to an individual gas particle at each time. i is the index. mode is normal [0] or for snapshot output [1], where the latter is included to make sure certain flags dont give misleading outputs */
 double get_starformation_rate(int i, int mode)
 {
@@ -211,6 +232,15 @@ double get_starformation_rate(int i, int mode)
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
     if(tsfr<=0 || rateOfSF<=0 || flag==0) {return 0;} /* nonsense here, return 0 */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* single stars: Jeans mass below FacSfThreshMJ x N_ngb x m */
+    {
+        if(!single_star_sf_cell_allowed(i)) {return 0;}
+        double rho_phys = CellP[i].Density * All.cf_a3inv, cs = CellP[i].effective_soundspeed(); /* physical, from the cell's total pressure: thermal, plus cosmic rays and radiation where their modules add to it; no magnetic term */
+        double MJ = 2.9155697 * cs*cs*cs / (pow(All.G, 1.5) * sqrt(rho_phys)); /* pi^(5/2)/6 c_s^3 / (G^(3/2) rho^(1/2)) */
+        if(MJ >= All.FacSfThreshMJ * All.DesNumNgb * P[i].Mass) {return 0;}
+        return rateOfSF;
+    }
+#endif
     
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && defined(SINGLE_STAR_SINK_FORMATION)
     int cell_can_be_singlestar = is_particle_single_star_eligible(i); // call function to determine if we're actually eligible to be a true single-star element
@@ -705,6 +735,9 @@ void star_formation_parent_routine(void)
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
         double M_drawn;   /* [Msun] the mass-weighted draw */
         double prob;      /* (m_cell / M_drawn) pfac */
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        int instant_sf;   /* above nHcutoffSF: the cell forms its star(s) in this step */
+#endif
 #endif
     };
     static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
@@ -726,6 +759,11 @@ void star_formation_parent_routine(void)
 #ifdef GALSF_FB_TURNOFF_COOLING
         if(CellP[idx].DelayTimeCoolingSNe > 0) {res.flag = 1; CellP[idx].DelayTimeCoolingSNe -= res.dtime;}
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+        const int hard_cut = single_star_sf_above_cutoff(idx); /* above nHcutoffSF the cool-down does not hold a cell back */
+        if(CellP[idx].SingleStarSpawnBlock) {CellP[idx].SingleStarSpawnBlock = 0; if(CellP[idx].SingleStarSFCooldown > 0 && !hard_cut) {res.flag = 1;}} /* the first step after a birth, with the new density: the cool-down counts from here */
+        else if(CellP[idx].SingleStarSFCooldown > 0) {if(!hard_cut) {res.flag = 1;} CellP[idx].SingleStarSFCooldown = DMAX(CellP[idx].SingleStarSFCooldown - res.dtime, 0);} /* free-fall cool-down after a birth */
+#endif
         if((res.flag == 0) && (res.dtime > 0))
         {
             res.sm = get_starformation_rate(idx, 0) * res.dtime;
@@ -741,7 +779,10 @@ void star_formation_parent_routine(void)
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (P may exceed 1 when M_star < m_cell) */
             res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
-            res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac;
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF /* above nHcutoffSF the star forms now, its mass drawn number-weighted */
+            res.instant_sf = single_star_sf_above_cutoff(idx);
+#endif
+            res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac; /* above nHcutoffSF this X/M0 picks the path */
             res.form_star = 1; /* the event decides how many stars form, none included */
 #else
             const double prob_i = P[idx].Mass / res.mass_of_star * res.pfac;
@@ -758,7 +799,15 @@ void star_formation_parent_routine(void)
         const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
         auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
         auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
-        single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, res.M_drawn, draw_k, accept_k, sf_event_mass);
+        bool one_star = false; double M_first = res.M_drawn;
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        if(res.instant_sf) { /* X/M0 < 2: one star now, drawn by number; else the sub-event split, from a fresh draw (M0 only picks the path) */
+            if(res.prob < 2.) {one_star = true; M_first = single_star_imf_draw_numberweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)1 << 62), (uint64_t)All.Ti_Current);}
+            else {M_first = draw_k(0);}
+        }
+#endif
+        if(one_star) {sf_event_mass.assign(1, M_first);}
+        else {single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, M_first, draw_k, accept_k, sf_event_mass);}
         for(double M_star : sf_event_mass)
         {
             int i_star = spawn_star_from_gas(i, 0, stars_spawned);

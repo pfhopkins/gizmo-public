@@ -1502,6 +1502,10 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
     }
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    CellP[j].SingleStarSFCooldown = DMAX(CellP[j].SingleStarSFCooldown, CellP[i].SingleStarSFCooldown); /* the longer remaining cool-down: no cell escapes its cool-down by merging */
+    CellP[j].SingleStarSpawnBlock = (CellP[i].SingleStarSpawnBlock || CellP[j].SingleStarSpawnBlock) ? 1 : 0; /* the merged cell's cool-down starts at its next star-formation step if either part's does */
+#endif
     Vec3<double> p_old_i = P[i].Vel * P[i].Mass;
     Vec3<double> p_old_j = P[j].Vel * P[j].Mass;
     P[j].Pos = pos_new; // center-of-mass conserving //

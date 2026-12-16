@@ -381,6 +381,10 @@ extern struct gas_cell_data
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     MyFloat DelayTimeHII;             /*!< flag indicating particle is ionized by nearby star */
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    MyFloat SingleStarSFCooldown;     /*!< remaining time [physical] in which this cell forms no star after a birth */
+    unsigned char SingleStarSpawnBlock; /*!< 1 from a draw until the cell's next star-formation step (density new there): that step counts nothing off the cool-down */
+#endif
 #ifdef GALSF_FB_TURNOFF_COOLING
     MyFloat DelayTimeCoolingSNe;      /*!< flag indicating cooling is suppressed b/c heated by SNe */
 #endif

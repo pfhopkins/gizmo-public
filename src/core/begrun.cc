@@ -499,6 +499,13 @@ void begrun(void)
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
         All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+        All.FacSfThreshMJ = all.FacSfThreshMJ;
+        All.SFCooldownFreeFallFraction = all.SFCooldownFreeFallFraction;
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        All.nHcutoffSF = all.nHcutoffSF;
+#endif
+#endif
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -2685,6 +2692,20 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.SingleStarsRNGRealisation;
       id[nt++] = INT;
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+      strcpy(tag[nt], "FacSfThreshMJ");
+      addr[nt] = &All.FacSfThreshMJ;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "SFCooldownFreeFallFraction");
+      addr[nt] = &All.SFCooldownFreeFallFraction;
+      id[nt++] = REAL;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+      strcpy(tag[nt], "nHcutoffSF");
+      addr[nt] = &All.nHcutoffSF;
+      id[nt++] = REAL;
+#endif
 
 
 #ifdef GALSF_SUBGRID_WINDS
@@ -3960,6 +3981,13 @@ void read_parameter_file(char *fname)
         if(ThisTask==0) {printf("TreeUpdateHostBelowActive must be >= 0 (0 = no count-based host routing, positive = rank-local force-update count below which the host tree update is used)\n");} endrun(1);
     }
     gizmo_gpu_offload_report();
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    if(!(isfinite(All.FacSfThreshMJ) && All.FacSfThreshMJ > 0)) {if(ThisTask==0) {printf("FacSfThreshMJ must be finite and >0\n");} endrun(1);}
+    if(!(isfinite(All.SFCooldownFreeFallFraction) && All.SFCooldownFreeFallFraction >= 0)) {if(ThisTask==0) {printf("SFCooldownFreeFallFraction must be finite and >=0 (0 = no cool-down)\n");} endrun(1);}
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+    if(!(isfinite(All.nHcutoffSF) && All.nHcutoffSF > 0)) {if(ThisTask==0) {printf("nHcutoffSF must be finite and >0 [cm^-3]\n");} endrun(1);}
+#endif
+#endif
     if((All.ErrTolForceAcc<=0)||(All.ErrTolForceAcc>=0.01))
     {
         if(ThisTask==0) {printf("ErrTolForceAcc must be >0 and <0.01 to ensure stability \n");} endrun(1);

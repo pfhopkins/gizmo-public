@@ -190,6 +190,15 @@ static void ssc_run(std::vector<int>& list, std::vector<SscStarIn>& in, SscSpecB
     run_neighbor_loop<Spec>(args);
 }
 
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+/* from its next star-formation step on, where its density is new, cell j forms no star for a fraction of its free-fall time (kept if already longer) */
+static void single_star_start_cooldown(int j)
+{
+    CellP[j].SingleStarSpawnBlock = 1;
+    CellP[j].SingleStarSFCooldown = DMAX(CellP[j].SingleStarSFCooldown, All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * CellP[j].Density * All.cf_a3inv)));
+}
+#endif
+
 static FILE *FdSingleStarBirths = NULL;
 
 /* collective: every rank calls it after the star-formation step; does nothing unless a star was spawned anywhere.
@@ -311,6 +320,11 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
         if(bad[0]) {gizmo_request_controlled_stop(7813, "single-star gas collection: no memory for its lists (stars, donors, grants or birth log)", __FILE__, __LINE__, __FUNCTION__);}
         for(ssc_star& t : S) {t.active = 1; t.N_got = 0;}
     }
+
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* before the mass leaves: the density follows it. The parent, whether or not its draw got the gas; and every donor (the records are on its rank), also those of a failed draw */
+    for(const ssc_star& t : S) {single_star_start_cooldown(t.parent);}
+    for(const SscGrantRecord& r : records) {single_star_start_cooldown(r.j);}
+#endif
 
     /* each donor loses its granted quanta once */
     if(!any_bad[0]) {for(int k = 0; k < W.n_slots; k++) {if(W.slots[k].j >= 0 && W.slots[k].grant > 0) {ssc_take_from_donor(W.slots[k].j, W.slots[k].grant, mu);}}}

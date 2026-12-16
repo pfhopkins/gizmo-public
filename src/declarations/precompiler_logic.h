@@ -752,6 +752,23 @@
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the single-star star-formation criterion (galaxy_sf/sfr_eff.cc): its own switch, so no sink-formation macro is defined in a single-star build */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#error "GALSF_RESOLVEDISM_SF_CRITERION requires the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#endif
+#if defined(GALSF_SFR_CRITERION) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION is the single-star criterion: do not also set GALSF_SFR_CRITERION (the galaxy/sink criteria)"
+#endif
+#if defined(GALSF_SFR_VIRIAL_SCALING) || defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) || defined(GALSF_SFR_TIDAL_HILL_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION replaces the rate of the galaxy models: not with GALSF_SFR_VIRIAL_SCALING, GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED or GALSF_SFR_TIDAL_HILL_CRITERION"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
 
 
 /* set default modules for different cosmic ray transport settings/packages */
