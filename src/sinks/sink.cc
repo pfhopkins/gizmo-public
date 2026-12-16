@@ -167,6 +167,12 @@ void set_sink_mdot(int i, int n, double dt)
 #ifdef SINK_GRAVACCRETION
     /* calculate mdot: gravitational instability accretion rate from Hopkins & Quataert 2011 */
     double gas_mass_for_inflow = SinkTempInfo[i].Mgas_in_Kernel;
+    const double density_for_inflow =
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        SinkTempInfo[i].Density_available_for_riaf_inflow;
+#else
+        P[n].DensityAroundParticle;
+#endif
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     gas_mass_for_inflow = SinkTempInfo[i].Mgas_available_for_riaf_inflow;
 #endif
@@ -211,7 +217,7 @@ void set_sink_mdot(int i, int n, double dt)
             rmax_for_accrate_units = rmax_for_accrate * UNIT_LENGTH_IN_PC / 100.; /* r0/100pc */
             f0_for_accrate = 0.31*f_disk_for_accrate*f_disk_for_accrate*pow(mdisk_for_accrate_units,-1./3.); /* dimensionless factor for equations */
             mgas_in_racc = SinkTempInfo[i].Mgas_in_Kernel; r0_accretion = rmax_for_accrate; // -total- gas mass inside of search radius [rmax_for_accrate]
-            mgas_in_racc = (4.*M_PI/3.) * (P[n].DensityAroundParticle*All.cf_a3inv) * r0_accretion*r0_accretion*r0_accretion; // use -local- estimator of gas mass in accretion radius //
+            mgas_in_racc = (4.*M_PI/3.) * (density_for_inflow*All.cf_a3inv) * r0_accretion*r0_accretion*r0_accretion; // use -local- estimator of gas mass in accretion radius //
 
             fac = 5.0 / (UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR); // basic normalization (use alpha=5, midpoint of values alpha=[1,10] from Hopkins and Quataert 2011 //
             fac *= pow(f_disk_for_accrate, 3./2.) * pow(sink_mass_units,1./6.) / (1. + f0_for_accrate/fgas_for_accrate); // dimensionless dependence on f_disk and m_sink (latter is weak)
@@ -229,25 +235,25 @@ void set_sink_mdot(int i, int n, double dt)
 #endif
 #if (SINK_GRAVACCRETION == 4) || (SINK_GRAVACCRETION == 6) || (SINK_GRAVACCRETION == 7) // accrete constant fraction per free-fall time from accretion radius set to minimum of BH radius of gravitational dominance over Vc or cs (basically where gas more tightly bound to BH) - has Bondi-like form
             double Vc2_rmax = All.G * menc_all / rmax_for_accrate; // this is in physical units now
-            mdot = 4.*M_PI * All.G*All.G * P[n].Sink_Mass*menc_all * (P[n].DensityAroundParticle*All.cf_a3inv) / pow(soundspeed2 + Vc2_rmax, 1.5);
+            mdot = 4.*M_PI * All.G*All.G * P[n].Sink_Mass*menc_all * (density_for_inflow*All.cf_a3inv) / pow(soundspeed2 + Vc2_rmax, 1.5);
 #if (SINK_GRAVACCRETION == 6) || (SINK_GRAVACCRETION == 7)
             double bhvel2 = SinkTempInfo[i].Sink_SurroundingGasVel.norm_sq();
             double veldisp2_eff = bhvel2/3. + soundspeed2, masscorrfac = pow( menc_all/(1.e-10*menc_all + P[n].Sink_Mass) , 0.25 );
-            mdot = masscorrfac * 4.*M_PI * All.G*All.G * P[n].Sink_Mass*menc_all * (P[n].DensityAroundParticle*All.cf_a3inv) / pow(1.e-5*soundspeed2 + Vc2_rmax, 1.5);
+            mdot = masscorrfac * 4.*M_PI * All.G*All.G * P[n].Sink_Mass*menc_all * (density_for_inflow*All.cf_a3inv) / pow(1.e-5*soundspeed2 + Vc2_rmax, 1.5);
             mdot /= 1 + sqrt(veldisp2_eff/Vc2_rmax) * DMIN( veldisp2_eff/Vc2_rmax , masscorrfac );
 #if (SINK_GRAVACCRETION == 7)
-            mdot = 4.*M_PI * All.G*All.G * menc_all*menc_all * (P[n].DensityAroundParticle*All.cf_a3inv) / pow(veldisp2_eff + Vc2_rmax, 1.5);
+            mdot = 4.*M_PI * All.G*All.G * menc_all*menc_all * (density_for_inflow*All.cf_a3inv) / pow(veldisp2_eff + Vc2_rmax, 1.5);
 #endif
 #endif
 #endif
 #if (SINK_GRAVACCRETION == 5) // use default torques estimator, but then allow gas to accrete as Bondi-Hoyle when its circularization radius is inside the BH radius of influence
             double j_tmp_for_accrate=SinkTempInfo[i].Jgas_in_Kernel.norm_sq(),jcirc_crit=0;
-            j_tmp_for_accrate=sqrt(j_tmp_for_accrate); jcirc_crit = SinkTempInfo[i].Mgas_in_Kernel * rmax_for_accrate*rmax_for_accrate*omega_dyn;
+            j_tmp_for_accrate=sqrt(j_tmp_for_accrate); jcirc_crit = gas_mass_for_inflow * rmax_for_accrate*rmax_for_accrate*omega_dyn;
             jcirc_crit *= pow(sink_mass/m_tmp_for_accrate,2./3.);
             if(j_tmp_for_accrate < jcirc_crit) /* circularization within BH-dominated region, Bondi accretion valid */
             {
                 double bhvel2 = SinkTempInfo[i].Sink_SurroundingGasVel.norm_sq();
-                double rho = P[n].DensityAroundParticle*All.cf_a3inv; /* we want all quantities in physical units */
+                double rho = density_for_inflow*All.cf_a3inv; /* we want all quantities in physical units */
                 double vcs_fac = pow(soundspeed2+bhvel2, 1.5);
                 mdot = 4.*M_PI * All.G*All.G * P[n].Sink_Mass*P[n].Sink_Mass * rho / vcs_fac;
             } /* otherwise, circularization outside BH-dominated region, efficiency according to usual [above] */
@@ -255,7 +261,7 @@ void set_sink_mdot(int i, int n, double dt)
 #if (SINK_GRAVACCRETION == 8)
             double hubber_mdot_from_vr_estimator=MIN_REAL_NUMBER, hubber_mdot_disk_estimator=MIN_REAL_NUMBER; /* our computed 'hubber_mdot_vr_estimator' is their estimate of the radial inflow time from a Bondi flow: but care is needed, for any non-Bondi flow this can give unphysical or negative answers, so we need to limit it and be very cautious using it */
             if(SinkTempInfo[i].hubber_mdot_vr_estimator > 0) { hubber_mdot_from_vr_estimator = SinkTempInfo[i].hubber_mdot_vr_estimator; }
-            if(SinkTempInfo[i].hubber_mdot_disk_estimator > 0) { hubber_mdot_disk_estimator = 0.01 * SinkTempInfo[i].Mgas_in_Kernel / (sqrt(All.G * P[n].Mass) * SinkTempInfo[i].hubber_mdot_disk_estimator);}
+            if(SinkTempInfo[i].hubber_mdot_disk_estimator > 0) { hubber_mdot_disk_estimator = 0.01 * gas_mass_for_inflow / (sqrt(All.G * P[n].Mass) * SinkTempInfo[i].hubber_mdot_disk_estimator);}
             double j_eff=SinkTempInfo[i].Jalt_in_Kernel.norm_sq(),m_eff=SinkTempInfo[i].Malt_in_Kernel;
             double facc_which_hubber_mdot = DMIN(1, 1.75*sqrt(j_eff)/(m_eff*sqrt(All.G*(m_eff+P[n].Mass)*rmax_for_accrate))); /* disk fraction estimator */
             mdot = DMAX( SinkTempInfo[i].hubber_mdot_bondi_limiter , pow(hubber_mdot_from_vr_estimator,1-facc_which_hubber_mdot)*pow(hubber_mdot_disk_estimator,facc_which_hubber_mdot));
@@ -270,7 +276,7 @@ void set_sink_mdot(int i, int n, double dt)
     mdot *= All.SinkAccretionFactor; // this is a pure normalization multiplier here
 
 #if (SINK_GRAVACCRETION >= 9) && (SINK_GRAVACCRETION <= 11) /* heres where we calculate the Bondi accretion rate, if that's going to be used */
-    double bhvel2 = 0, rho = P[n].DensityAroundParticle * All.cf_a3inv; /* we want all quantities in physical units */
+    double bhvel2 = 0, rho = density_for_inflow * All.cf_a3inv; /* we want all quantities in physical units */
     bhvel2 = SinkTempInfo[i].Sink_SurroundingGasVel.norm_sq();
 #if (SINK_GRAVACCRETION == 10)
     bhvel2 = 0;
@@ -833,10 +839,11 @@ void sink_final_operations(void)
 #endif
 #endif
         P[n].unspawned_wind_mass += dm_wind;
-        /* the same pair of calls the eligibility test in spawn_sink_wind_feedback() makes, so the two cannot
-           disagree; pairing one reservoir with the other channel's cell mass would misjudge this by their ratio */
-        double n_unspawned = sink_spawnable_wind_mass(n) / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(n)); // number of spawned gas cells that can be made from the mass in the reservoir
-        if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
+        const double spendable_mass = sink_spawnable_wind_mass(n);
+        const double wind_threshold = sink_wind_spawn_threshold(n, spendable_mass);
+        if(wind_threshold > 0. && spendable_mass >= wind_threshold) {
+            Max_Unspawned_MassUnits_fromSink = DMAX(2., Max_Unspawned_MassUnits_fromSink);
+        }
 #endif
 
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION

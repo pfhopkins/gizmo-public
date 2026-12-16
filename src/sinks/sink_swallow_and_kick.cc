@@ -301,6 +301,87 @@ double sink_spawnable_wind_mass(int i)
     return bank;
 }
 
+#if defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)
+struct SinkWindMix {
+    double jet_fraction;
+    double wind_mass;
+    double jet_mass;
+    double jet_velocity;
+};
+
+static SinkWindMix sink_wind_mix(int i, double target_mass)
+{
+    double fraction_to_spawn_in_jet = 0.1;
+    double masscorrfac_fast = 100.; /* ratio of spawned non-jet cell mass to jet cell mass */
+    double frac_clight_jet = 0.1; /* default fraction of C for jet speed */
+#ifdef SINK_TEST_WIND_MIXED_FASTSLOW
+    frac_clight_jet = (SINK_TEST_WIND_MIXED_FASTSLOW/UNIT_VEL_IN_KMS) / C_LIGHT_CODE;
+#endif
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+    double frac_clight_jet_max = 0.10; //1.0; // don't let the jet be too fast, for physical (superluminal) or numerical (timestep) reasons
+    double frac_clight_jet_min = 0.03; //0.1; // don't let the jet be too slow, or it won't behave like a jet; lower jet mass to compensate
+    double f_jet_kinetic = 0.1; // kinetic power given to the jet cells relative to the raw jet power: reduced since very fast jets are difficult to follow, and can lose kinetic energy on un-resolved scales. does not change the CR power
+    //f_jet_kinetic = 1.; // uncomment to couple the full raw jet power as kinetic energy
+    double Mdot_wind = P[i].Sink_Mdot_ROI - P[i].Sink_Mdot;
+    if(Mdot_wind > 0 && P[i].Sink_Mdot > 0)
+    {
+        double eff_jet = f_jet_kinetic * evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass);
+        if(!(eff_jet > MIN_REAL_NUMBER) || !isfinite(eff_jet)) {
+            fraction_to_spawn_in_jet = 0.;
+        } else {
+            double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
+            double eta_jet = Mdot_jet / P[i].Sink_Mdot;
+            frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
+            if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and adjust mass ratio / jet spawn fraction to preserve exact jet mass flux & power */
+                frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
+                const double masscorrfac_fast_min = 1.0, masscorrfac_fast_max = 100.0;
+                const double inv_R_minus_1 = (frac_clight_jet*frac_clight_jet / (2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot) - 1.;
+                if(!isfinite(inv_R_minus_1)) {
+                    fraction_to_spawn_in_jet = 0.;
+                } else if(inv_R_minus_1 <= 0.) {
+                    /* Even converting the entire outflow at frac_clight_jet cannot exceed target power: make all cells jet cells at m_default (no reservoir overdraw). */
+                    masscorrfac_fast = masscorrfac_fast_min;
+                    fraction_to_spawn_in_jet = 1.;
+                } else {
+                    masscorrfac_fast = (fraction_to_spawn_in_jet / (1. - fraction_to_spawn_in_jet)) * inv_R_minus_1;
+                    if(masscorrfac_fast > masscorrfac_fast_max) {
+                        /* Keep jet cell mass >= m_wind/100 and lower jet spawn frequency f = M_max / (X + M_max) to conserve exact Mdot_jet, v_jet, and E_jet. */
+                        masscorrfac_fast = masscorrfac_fast_max;
+                        fraction_to_spawn_in_jet = masscorrfac_fast_max / (inv_R_minus_1 + masscorrfac_fast_max);
+                    } else if(masscorrfac_fast < masscorrfac_fast_min) {
+                        /* Symmetric lower cap: keep m_jet <= m_wind (m0 = m_default, preventing reservoir overdraw) and raise f = 1 / (X + 1). */
+                        masscorrfac_fast = masscorrfac_fast_min;
+                        fraction_to_spawn_in_jet = masscorrfac_fast_min / (inv_R_minus_1 + masscorrfac_fast_min);
+                    }
+                }
+            }
+        }
+    } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
+#endif
+    const double wind_mass = target_mass / (1. - fraction_to_spawn_in_jet * (1. - 1. / masscorrfac_fast));
+    return {fraction_to_spawn_in_jet, wind_mass, wind_mass / masscorrfac_fast, frac_clight_jet * C_LIGHT_CODE};
+}
+#endif
+
+double sink_wind_spawn_threshold(int i, double spendable_mass)
+{
+    const double target_mass = target_mass_for_wind_spawning(i);
+    const double nominal_threshold = SINK_WIND_SPAWN * target_mass;
+#if !defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL))
+    if(P[i].Type == 5 && spendable_mass >= nominal_threshold && target_mass > 0.) {
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+        if(P[i].Sink_Mdot_ROI <= P[i].Sink_Mdot) {return MAX_REAL_NUMBER;}
+#endif
+        // Match the first packet's worst-case draw before searching for a template.
+        const int packet_size = spendable_mass >= 2. * target_mass ? 2 : 1;
+        return DMAX(nominal_threshold, packet_size * sink_wind_mix(i, target_mass).wind_mass);
+    }
+#else
+    (void)spendable_mass;
+#endif
+    return nominal_threshold;
+}
+
 void spawn_sink_wind_feedback(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
@@ -333,7 +414,9 @@ void spawn_sink_wind_feedback(void)
         if((NumPart+n_particles_split+(int)(2.*(SINK_WIND_SPAWN+0.1)) < nmax) && (ptype_can_spawn==1)) // basic condition: particle is a 'spawner' (sink), and code can handle the event safely without crashing.
         {
             int sink_eligible_to_spawn = 0; // flag to check eligibility for spawning
-            if(sink_spawnable_wind_mass(i) >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn, in whichever reservoir currently holds the discrete-spawn channel
+            const double spendable_mass = sink_spawnable_wind_mass(i);
+            const double threshold = sink_wind_spawn_threshold(i, spendable_mass);
+            if(threshold > 0. && spendable_mass >= threshold) {sink_eligible_to_spawn=1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             if(P[i].Type == 4) {sink_eligible_to_spawn = fire_sn_spawn_ready(i);}
 #endif
@@ -577,15 +660,16 @@ static double get_spawned_cell_launch_speed(int i, struct particle_data *pp, dou
 
 
 #ifdef MAGNETIC
-void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r)
+void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r)
 {
-    int k; CellP[j].divB = 0; CellP[j].DtB = {};
+    CellP[j].divB = 0; CellP[j].DtB = {};
 #ifdef DIVBCLEANING_DEDNER
     CellP[j].DtPhi = CellP[j].PhiPred = CellP[j].Phi = 0; CellP[j].DtB_PhiCorr = {};
 #endif
 
     double volume_for_BtoVB = P[j].Mass / CellP[j].Density;
 #ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR /* user manually sets the poloidal and toroidal components here */
+    (void)template_index;
     double inj_scale=All.Sink_spawn_injectionradius/All.cf_atime; Vec3<double> Bfield={}, nx=cross(ny,nz);
     double cos_theta=dot(nz,dpdir), sin_theta=sqrt(1-cos_theta*cos_theta), cos_phi=dot(nx,dpdir)/sin_theta, sin_phi=dot(ny,dpdir)/sin_theta;
     /* initialize poloidal component, in the nx,ny,nz coordinate frame */
@@ -601,12 +685,15 @@ void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<doubl
     
 #else /* set B-fields to be weak relative to local ISM values */
 
-    double Bmag=0, Bmag_0=0;
-    {auto Bphys = CellP[j].B * (All.cf_a2inv/volume_for_BtoVB); Bmag = Bphys.norm_sq(); Bmag_0 = CellP[j].B.norm_sq();} // get actual Bfield
-    double Bmag_low_rel_to_progenitor = 1.e-10 * sqrt(Bmag); // set to some extremely low value relative to cloned element
+    /* The template stores B times its own volume. Decode that field before
+     * converting the seed to the newborn's conserved magnetic variable. */
+    const auto& source = CellP[template_index];
+    const double template_flux = source.B.norm();
+    const double template_field = template_flux * All.cf_a2inv * source.Density / source.Mass;
+    double Bmag_low_rel_to_progenitor = 1.e-10 * template_field;
     double u_internal_new_cell = All.Sink_outflow_temperature / (  MEAN_MOLECULAR_WEIGHT_DEFAULT * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS ); // internal energy of new wind cell
     double Bmag_low_rel_to_pressure = 1.e-3 * sqrt(2.*CellP[j].Density*All.cf_a3inv * u_internal_new_cell); // set to beta = 1e6
-    Bmag = DMAX(Bmag_low_rel_to_progenitor , Bmag_low_rel_to_pressure); // pick the larger of these (still small) B-field values
+    double Bmag = DMAX(Bmag_low_rel_to_progenitor , Bmag_low_rel_to_pressure); // pick the larger of these (still small) B-field values
 #ifdef MHD_B_SET_IN_PARAMS
     double Bmag_IC = sqrt(All.BiniX*All.BiniX + All.BiniY*All.BiniY + All.BiniZ*All.BiniZ) * All.UnitMagneticField_in_gauss / UNIT_B_IN_GAUSS; // IC B-field sets floor as well
     Bmag = DMAX(Bmag , 0.1 * Bmag_IC);
@@ -617,7 +704,7 @@ void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<doubl
     Bmag = DMAX(Bmag, MIN_REAL_NUMBER); // floor to prevent underflow errors
     /* add magnetic flux here to 'Bmag' if desired */
     Bmag *= volume_for_BtoVB / All.cf_a2inv; // convert back to code units
-    for(k=0;k<3;k++) {if(Bmag_0>0) {CellP[j].B[k]*=Bmag/sqrt(Bmag_0);} else {CellP[j].B[k]=Bmag;}} // assign if valid values
+    CellP[j].B = template_flux > 0 ? source.B * (Bmag / template_flux) : Vec3<double>{0., 0., Bmag};
     CellP[j].BPred=CellP[j].B; CellP[j].DtB={}; // set predicted = actual, derivative to null
 #endif
     CellP[j].BField_prerefinement = CellP[j].B * (1.0 / volume_for_BtoVB); /* record the real value of B pre-split to know what we need to correctly re-initialize to once the volume partition can be recomputed */
@@ -864,61 +951,18 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     const double v_magnitude_physical_default = get_spawned_cell_launch_speed(i, P, ssp_ejecta_age, sne_cr_source_speed);
     double v_magnitude_physical = v_magnitude_physical_default, v_magnitude_physical_prev = v_magnitude_physical;
     
+#if defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)
+    const SinkWindMix mix = P[i].Type == 5 ? sink_wind_mix(i, mass_of_new_particle_default) : SinkWindMix{};
+#endif
     for(j = NumPart + num_already_spawned; j < NumPart + num_already_spawned + n_particles_split; j++)
     {
 #ifndef SINGLE_STAR_SINK_DYNAMICS
         double maximum_cell_mass = mass_of_new_particle_default;
 #endif
 #if defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)
-        double fraction_to_spawn_in_jet = 0.1; /* fraction of spawned cells by number in jet */
-        if(P[i].Type==5) {
-            double masscorrfac_fast = 100.; /* ratio of spawned non-jet cell mass to jet cell mass */
-            double frac_clight_jet = 0.1; /* default fraction of C for jet speed */
-#ifdef SINK_TEST_WIND_MIXED_FASTSLOW
-            frac_clight_jet = (SINK_TEST_WIND_MIXED_FASTSLOW/UNIT_VEL_IN_KMS) / C_LIGHT_CODE;
-#endif
-#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-            double frac_clight_jet_max = 0.10; //1.0; // don't let the jet be too fast, for physical (superluminal) or numerical (timestep) reasons
-            double frac_clight_jet_min = 0.03; //0.1; // don't let the jet be too slow, or it won't behave like a jet; lower jet mass to compensate
-            double f_jet_kinetic = 0.1; // kinetic power given to the jet cells relative to the raw jet power: reduced since very fast jets are difficult to follow, and can lose kinetic energy on un-resolved scales. does not change the CR power
-            //f_jet_kinetic = 1.; // uncomment to couple the full raw jet power as kinetic energy
-            double Mdot_wind = P[i].Sink_Mdot_ROI - P[i].Sink_Mdot;
-            if(Mdot_wind > 0 && P[i].Sink_Mdot > 0)
-            {
-                double eff_jet = f_jet_kinetic * evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass);
-                if(!(eff_jet > MIN_REAL_NUMBER) || !isfinite(eff_jet)) {
-                    fraction_to_spawn_in_jet = 0.;
-                } else {
-                    double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
-                    double eta_jet = Mdot_jet / P[i].Sink_Mdot;
-                    frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
-                    if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and adjust mass ratio / jet spawn fraction to preserve exact jet mass flux & power */
-                        frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
-                        const double masscorrfac_fast_min = 1.0, masscorrfac_fast_max = 100.0;
-                        const double inv_R_minus_1 = (frac_clight_jet*frac_clight_jet / (2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot) - 1.;
-                        if(!isfinite(inv_R_minus_1)) {
-                            fraction_to_spawn_in_jet = 0.;
-                        } else if(inv_R_minus_1 <= 0.) {
-                            /* Even converting the entire outflow at frac_clight_jet cannot exceed target power: make all cells jet cells at m_default (no reservoir overdraw). */
-                            masscorrfac_fast = masscorrfac_fast_min;
-                            fraction_to_spawn_in_jet = 1.;
-                        } else {
-                            masscorrfac_fast = (fraction_to_spawn_in_jet / (1. - fraction_to_spawn_in_jet)) * inv_R_minus_1;
-                            if(masscorrfac_fast > masscorrfac_fast_max) {
-                                /* Keep jet cell mass >= m_wind/100 and lower jet spawn frequency f = M_max / (X + M_max) to conserve exact Mdot_jet, v_jet, and E_jet. */
-                                masscorrfac_fast = masscorrfac_fast_max;
-                                fraction_to_spawn_in_jet = masscorrfac_fast_max / (inv_R_minus_1 + masscorrfac_fast_max);
-                            } else if(masscorrfac_fast < masscorrfac_fast_min) {
-                                /* Symmetric lower cap: keep m_jet <= m_wind (m0 = m_default, preventing reservoir overdraw) and raise f = 1 / (X + 1). */
-                                masscorrfac_fast = masscorrfac_fast_min;
-                                fraction_to_spawn_in_jet = masscorrfac_fast_min / (inv_R_minus_1 + masscorrfac_fast_min);
-                            }
-                        }
-                    }
-                }
-            } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
-#endif
-            double m0_newparticlemass_for_target_spawnedmass = mass_of_new_particle_default / (1. - fraction_to_spawn_in_jet * (1.-1./masscorrfac_fast));
+        const double fraction_to_spawn_in_jet = P[i].Type == 5 ? mix.jet_fraction : 0.;
+        if(P[i].Type == 5) {
+            const double m0_newparticlemass_for_target_spawnedmass = mix.wind_mass;
 #ifndef SINGLE_STAR_SINK_DYNAMICS
             maximum_cell_mass = m0_newparticlemass_for_target_spawnedmass;
 #endif
@@ -927,7 +971,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             } else { /* collimated jet */
                 static constexpr uint64_t JET_OR_WIND_RNG_SALT = gizmo_loop_rng_salt("spawn_jet_or_wind");
                 if(particle_random_number(i, JET_OR_WIND_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)(j - (NumPart + num_already_spawned))) < fraction_to_spawn_in_jet) {
-                    mode=1; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass/masscorrfac_fast; v_magnitude_physical = frac_clight_jet * C_LIGHT_CODE;
+                    mode=1; mass_of_new_particle=mix.jet_mass; v_magnitude_physical = mix.jet_velocity;
                 } else { /* isotropic/broad-angle wind */
                     mode=0; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass; v_magnitude_physical=v_magnitude_physical_default; /* isotropic slow wind */
                 }
@@ -1142,6 +1186,25 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 
         /* condition number, smoothing length, and density */
         CellP[j].ConditionNumber *= 100.0; /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        if(bh_wind) {
+            /* Transport can see a newborn before its first density pass.
+             * Select the kernel-gradient face until it has its own matrix. */
+            CellP[j].NV_T = {};
+            CellP[j].NV_T_face_weights = {};
+            CellP[j].FaceClosureError = 0;
+            CellP[j].ConditionNumber = 2. * DMAX(1.e6, CONDITION_NUMBER_DANGER);
+#ifdef KERNEL_CRK_FACES
+            for(auto& correction : CellP[j].Tensor_CRK_Face_Corrections) {correction = 0;}
+#endif
+#ifdef MAGNETIC
+            CellP[j].Face_Area = {};
+#ifdef MHD_CONSTRAINED_GRADIENT
+            CellP[j].FlagForConstrainedGradients = 0;
+#endif
+#endif
+        }
+#endif
         CellP[j].recent_refinement_flag = 1; /* tag the newly-created cell as recently-refined for all purposes */
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         if(P[i].Type == 4) {CellP[j].MaxSignalVel = 2. * DMAX(v_magnitude_physical, CellP[j].MaxSignalVel);}
@@ -1200,7 +1263,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
 #endif
 #ifdef MAGNETIC
-        get_wind_spawn_magnetic_field(j, mode, jy, jz, dpdir, d_r);
+        get_wind_spawn_magnetic_field(j, dummy_cell_i_to_clone, mode, jy, jz, dpdir, d_r);
 #endif
 #ifdef COSMIC_RAY_FLUID
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
@@ -1241,8 +1304,8 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #ifndef SINGLE_STAR_SINK_DYNAMICS
         if(bh_wind) {
             // The first drift precedes the newborn's first hydro signal estimate.
-            const double launch_signal = 2. * DMAX(v_magnitude_physical, CellP[j].effective_soundspeed());
-            CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, launch_signal);
+            const double signal = DMAX(CellP[j].effective_soundspeed(), CellP[j].fast_MHD_wavespeed());
+            CellP[j].MaxSignalVel = 2. * DMAX(v_magnitude_physical, signal);
         }
 #endif
 #ifdef CHIMES

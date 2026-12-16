@@ -120,6 +120,7 @@ double target_mass_for_wind_spawning(int i);
 #ifdef SINK_WIND_SPAWN
 double* active_unspawned_mass_ptr(int i);
 double sink_spawnable_wind_mass(int i);
+double sink_wind_spawn_threshold(int i, double spendable_mass);
 
 struct SinkWindTemplate {
     double r2 = MAX_REAL_NUMBER;
