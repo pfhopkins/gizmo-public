@@ -1203,7 +1203,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         CellP[j].NV_T = {};
         CellP[j].NV_T_face_weights = {};
         CellP[j].FaceClosureError = 0;
-        CellP[j].ConditionNumber = 2. * DMAX(1.e6, CONDITION_NUMBER_DANGER);
+        CellP[j].ConditionNumber = CONDITION_NUMBER_SPAWN_PENDING;
 #ifdef KERNEL_CRK_FACES
         for(auto& correction : CellP[j].Tensor_CRK_Face_Corrections) {correction = 0;}
 #endif
