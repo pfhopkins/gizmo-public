@@ -1156,7 +1156,11 @@ void open_outputfiles(void)
     fprintf(FdBalance, "FoF & subfind  = '%c' / '%c'\n", CPU_Symbol[CPU_FOF], CPU_SymbolImbalance[CPU_FOF]);
     fprintf(FdBalance, "Grain/PIC part = '%c' / '%c'\n", CPU_Symbol[CPU_DRAGFORCE], CPU_SymbolImbalance[CPU_DRAGFORCE]);
     fprintf(FdBalance, "Mech/Thermal FB= '%c' / '%c'\n", CPU_Symbol[CPU_SNIIHEATING], CPU_SymbolImbalance[CPU_SNIIHEATING]);
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+    fprintf(FdBalance, "Photoion fronts= '%c' / '%c'\n", CPU_Symbol[CPU_PHOTOION_PER_DIRECTION], CPU_SymbolImbalance[CPU_PHOTOION_PER_DIRECTION]);
+#else
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
+#endif
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
     fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
@@ -2296,6 +2300,11 @@ void read_parameter_file(char *fname)
         addr[nt] = All.StellarTablesFile;
         strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        strcpy(tag[nt], "PhotoionMaxSearchRadius");
+        addr[nt] = &All.PhotoionMaxSearchRadius;
+        id[nt++] = REAL;
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -3504,6 +3513,9 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
                 if(strcmp("WindMomentumLoading",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.RP_Local_Momentum_Renormalization); continue;}
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+                if(strcmp("PhotoionMaxSearchRadius",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s not set in parameter file: defaulting to %g physical kpc \n",tag[i],All.PhotoionMaxSearchRadius); continue;}
+#endif
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
                 if(strcmp("HIIRegion_fLum_Coupled",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.HIIRegion_fLum_Coupled); continue;}
 #endif
@@ -3638,6 +3650,9 @@ void read_parameter_file(char *fname)
 
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        if(!(All.PhotoionMaxSearchRadius > 0)) {printf("ERROR. PhotoionMaxSearchRadius must be positive (physical kpc): it is the limit of every source's search sphere.\n"); errorFlag = 1;}
 #endif
 
         if(All.OutputListOn && errorFlag == 0) {errorFlag += read_outputlist(All.OutputListFilename);} else {All.OutputListLength = 0;}

@@ -93,6 +93,9 @@
 #ifdef GALSF_FB_THERMAL
 #include "../galaxy_sf/thermal_fb_loop.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+#include "../galaxy_sf/photoion_per_direction.h"
+#endif
 
 #ifdef HYDRO_VOLUME_CORRECTIONS
 #include "../hydro/cellcorrections_loop.h"
@@ -12014,6 +12017,9 @@ template void run_neighbor_loop<DynDiffSpec>(const neighbor_loop_args&);
  * sidm/dm_fuzzy_loop.{h,cc}. */
 #ifdef DM_FUZZY
 template void run_neighbor_loop<DMGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* one-way star -> gas, pure i-side reduce */
+template void run_neighbor_loop<PiHistSpec>(const neighbor_loop_args&);
 #endif
 
 /* grain_physics: GrainBackrxSpec + GrainRTGasSpec + GrainRTGrainSpec.

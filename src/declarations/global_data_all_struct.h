@@ -49,6 +49,9 @@ struct global_data_all_processes
 #endif
   char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+  double PhotoionMaxSearchRadius; /*!< largest search radius of a source [physical kpc, not code length]; default 0.05 */
+#endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
   long long TotN_gas;		/*!<  total gas particle number (global value) */
 

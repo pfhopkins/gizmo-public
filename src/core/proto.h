@@ -1773,6 +1773,9 @@ void stellar_evolution_tables_init(void);  /* start-up check of the installed ta
 void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
 void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+void photoionization_per_direction(void);  /* collective: Stromgren fronts of the active ionising single stars */
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
 #endif

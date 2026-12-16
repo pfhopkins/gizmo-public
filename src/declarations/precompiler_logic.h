@@ -2337,6 +2337,12 @@
 #error "GALSF_RESOLVEDISM: the stellar tables have no X-ray band (RT_XRAY)"
 #endif
 #endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: the sources are single stars with table photon rates (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: its time bucket (CPU_PHOTOION_PER_DIRECTION) is the HII-heating slot; GALSF_FB_FIRE_RT_HIIHEATING cannot be on beside it"
+#endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))

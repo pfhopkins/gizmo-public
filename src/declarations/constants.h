@@ -402,6 +402,7 @@
 #define CPU_DRAGFORCE      29
 #define CPU_SNIIHEATING    30
 #define CPU_HIIHEATING     31
+#define CPU_PHOTOION_PER_DIRECTION CPU_HIIHEATING  /* its own bucket: the build refuses GALSF_FB_FIRE_RT_HIIHEATING beside it */
 #define CPU_LOCALWIND      32
 #define CPU_COOLSFRIMBAL   33
 #define CPU_AGSDENSCOMPUTE 34
