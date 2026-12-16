@@ -1193,6 +1193,7 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDT
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct particle_data *kp = P;

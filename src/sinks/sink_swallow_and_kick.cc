@@ -701,9 +701,6 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #endif
     if((((int)SINK_WIND_SPAWN) % 2) == 0) {if(( n_particles_split % 2 ) != 0) {n_particles_split -= 1;}} /* n_particles_split was not even. we'll wait to spawn this last particle, to keep an even number, rather than do it right now and break momentum conservation */	
-#ifndef SINGLE_STAR_SINK_DYNAMICS
-    if(bh_wind) {n_particles_split -= n_particles_split % 2;}
-#endif
     if(n_particles_split < 1) {return 0;}
     int n0max = DMAX(20 , (int)(3.*(SINK_WIND_SPAWN)+0.1));
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
@@ -869,20 +866,10 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     double v_magnitude_physical = v_magnitude_physical_default, v_magnitude_physical_prev = v_magnitude_physical;
     
     for(j = NumPart + num_already_spawned; j < NumPart + num_already_spawned + n_particles_split; j++)
-    {   /* first, clone the 'dummy' particle so various fields are set appropriately */
-        P[j] = P[dummy_cell_i_to_clone]; CellP[j] = CellP[dummy_cell_i_to_clone]; /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
-#ifdef CBE_INTEGRATOR_ON_GAS_MESH
-        cbe_on_gas_cell_destroy(j);
+    {
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        double maximum_cell_mass = mass_of_new_particle_default;
 #endif
-        domain_clear_work_history(j);   /* a new cell, not a copy of the template's work */
-        wakeup_sidecar_mark(j);   /* whole-struct clone inherits the template particle's wakeup into the spawned slot */
-#ifdef MHD_MODIFIED_GRADIENT
-        CellP[j].MG_cgcoeff = 0; CellP[j].MG_piece_token = 0; CellP[j].MG_envelope = 0;   /* a new cell has no MG state (the template's belongs to another place) */
-#endif
-#if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-        CellP[j].InternalEnergy_FromIR_Pending = 0; /* a new cell has absorbed no IR yet (the template's belongs to another place) */
-#endif
-
 #if defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)
         double fraction_to_spawn_in_jet = 0.1; /* fraction of spawned cells by number in jet */
         if(P[i].Type==5) {
@@ -933,6 +920,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
 #endif
             double m0_newparticlemass_for_target_spawnedmass = mass_of_new_particle_default / (1. - fraction_to_spawn_in_jet * (1.-1./masscorrfac_fast));
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+            maximum_cell_mass = m0_newparticlemass_for_target_spawnedmass;
+#endif
             mode = mode_default; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass; v_magnitude_physical=v_magnitude_physical_default;
             if((j - (NumPart + num_already_spawned)) % 2) {mode=mode_prev; v_magnitude_physical=v_magnitude_physical_prev; mass_of_new_particle=mass_of_new_particle_prev;  /* for every-other particle, need to match previous for conservation */
             } else { /* collimated jet */
@@ -946,17 +936,33 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         }
 #endif
 #ifndef SINGLE_STAR_SINK_DYNAMICS
-        /* The mixed wind/jet draw changes the per-cell mass. Debit a whole
-         * antipodal pair or leave its mass in the bank for a later launch. */
-        if(bh_wind && (j - (NumPart + num_already_spawned)) % 2 == 0) {
-            if(2. * mass_of_new_particle > total_mass_in_winds) {
-                n_particles_split = j - (NumPart + num_already_spawned);
+        /* Admit a pair only when either draw is affordable. Then debit the
+         * sampled mass, so admission cannot favor the light jet pairs. */
+        const int launched = j - (NumPart + num_already_spawned);
+        if(bh_wind && launched % 2 == 0) {
+            const int packet_size = IMIN(2, n_particles_split - launched);
+            if(packet_size * maximum_cell_mass > total_mass_in_winds) {
+                n_particles_split = launched;
                 break;
             }
-            total_mass_in_winds -= 2. * mass_of_new_particle;
+            total_mass_in_winds -= packet_size * mass_of_new_particle;
         }
 #endif
         v_magnitude_physical_prev = v_magnitude_physical; mode_prev = mode; mass_of_new_particle_prev=mass_of_new_particle;
+
+        /* Clone the 'dummy' particle so various fields are set appropriately */
+        P[j] = P[dummy_cell_i_to_clone]; CellP[j] = CellP[dummy_cell_i_to_clone]; /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        cbe_on_gas_cell_destroy(j);
+#endif
+        domain_clear_work_history(j);   /* a new cell, not a copy of the template's work */
+        wakeup_sidecar_mark(j);   /* whole-struct clone inherits the template particle's wakeup into the spawned slot */
+#ifdef MHD_MODIFIED_GRADIENT
+        CellP[j].MG_cgcoeff = 0; CellP[j].MG_piece_token = 0; CellP[j].MG_envelope = 0;   /* a new cell has no MG state (the template's belongs to another place) */
+#endif
+#if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[j].InternalEnergy_FromIR_Pending = 0; /* a new cell has absorbed no IR yet (the template's belongs to another place) */
+#endif
 
         /* now we need to make sure everything is correctly placed in timebins for the tree */
         P[j].TimeBin = bin; // get the timebin, and put this particle into the appropriate timebin

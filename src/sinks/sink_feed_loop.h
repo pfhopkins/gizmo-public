@@ -71,7 +71,7 @@ struct SinkFeedCallScalars {
                                                  (zero otherwise) — pair-body readers are
                                                  themselves under matching #ifdefs, so the
                                                  fallback zero is never observed */
-#if defined(SINK_WIND_SPAWN) && defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyIDType         spawned_wind_cell_id;
 #endif
     uint64_t         rng_ti;             /* (uint64_t)All.Ti_Current, the event time of the draws */
@@ -104,6 +104,9 @@ struct SinkFeedLocalIn {
 #endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     MyFloat Sink_AccretionDeficit;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyDouble Density_available_for_riaf_inflow;
+#endif
 #endif
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
     MyFloat SinkRadius;
@@ -440,11 +443,13 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
         bool outward_own_wind = false;
-#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        double density_for_accretion = local.Density;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         /* Stochastic disk supply represents inflow. Outward-moving wind
          * from this sink cannot serve as new supply. Winds that fall back
          * toward the sink remain eligible for the ordinary capture draw. */
         outward_own_wind = sink_own_wind_is_outward(neighbor_particle, local.ID, scalars.spawned_wind_cell_id, dpos, dvel);
+        density_for_accretion = local.Density_available_for_riaf_inflow;
 #endif
         if(SwallowID_j < local.claim_token && !outward_own_wind) {
             double dm_toacc = (double)local.Sink_AccretionDeficit
@@ -454,8 +459,8 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
             if(scalars.sink_accreted_fraction > 0) f_accreted = scalars.sink_accreted_fraction;
 #endif
             double p = 0;
-            if(dm_toacc > 0 && local.Density > 0) {
-                p = dm_toacc * wk / (double)local.Density;
+            if(dm_toacc > 0 && density_for_accretion > 0) {
+                p = dm_toacc * wk / density_for_accretion;
             }
 #ifdef SINK_WIND_KICK
             if(f_accreted > 0) {
@@ -464,9 +469,9 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #ifdef SINK_ALPHADISK_ACCRETION
                 sink_mass_withdisk += (double)local.Sink_Mass_Reservoir;
 #endif
-                if(sink_mass_withdisk < (double)local.Mass && (double)local.Density > 0) {
+                if(sink_mass_withdisk < (double)local.Mass && density_for_accretion > 0) {
                     p = ((1. - f_accreted) / f_accreted) * (double)local.Mdot
-                        * (double)local.Dt * wk / (double)local.Density;
+                        * (double)local.Dt * wk / density_for_accretion;
                 }
             }
 #endif

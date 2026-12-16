@@ -44,6 +44,7 @@ struct sink_env_gpu_out {
     MyFloat Mgas_in_Kernel;
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyDouble Mgas_available_for_riaf_inflow;
+    MyDouble Density_available_for_riaf_inflow;
 #endif
     MyFloat Mstar_in_Kernel;
     MyFloat Malt_in_Kernel;

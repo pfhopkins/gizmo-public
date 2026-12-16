@@ -190,6 +190,12 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
          * supply estimate uses the same outflow eligibility as the feed. */
         if(!sink_own_wind_is_outward(neighbor_particle, active.id, scalars.spawned_wind_cell_id, dP, dv)) {
             accum.Mgas_available_for_riaf_inflow += wt;
+            const double q = dP.norm() * hinv;
+            if(q < 1.) {
+                double wk, dwk;
+                kernel_main(q, hinv3, hinv * hinv3, &wk, &dwk, -1);
+                accum.Density_available_for_riaf_inflow += wt * wk;
+            }
         }
 #endif
         if(neighbor_cell) { accum.Sink_SurroudingGasInternalEnergy += wt * neighbor_cell->InternalEnergy; }
@@ -604,6 +610,7 @@ struct SinkEnv1Spec {
         ACCUM_ADD(Mgas_in_Kernel)
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         ACCUM_ADD(Mgas_available_for_riaf_inflow)
+        ACCUM_ADD(Density_available_for_riaf_inflow)
 #endif
         ACCUM_ADD(Mstar_in_Kernel)
         ACCUM_ADD(Malt_in_Kernel)
