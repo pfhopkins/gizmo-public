@@ -1791,6 +1791,21 @@
 #endif
 #endif
 
+#ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
+#ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
+#error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
+#if defined(MAGNETIC) || defined(COSMIC_RAY_FLUID) || defined(RADTRANSFER) || defined(GENERAL_RELATIVITY)
+#error "OUTPUT_ENERGY_STEP_TRACE: magnetic, cosmic-ray and radiation energy (and GR energies) are not in the trace's E yet"
+#endif
+#if defined(GRAVITY_ANALYTIC) || defined(ADAPTIVE_TREEFORCE_UPDATE)
+#error "OUTPUT_ENERGY_STEP_TRACE: E_pot = 1/2 sum m Phi needs a current self-gravity potential (no external field, no skipped tree walks)"
+#endif
+#if !defined(SELFGRAVITY_OFF) && !defined(EVALPOTENTIAL)
+#define EVALPOTENTIAL /* E_pot at full syncs */
+#endif
+#endif
+
 /* COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
  * Any one set implies the others.  The standalone gravity/potential.cc (separate force_treebuild
  * + export-style force_treeevaluate_potential) is retired; potentials come from the unified

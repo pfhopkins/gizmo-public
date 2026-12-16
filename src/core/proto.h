@@ -2131,12 +2131,22 @@ int hbt_next_catalogue_only_number(double scheduled);
 #else
 #define LEDGER_ROWS_POTENTIAL(X)
 #endif
+#if defined(OUTPUT_ENERGY_STEP_TRACE) && defined(COOLING) /* energy added by the cooling call, less the hydro work it applies (cooling.cc) */
+#define LEDGER_ROWS_COOLING(X) X(LEDGER_E_COOL, "E_cool_erg", UNIT_ENERGY_IN_CGS, 0)
+#else
+#define LEDGER_ROWS_COOLING(X)
+#endif
 #define LEDGER_ROWS(X) X(LEDGER_M_GAS, "M_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_STARS, "M_stars_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_OTHER, "M_other_Msun", UNIT_MASS_IN_SOLAR, 1) LEDGER_ROWS_METALS(X) \
-    X(LEDGER_E_KIN, "E_kin_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_KIN_NONGAS, "E_kin_nongas_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_TH, "E_th_erg", UNIT_ENERGY_IN_CGS, 1) LEDGER_ROWS_POTENTIAL(X)
+    X(LEDGER_E_KIN, "E_kin_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_KIN_NONGAS, "E_kin_nongas_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_TH, "E_th_erg", UNIT_ENERGY_IN_CGS, 1) LEDGER_ROWS_POTENTIAL(X) \
+    LEDGER_ROWS_COOLING(X)
 #define LEDGER_ROW_ENUM(id, name, unit, state) id,
 enum ledger_rows {LEDGER_ROWS(LEDGER_ROW_ENUM) LEDGER_NROWS};
 void ledger_init(void);
 void ledger_add(int row, double x, MyIDType id);
 void ledger_output(void);
 unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+int ledger_collect(double *val);
+void energy_step_trace(void);
+#endif
 #endif

@@ -933,6 +933,9 @@ void calculate_non_standard_physics(void)
 
 void compute_statistics(void)
 {
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    energy_step_trace(); /* work and one reduction only at full syncs */
+#endif
     if((All.Time - All.TimeLastStatistics) >= All.TimeBetStatistics)
     {
         /* Lazy-drift global-read sync: energy_statistics sums predicted state

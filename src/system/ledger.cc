@@ -1,6 +1,6 @@
 /* Mass/metal/energy ledger (OUTPUT_MASS_METAL_ENERGY_LEDGER): rows are exact sums (integer limbs, per thread), so a row does
    not depend on the order of its additions, i.e. not on threads or rank count. Folded and reduced only when a snapshot is
-   written (one MPI_Reduce), written to ledger.txt, carried in the restart files. */
+   written (one MPI_Reduce), written to ledger.txt, carried in the restart files; with OUTPUT_ENERGY_STEP_TRACE also at full syncs. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +12,7 @@
 #endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../mesh/ghost_writeback.h"
 
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
 
@@ -96,9 +97,9 @@ static void ledger_state_rows(void) /* the state rows: this rank's particles now
 {
     for(int r = 0; r < LEDGER_NROWS; r++) {if(ledger_row_is_state[r]) {memset(&ledger_total[r], 0, sizeof(ledger_total[r]));}}
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, ghost_get_num_local()))
 #endif
-    for(int i = 0; i < NumPart; i++)
+    for(int i = 0; i < ghost_get_num_local(); i++) /* a live ghost pool sits above the local particles */
     {
         const double m = P[i].Mass, ekin = 0.5 * m * P[i].Vel.norm_sq() * All.cf_a2inv;
         ledger_add((P[i].Type == 0) ? LEDGER_M_GAS : ((P[i].Type == 4) ? LEDGER_M_STARS : LEDGER_M_OTHER), m, P[i].ID);
@@ -114,17 +115,33 @@ static void ledger_state_rows(void) /* the state rows: this rank's particles now
     }
 }
 
-void ledger_output(void) /* at every snapshot: state rows, fold the threads, one MPI_Reduce, rank 0 writes a line */
+static int ledger_collect_rows(double *val) /* state rows, fold the threads, one MPI_Reduce; rank 0 gets the rows in output units */
 {
-    if(!ledger_thread) {return;}
+    if(!ledger_thread) {return 0;}
     ledger_state_rows(); ledger_fold();
     static int64_t glob[LEDGER_NROWS][LEDGER_NLIMB];
     int64_t loc[LEDGER_NROWS][LEDGER_NLIMB];
     for(int r = 0; r < LEDGER_NROWS; r++) {memcpy(loc[r], ledger_total[r].limb, sizeof(loc[r]));}
     MPI_Reduce(loc, glob, LEDGER_NROWS * LEDGER_NLIMB, MPI_INT64_T, MPI_SUM, 0, MPI_COMM_WORLD);
     gizmo_exit_bad_stop_if_requested("ledger: non-finite term"); /* collective: no row with a term left out */
-    if(ThisTask != 0) {return;}
+    if(ThisTask != 0) {return 0;}
     const double ledger_row_unit[LEDGER_NROWS] = {LEDGER_ROWS(LEDGER_ROW_UNIT)}; /* booked in code units */
+    for(int r = 0; r < LEDGER_NROWS; r++)
+    {
+        struct ledger_sum s; memcpy(s.limb, glob[r], sizeof(s.limb)); ledger_normalize(&s);
+        val[r] = ledger_value(&s) * ledger_row_unit[r];
+    }
+    return 1;
+}
+
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+int ledger_collect(double *val) {return ledger_collect_rows(val);} /* the energy step trace, at full syncs */
+#endif
+
+void ledger_output(void) /* at every snapshot: rank 0 writes a line */
+{
+    double val[LEDGER_NROWS];
+    if(!ledger_collect_rows(val)) {return;}
     static FILE *fd = NULL;
     if(!fd)
     {
@@ -135,11 +152,7 @@ void ledger_output(void) /* at every snapshot: state rows, fold the threads, one
         if(ftell(fd) == 0) {fprintf(fd, "# time"); for(int r = 0; r < LEDGER_NROWS; r++) {fprintf(fd, " %s", ledger_row_names[r]);} fprintf(fd, "\n");}
     }
     fprintf(fd, "%.17g", All.Time);
-    for(int r = 0; r < LEDGER_NROWS; r++)
-    {
-        struct ledger_sum s; memcpy(s.limb, glob[r], sizeof(s.limb)); ledger_normalize(&s);
-        fprintf(fd, " %.17g", ledger_value(&s) * ledger_row_unit[r]);
-    }
+    for(int r = 0; r < LEDGER_NROWS; r++) {fprintf(fd, " %.17g", val[r]);}
     fprintf(fd, "\n"); fflush(fd);
 }
 

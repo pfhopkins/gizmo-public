@@ -2042,6 +2042,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
     {
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+        const double estep_u_in = cell[i].InternalEnergy; double estep_du_hydro = 0; /* the cooling row: this call's change of u less the hydro work it applies */
+#endif
         CoolingShockDebit shock_debit;
         double uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy); int k; k=0; ne_in=0; ne_out=0;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
@@ -2126,6 +2129,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                 }
             }
         }
+#endif
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {estep_du_hydro = DtInternalEnergyEffCGS * dtime;} /* the hydro work the unsplit solve applies [code units] */
 #endif
 #ifdef RT_INFRARED
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {
@@ -2263,6 +2269,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
          if the flag is not set (default), then the full hydro-heating is accounted for in the cooling loop, so it should be re-zeroed here */
         cell[i].InternalEnergy = unew;
         cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+        KOKKOS_IF_ON_HOST((ledger_add(LEDGER_E_COOL, pp[i].Mass * (unew - estep_u_in - estep_du_hydro), pp[i].ID);))
+#endif
 
 #ifdef TWO_TEMPERATURE_PLASMA
         /* 2-T plasma post-cooling update. Two operations, in order:
