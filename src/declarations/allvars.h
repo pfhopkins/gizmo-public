@@ -737,6 +737,7 @@ enum iofields
   IO_RAD_ACCEL,
   IO_RAD_FLUX,
   IO_EDDINGTON_TENSOR,
+  IO_TREECOL_DUST_COLUMN,
   IO_VDIV,
   IO_VORT,
   IO_DELAYTIME,
@@ -880,6 +881,9 @@ extern ALIGN(32) struct NODE
     MyFloat maxsoft;        /*!< hold the maximum gravitational softening of particle in the node */
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
   MyFloat gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+  MyFloat dustmass; /*!< gas mass weighted by the dust-to-gas ratio relative to solar */
 #endif
 #ifdef RT_USE_GRAVTREE
   MyFloat stellar_lum[N_RT_FREQ_BINS]; /*!< luminosity in the node*/

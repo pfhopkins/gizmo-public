@@ -1806,6 +1806,17 @@
 #endif
 #endif
 
+/* dust-weighted gas column per HEALPix direction (gravity/gravtree_treecol_pixels.h); after every definition of METALS and SELFGRAVITY_OFF */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+#if (GALSF_RESOLVEDISM_TREECOL_PIXELS != 12)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS must be 12: only the 12 HEALPix base pixels are implemented"
+#endif
+#if !defined(METALS) || defined(SELFGRAVITY_OFF)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS sums gas weighted by its dust content in the gravity walk: it needs METALS and self-gravity"
+#endif
+#define TREECOL_PIXELS_N GALSF_RESOLVEDISM_TREECOL_PIXELS
+#endif
+
 /* COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
  * Any one set implies the others.  The standalone gravity/potential.cc (separate force_treebuild
  * + export-style force_treeevaluate_potential) is retired; potentials come from the unified

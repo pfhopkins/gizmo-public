@@ -1993,6 +1993,18 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < TREECOL_PIXELS_N; k++) {fp[k] = (MyOutputFloat) CellP[pindex].TreeColDustColumn[k];}
+                    fp += TREECOL_PIXELS_N;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             for(n = 0; n < pc; pindex++)
@@ -2535,6 +2547,12 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
             break;
 
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            bytes_per_blockelement = TREECOL_PIXELS_N * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
+#endif
+            break;
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             if(mode)
@@ -2956,6 +2974,12 @@ int get_values_per_blockelement(enum iofields blocknr)
 #endif
             break;
 
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            values = TREECOL_PIXELS_N;
+#endif
+            break;
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             values = (6*N_RT_FREQ_BINS);
@@ -3177,6 +3201,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
+        case IO_TREECOL_DUST_COLUMN:
         case IO_EDDINGTON_TENSOR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_U:
@@ -4056,6 +4081,12 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            return 1;
+#endif
+            break;
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             return 1;
@@ -4566,6 +4597,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_RAD_ACCEL:
             strncpy(label, "RADA", 4);
             break;
+        case IO_TREECOL_DUST_COLUMN:
+            strncpy(label, "TCDC", 4);
+            break;
         case IO_EDDINGTON_TENSOR:
             strncpy(label, "ET", 4);
             break;
@@ -5064,6 +5098,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
 #endif
         case IO_PRESSURE:
             strcpy(buf, "Pressure");
+            break;
+        case IO_TREECOL_DUST_COLUMN:
+            strcpy(buf, "TreeColDustColumn");
             break;
         case IO_EDDINGTON_TENSOR:
             strcpy(buf, "EddingtonTensor");

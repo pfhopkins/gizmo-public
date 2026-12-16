@@ -94,6 +94,9 @@ struct gpu_gravity_tree_soa_t {
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MyGravFloat    *gasmass;          /* [nnodes] */
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MyGravFloat    *dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     MyGravFloat    *stellar_lum;      /* flat [nnodes * N_RT_FREQ_BINS] */
 #ifdef CHIMES_STELLAR_FLUXES

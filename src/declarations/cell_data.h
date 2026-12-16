@@ -35,6 +35,9 @@ extern struct gas_cell_data
     MyDouble InternalEnergy;        /*!< specific internal energy [internal thermal energy per unit mass] of cell */
     MyDouble InternalEnergyPred;    /*!< predicted value of the specific internal energy at the current time */
     MyDouble DtInternalEnergy;      /*!< rate of change of specific internal energy */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    float TreeColDustColumn[TREECOL_PIXELS_N]; /*!< column of gas weighted by the dust-to-gas ratio relative to solar, per HEALPix direction [comoving code mass/length^2] */
+#endif
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     MyDouble InternalEnergy_FromIR_Pending; /*!< specific energy absorbed by the gas from the IR band since its last cooling call; the cooling solve takes it as heating */
 #endif

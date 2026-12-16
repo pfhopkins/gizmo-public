@@ -1,0 +1,29 @@
+% Dust column per HEALPix direction seen from the centre of gas cones on thin shells (GALSF_RESOLVEDISM_TREECOL_PIXELS).
+% The first walk uses Barnes-Hut (ErrTolTheta); every later walk the relative criterion, which ErrTolForceAcc 1e-12 opens down to the cells.
+InitCondFile                       treecol_dust_columns_ics
+OutputDir                          output
+TimeMax                            4e-7
+BoxSize                            10
+TimeBetSnapshot                    1e-7
+MaxSizeTimestep                    1e-7
+MinSizeTimestep                    1e-14
+DesNumNgb                          32
+MaxNumNgbDeviation                 0.1
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+SofteningGas                       0.001
+SofteningHalo                      0.1
+Softening_Type2                    0.1
+Softening_Type3                    0.1
+Softening_Type4                    0.1
+Softening_Type5                    0.1
+CourantFac                         0.2
+ErrTolTheta                        0.11
+ErrTolForceAcc                     1e-12
+ErrTolIntAccuracy                  0.01
+MaxRMSDisplacementFac              0.1
+TimeBetStatistics                  1
+ResubmitOn                         0
+ResubmitCommand                    none
+TreeColShieldingLength             0
