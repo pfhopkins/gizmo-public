@@ -234,7 +234,13 @@ double single_star_eventrates(int i, double dt)
             {try {ssfb_pending.push_back(i);} catch(const std::bad_alloc &) {ssfb_stop = 2;}}
             return 0;
         }
-        if(!(single_star_random_number(i, SINGLE_STAR_IA_RNG_SALT, (uint64_t)All.Ti_Current, 0) < single_star_type_ia_probability(s, single_star_age_yr(i) * 1.e-9, dt * UNIT_TIME_IN_GYR))) {return 0;}
+        /* the star's own step, not dt: GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW floors dt, and an event drawn between two feedback steps stays pending */
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+        const double dt_own = P[i].integertime_step() * (All.Timebase_interval / All.cf_hubble_a); /* ages run undilated */
+#else
+        const double dt_own = get_particle_timestep_in_physical(i, P);
+#endif
+        if(!(single_star_random_number(i, SINGLE_STAR_IA_RNG_SALT, (uint64_t)All.Ti_Current, 0) < single_star_type_ia_probability(s, single_star_age_yr(i) * 1.e-9, dt_own * UNIT_TIME_IN_GYR))) {return 0;}
         SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; return 1. / (P[i].Mass * UNIT_MASS_IN_SOLAR * dt * UNIT_TIME_IN_MYR);
     }
 #endif

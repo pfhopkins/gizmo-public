@@ -112,7 +112,7 @@ void StellaRadpSpec::reset_per_iter_device_context(const neighbor_loop_args_iter
 void StellaRadpSpec::apply_active_writeback(const neighbor_loop_args&, int, int i, const AccumData& a)
 {
     if(!(P[i].Mass > 0) || (a.dp[0] == 0 && a.dp[1] == 0 && a.dp[2] == 0)) {return;}
-    for(int k = 0; k < 3; k++) {P[i].Vel[k] -= a.dp[k] * All.cf_atime / P[i].Mass;}
+    for(int k = 0; k < 3; k++) {P[i].Vel[k] -= a.dp[k] * All.cf_atime / P[i].Mass; P[i].dp[k] -= a.dp[k] * All.cf_atime;} /* dp: the momentum the tree nodes carry, as for the kicked cells */
     gravity_note_motion_bound(&i, 1);
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     host_walk_shadow_update_particle(i); /* in these builds the host walks' copy holds the velocity */

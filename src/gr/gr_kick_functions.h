@@ -43,6 +43,7 @@ KOKKOS_INLINE_FUNCTION void gr_kick_impl(int i, double dt_kick, double mass_old,
     /* until the rates are computed at the end they hold the raw flux sums of the hydro loop: zero them, so that an early return (failed
        source term or inversion, excised cell) leaves nothing for the generic kick to apply */
     cell[i].HydroAccel = Vec3<double>{0,0,0}; cell[i].DtInternalEnergy = 0;
+    if(dt_kick == 0) {return;} /* a cell woken exactly at the midpoint of its step: nothing to apply, and no rate per unit time */
     double Vi, Vnew; /* the volume before and after the kick, from the volume variation of the Riemann problems */
     if(mode == 1) {Vnew = mass_new/cell[i].Density; Vi = Vnew*exp(-cell[i].DtVolume*dt_kick/Vnew);}
     else          {Vi = mass_old/cell[i].Density; Vnew = Vi*exp(cell[i].DtVolume*dt_kick/Vi);}

@@ -15,6 +15,7 @@
 #define SFR_COLLECT_GAS_LOOP_H
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
+#include "../declarations/multifluid_helpers.h"
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -101,6 +102,9 @@ KOKKOS_INLINE_FUNCTION
 static long long ssc_available_quanta(const SscStarIn& s, const struct particle_data& Pj, const struct gas_cell_data *Cj, int j, const SscCallScalars& cs, double *m_cur_out)
 {
     if(Pj.Type != 0 || Cj == nullptr || j >= cs.n_gas) {return -1;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(Pj.FluidType == FLUID_DM) {return -1;} /* stars form from baryons */
+#endif
     Vec3<double> dp;
     for(int k = 0; k < 3; k++) {dp[k] = s.Pos[k] - (double)Pj.Pos[k];}
     nearest_xyz(dp);

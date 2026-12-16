@@ -233,6 +233,9 @@ double get_starformation_rate(int i, int mode)
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
     if(tsfr<=0 || rateOfSF<=0 || flag==0) {return 0;} /* nonsense here, return 0 */
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION /* single stars: Jeans mass below FacSfThreshMJ x N_ngb x m */
+#ifdef HYDRO_MULTIFLUID_DM
+    if(P[i].FluidType != FLUID_DM) /* dark fluid forms no single stars and keeps the ordinary rate */
+#endif
     {
         if(!single_star_sf_cell_allowed(i)) {return 0;}
         double rho_phys = CellP[i].Density * All.cf_a3inv, cs = CellP[i].effective_soundspeed(); /* physical, from the cell's total pressure: thermal, plus cosmic rays and radiation where their modules add to it; no magnetic term */
@@ -784,6 +787,9 @@ void star_formation_parent_routine(void)
 #endif
             res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac; /* above nHcutoffSF this X/M0 picks the path */
             res.form_star = 1; /* the event decides how many stars form, none included */
+#ifdef HYDRO_MULTIFLUID_DM /* dark fluid forms its inert particles as without single stars */
+            if(P[idx].FluidType == FLUID_DM) {res.form_star = (particle_random_number(idx, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, 0) < P[idx].Mass / res.mass_of_star * res.pfac);}
+#endif
 #else
             const double prob_i = P[idx].Mass / res.mass_of_star * res.pfac;
             if(particle_random_number(idx, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, 0) < prob_i) {res.form_star = 1;}
@@ -796,6 +802,9 @@ void star_formation_parent_routine(void)
     /* one event of expected mass X = m_cell pfac: ceil(X/M_lo) sub-events (single_star_sf_event.h), sub-event k on draw index k;
        the stars are spawned with zero mass and collect their drawn mass after the loop. Returns whether any sub-event was accepted. */
     auto execute_single_star_event = [&](int i, const SfEvalResult &res) -> bool {
+#ifdef HYDRO_MULTIFLUID_DM
+        if(P[i].FluidType == FLUID_DM) {return execute_star_formation(i, res.n_gen, res.mass_of_star);}
+#endif
         const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
         auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
         auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};

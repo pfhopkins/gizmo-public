@@ -44,9 +44,9 @@ void turb_diff_metals_compute_pair(
 #ifdef TURB_DIFF_METALS
     if(!((local.Mass>0) && (Pj.Mass>0) && ((local.TD_DiffCoeff>MIN_REAL_NUMBER) || (CPj.TD_DiffCoeff>MIN_REAL_NUMBER)))) { return; }
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    const double dt_j = get_particle_timestep_in_physical(0, const_cast<struct particle_data *>(&Pj));
-    if(!PAIR_EXCHANGE_I_OWNS(dt_i, dt_j) && !PAIR_EXCHANGE_SPLIT(dt_i, dt_j)) { return; } /* j owns the pair and does it at its own step */
-    const double owner_share = PAIR_EXCHANGE_I_OWNS(dt_i, dt_j) ? 1.0 : 0.5;
+    /* the time bin decides, since it decides who is active: the physical steps can be ordered the other way (timestep dilation, truncated first steps) */
+    if(!PAIR_EXCHANGE_I_OWNS(local.TimeBin, (int)Pj.TimeBin) && !PAIR_EXCHANGE_SPLIT(local.TimeBin, (int)Pj.TimeBin)) { return; } /* j owns the pair and does it at its own step */
+    const double owner_share = PAIR_EXCHANGE_I_OWNS(local.TimeBin, (int)Pj.TimeBin) ? 1.0 : 0.5;
     dt_pair = dt_i; /* the owner's step */
 #endif
 

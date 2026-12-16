@@ -583,6 +583,22 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
 #endif
 
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        if((pp[i].Type == 0) && (mode == 1) && regular_closing_kick)
+        {
+            /* density() (+ gradients() in mode 6) just populated ParticleVel = VelPred + dv_mesh_smooth, the kernel-smoothing
+               / regularization offset of modes 5-6. Anchoring to the post-closing-kick pp[i].Vel before VelPred is overwritten
+               includes the closing half-kick on ParticleVel and keeps the mesh velocity at the PM midpoint across sub-steps of
+               a longer PM step (and closed across PM_Ti_endstep right after apply_long_range_kick(..., mode=1)). Before the
+               boundary conditions, which reflect ParticleVel together with Vel. Fully Lagrangian motion (mode 7) has no offset. */
+#if (HYDRO_FIX_MESH_MOTION == 7)
+            cell[i].ParticleVel = pp[i].Vel;
+#else
+            cell[i].ParticleVel = pp[i].Vel + (cell[i].ParticleVel - cell[i].VelPred);
+#endif
+        }
+#endif
+
         apply_special_boundary_conditions_P(i, mass_new, 1, All.Ti_Current, pp, cell);
         if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
@@ -597,24 +613,15 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 
             if(mode == 1)
             {
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-                /* density() (+ gradients() in mode 6) just populated ParticleVel = VelPred + dv_mesh_smooth,
-                   where dv_mesh_smooth = 0 for fully Lagrangian motion (mode 7) and holds the kernel-smoothing
-                   / regularization offset in modes 5-6. Anchoring to the post-closing-kick pp[i].Vel before
-                   VelPred is overwritten includes the closing half-kick on ParticleVel and keeps the mesh
-                   velocity at the PM midpoint across sub-steps of a longer PM step (and closed across
-                   PM_Ti_endstep right after apply_long_range_kick(..., mode=1)). */
-                if(regular_closing_kick) {cell[i].ParticleVel = pp[i].Vel + (cell[i].ParticleVel - cell[i].VelPred);}
-#endif
                 cell[i].VelPred = pp[i].Vel;
 #if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
                 /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,
                    whereas VelPred is the instantaneous velocity at All.Ti_Current (which drift_particle_impl
                    advances by GravPM * dt_pm from now). Shifting VelPred from the PM midpoint to Ti_Current
                    keeps VelPred consistent across unequal hydro timebins when mode 5/6 averages neighbor VelPred. */
-                if(regular_closing_kick && (All.Ti_Current > All.PM_Ti_begstep) && (All.Ti_Current < All.PM_Ti_endstep)) {
+                if((All.Ti_Current > All.PM_Ti_begstep) && (All.Ti_Current < All.PM_Ti_endstep)) {
                     const integertime pm_mid = All.PM_Ti_begstep + (All.PM_Ti_endstep - All.PM_Ti_begstep) / 2;
-                    const double dt_mid_to_now = get_gravkick_factor_impl(pm_mid, All.Ti_Current, -1, tables);
+                    const double dt_mid_to_now = get_gravkick_factor_impl(pm_mid, All.Ti_Current, timestep_dilation_factor(-1, pp), tables);
                     cell[i].VelPred += pp[i].GravPM * dt_mid_to_now;
                 }
 #endif

@@ -56,6 +56,8 @@ struct single_star_records {
 };
 extern struct single_star_records SingleStars;
 
+#define SINGLE_STAR_MASSIVE 8.0 /* drawn mass [Msun] from which a star ionises */
+unsigned long long single_star_records_version(void); /* changes whenever the record of a massive star is given out or returned */
 int  single_star_record_new(const struct single_star_record *r); /* returns slot + 1; 0 without memory for it (a controlled stop is requested) */
 void single_star_record_free(int star_idx);
 void single_star_record_get(int star_idx, struct single_star_record *r);

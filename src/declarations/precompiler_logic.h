@@ -529,7 +529,7 @@
 #endif
 #endif
 
-#if defined(GALSF_RESOLVEDISM) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && !defined(ADAPTIVE_GRAVSOFT_FORGAS)
+#if (defined(GALSF_RESOLVEDISM) || defined(GALSF_RESOLVEDISM_SAMPLE_IMF)) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && !defined(ADAPTIVE_GRAVSOFT_FORGAS) /* SAMPLE_IMF switches RESOLVEDISM on further down */
 #define ADAPTIVE_GRAVSOFT_FORGAS            /* single stars: the gas they form from is softened on its own resolution scale; the stars keep their fixed softening */
 #endif
 
@@ -2498,8 +2498,8 @@
 #if defined(CONVERT_OLD_CHILD_IDS) && defined(BOX_BND_PARTICLES)
 #error "CONVERT_OLD_CHILD_IDS: boundary particles share their IDs by design and must not be renamed"
 #endif
-#if !defined(GALSF) && (defined(KEEP_CHILD_IDS_IN_ICS) || defined(CONVERT_OLD_CHILD_IDS) || defined(CHILD_IDS_REPEATS_WARN_ONLY))
-#error "KEEP_CHILD_IDS_IN_ICS, CONVERT_OLD_CHILD_IDS and CHILD_IDS_REPEATS_WARN_ONLY act on the child-identity check of star-forming builds (GALSF) only"
+#if !defined(GALSF) && (defined(KEEP_CHILD_IDS_IN_ICS) || defined(CONVERT_OLD_CHILD_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS and CONVERT_OLD_CHILD_IDS act on the child-identity check of star-forming builds (GALSF) only"
 #endif
 
 #ifdef KETJU_REGULARIZATION

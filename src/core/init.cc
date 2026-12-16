@@ -1820,7 +1820,7 @@ int compare_IDs(const void *a, const void *b)
 /* Start-up check of the child identities (gizmo_assign_child_identity). Every start: (ID, child number, type) of all particles sorted
    over all tasks (24 B per particle, as hbt_fof_check_keys); repeated keys are counted, and gas cells whose number lies outside their own
    range (first free bit p < 63 and child >> p != 0: a cell the old rule rolled over, or a bad file) are counted. Only gas cells make
-   children, so a fresh start stops on repeats among gas cells and on cells outside their range (CHILD_IDS_REPEATS_WARN_ONLY: warn);
+   children, so repeats among gas cells and cells outside their range give a warning with what to do about it;
    other repeats are reported. Cells rolled over to a number below 2^p cannot be seen. Under KEEP_CHILD_IDS_IN_ICS a fresh start
    always rewrites the IC (convert_old_child_identities), since a key of another particle can lie in a gas cell's future range. */
 struct child_id_key {MyIDType id, child; int type;};
@@ -1927,7 +1927,7 @@ static void convert_old_child_identities(int from_ic)
 #endif
 void check_child_identities(void)
 {
-    int convert = 0;
+    int convert __attribute__((unused)) = 0;
 #ifdef CONVERT_OLD_CHILD_IDS
     convert = (RestartFlag == 1 || RestartFlag == 2);
 #endif
@@ -1965,13 +1965,15 @@ void check_child_identities(void)
 #ifdef CONVERT_OLD_CHILD_IDS
     if(convert) {convert_old_child_identities(0); return;}
 #endif
-#if !defined(CHILD_IDS_REPEATS_WARN_ONLY) && !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* the last two give particles one shared ID by design */
-    if((ntot[1] > 0 || ntot[2] > 0) && RestartFlag == 0 && !convert)
-    {
-        if(ThisTask == 0) {printf("Child IDs: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so new child numbers would repeat. Give every particle its own ID (or ASSIGN_NEW_IDS), or KEEP_CHILD_IDS_IN_ICS (rewrites them uniquely); CHILD_IDS_REPEATS_WARN_ONLY only warns\n");}
+#if !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* these two give particles one shared ID by design */
+    if(ThisTask == 0 && RestartFlag == 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so the child numbers of split cells and new stars can repeat. The run itself is not affected; to follow particles by their IDs give every particle its own ID (or ASSIGN_NEW_IDS), or use KEEP_CHILD_IDS_IN_ICS, which rewrites them uniquely\n");}
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF)
+    if(RestartFlag == 0 && ntot[1] > 0) { /* the star draws are keyed on the identity: cells that share one would form the same stars */
+        if(ThisTask == 0) {printf("GALSF_RESOLVEDISM_SAMPLE_IMF needs a different identity for every gas cell\n");}
         endrun(8890);
     }
 #endif
-    if(ThisTask == 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: child numbers of these gas cells can repeat\n");}
+#endif
+    if(ThisTask == 0 && RestartFlag != 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: child numbers of these gas cells can repeat\n");}
 }
 #endif

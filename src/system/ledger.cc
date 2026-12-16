@@ -71,6 +71,7 @@ void ledger_init(void)
     ledger_nthreads = 1;
 #endif
     ledger_thread = (struct ledger_sum *) calloc((size_t) ledger_nthreads * LEDGER_NROWS, sizeof(struct ledger_sum));
+    if(!ledger_thread) {printf("ledger: no memory for the rows on task %d\n", ThisTask); endrun(78201);} /* begrun polls for the stop: no task goes on without its rows */
 }
 
 void ledger_add(int row, double x, MyIDType id) /* from inside a module's (threaded) loop; no communication. id: the particle the term comes from */
@@ -147,7 +148,7 @@ void ledger_output(void) /* at every snapshot: rank 0 writes a line */
     {
         char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
         snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sledger.txt", All.OutputDir);
-        if(!(fd = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("ledger: cannot open '%s'\n", buf); endrun(78202);}
+        if(!(fd = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("ledger: cannot open '%s'\n", buf); endrun(78202); return;}
         fseek(fd, 0, SEEK_END);
         if(ftell(fd) == 0) {fprintf(fd, "# time"); for(int r = 0; r < LEDGER_NROWS; r++) {fprintf(fd, " %s", ledger_row_names[r]);} fprintf(fd, "\n");}
     }

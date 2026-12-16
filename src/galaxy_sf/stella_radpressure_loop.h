@@ -9,6 +9,7 @@
 
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
+#include "../declarations/multifluid_helpers.h"
 
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE
 
@@ -159,6 +160,9 @@ struct StellaRadpSpec {
     static void pair_kernel(const ActiveData& a, const NeighborData& n, AccumData& acc, NoScatter&, const CallScalars& cs)
     {
         if(n.p == nullptr || n.c == nullptr || n.p->Type != 0 || !(n.p->Mass > 0)) {return;}
+#ifdef HYDRO_MULTIFLUID_DM
+        if(n.p->FluidType == FLUID_DM) {return;} /* dark fluid absorbs no light */
+#endif
         const double h = (double)a.local.KernelRadius;
         if(!(h > 0) || !(a.local.p > 0)) {return;}
         Vec3<double> dx; for(int k = 0; k < 3; k++) {dx[k] = (double)n.p->Pos[k] - (double)a.local.Pos[k];}

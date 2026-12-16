@@ -39,7 +39,7 @@ void energy_step_trace(void) /* from compute_statistics, at the top of every loo
     {
         char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
         snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%senergy_step_trace.txt", All.OutputDir);
-        if(!(fd = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("energy step trace: cannot open '%s'\n", buf); endrun(78210);}
+        if(!(fd = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("energy step trace: cannot open '%s'\n", buf); endrun(78210); return;}
         fseek(fd, 0, SEEK_END);
         if(ftell(fd) == 0)
         {

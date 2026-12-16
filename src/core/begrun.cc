@@ -320,6 +320,7 @@ void begrun(void)
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     ledger_init();
+    if(gizmo_poll_controlled_stop()) return;
 #endif
 
 #if defined(DM_SIDM)

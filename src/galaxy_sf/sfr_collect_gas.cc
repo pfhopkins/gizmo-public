@@ -404,6 +404,7 @@ void single_star_attach_to_new_star(int i_star, int i, double M_drawn)
     P[i_star].Type = 4;
     P[i_star].ForceSoftening = compute_force_softening_kernel_radius(i_star); /* the cached softening still holds the gas cell's */
     P[i_star].StellarAge = All.Time;
+    P[i_star].dp = {}; /* the copy of the parent's: the tree takes that momentum once, from the parent */
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
     P[i_star].DensityAroundParticle = CellP[i].Density;
 #endif

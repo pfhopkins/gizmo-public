@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include <Kokkos_Core.hpp>
 #include "../declarations/gpu_all_mirror.h"  /* before allvars.h */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -23,7 +24,7 @@ static double photoion_source_rate(int i)
 {
     if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].Mass <= 0) {return 0;}
     const int s = single_star_slot(P[i].StarIdx);
-    if(!(SingleStars.M_drawn[s] >= 8.0)) {return 0;}
+    if(!(SingleStars.M_drawn[s] >= SINGLE_STAR_MASSIVE)) {return 0;}
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     const double age = DMAX(evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge), 0.) * 1.e9, t_pms = stellar_t_PMS(logM, logZ);
     double t_on = t_pms * (1. + 1.e-12);
@@ -33,6 +34,22 @@ static double photoion_source_rate(int i)
     }
     if(age < t_on || age > t_pms + stellar_lifetime(logM, logZ)) {return 0;}
     return stbl_unlog(stellar_log_Q_ion(logM, logZ, log10(DMAX(age - t_pms, 100.))));
+}
+/* local particles that are stars massive enough to ionise. A record belongs to one local particle, so the list of an earlier step holds as
+   long as no record of a massive star was given out or returned and every listed particle still has its record: then the search costs the massive stars
+   only. Otherwise (domain decomposition, reordering, births and removals) all local particles are read once. */
+static const std::vector<int>& photoion_massive_stars(void)
+{
+    static std::vector<int> where, record; static unsigned long long version = 0;
+    int valid = (version == single_star_records_version());
+    for(size_t a = 0; a < where.size() && valid; a++) {const int i = where[a]; valid = (i < NumPart && P[i].Type == 4 && P[i].StarIdx == record[a]);}
+    if(valid) {return where;}
+    where.clear(); record.clear(); version = single_star_records_version();
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0 || !(SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] >= SINGLE_STAR_MASSIVE)) {continue;}
+        where.push_back(i); record.push_back(P[i].StarIdx);
+    }
+    return where;
 }
 bool PiHistSpec::is_active(int i) {return (P[i].Type == 4 && P[i].StarIdx > 0);}
 double PiHistSpec::search_radius(const neighbor_loop_args& args, int active_slot, int) {return nlr_aux<PiHistSpec>(args)->host_src[active_slot].R;}
@@ -159,7 +176,7 @@ void photoionization_per_direction(void)
     double r_box = sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]); if(!(max_r > 0) || max_r > r_box) {max_r = r_box;}
 #endif
     std::vector<pi_src> S; std::vector<int> behind;
-    for(int i = 0; i < NumPart; i++) {
+    for(int i : photoion_massive_stars()) {
         double Q = All.HIIRegion_fLum_Coupled * photoion_source_rate(i);
         if(Q <= 0) {continue;}
         pi_src s; std::memset(&s, 0, sizeof(s)); s.i = i; s.Q = Q; s.open = 1;
