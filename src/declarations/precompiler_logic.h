@@ -529,6 +529,10 @@
 #endif
 #endif
 
+#if defined(GALSF_RESOLVEDISM) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && !defined(ADAPTIVE_GRAVSOFT_FORGAS)
+#define ADAPTIVE_GRAVSOFT_FORGAS            /* single stars: the gas they form from is softened on its own resolution scale; the stars keep their fixed softening */
+#endif
+
 #if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
 #define AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #endif
