@@ -1334,6 +1334,10 @@ OBJS    += eos/aneos.o
 INCL    += eos/aneos.h
 endif
 
+ifeq (OUTPUT_MASS_METAL_ENERGY_LEDGER,$(findstring OUTPUT_MASS_METAL_ENERGY_LEDGER,$(CONFIGVARS)))
+OBJS    += system/ledger.o
+endif
+
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 

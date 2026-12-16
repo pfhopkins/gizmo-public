@@ -307,6 +307,9 @@ void begrun(void)
 #ifdef TURB_DRIVING
     init_turb();
 #endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+    ledger_init();
+#endif
 
 #if defined(DM_SIDM)
 #endif

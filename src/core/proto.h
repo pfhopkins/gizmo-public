@@ -2120,3 +2120,23 @@ void hbt_fof_member(int p, long long grnr);
 void hbt_fof_subfind(int num, void *groups, int ngroups);
 int hbt_next_catalogue_only_number(double scheduled);
 #endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER /* system/ledger.cc. Rows X(id, name in ledger.txt, code unit -> output unit, state): state rows are sums over the particles at output, the others cumulative bookings */
+#ifdef METALS
+#define LEDGER_ROWS_METALS(X) X(LEDGER_MZ_GAS, "MZ_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_MZ_STARS, "MZ_stars_Msun", UNIT_MASS_IN_SOLAR, 1)
+#else
+#define LEDGER_ROWS_METALS(X)
+#endif
+#ifdef EVALPOTENTIAL
+#define LEDGER_ROWS_POTENTIAL(X) X(LEDGER_E_POT, "E_pot_erg", UNIT_ENERGY_IN_CGS, 1)
+#else
+#define LEDGER_ROWS_POTENTIAL(X)
+#endif
+#define LEDGER_ROWS(X) X(LEDGER_M_GAS, "M_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_STARS, "M_stars_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_OTHER, "M_other_Msun", UNIT_MASS_IN_SOLAR, 1) LEDGER_ROWS_METALS(X) \
+    X(LEDGER_E_KIN, "E_kin_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_KIN_NONGAS, "E_kin_nongas_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_TH, "E_th_erg", UNIT_ENERGY_IN_CGS, 1) LEDGER_ROWS_POTENTIAL(X)
+#define LEDGER_ROW_ENUM(id, name, unit, state) id,
+enum ledger_rows {LEDGER_ROWS(LEDGER_ROW_ENUM) LEDGER_NROWS};
+void ledger_init(void);
+void ledger_add(int row, double x, MyIDType id);
+void ledger_output(void);
+unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
+#endif

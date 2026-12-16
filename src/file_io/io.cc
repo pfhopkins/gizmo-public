@@ -137,6 +137,9 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:snapshot_buffer");   /* collective decision; not every caller polls after savepositions */
             return;
         }
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+        ledger_output(); /* one row per snapshot written; the ledger's only reduction */
+#endif
         if(!(CommBuffer = mymalloc("CommBuffer", bytes)))
         {
             printf("failed to allocate memory for `CommBuffer' (%g MB).\n", bytes / (1024.0 * 1024.0));
