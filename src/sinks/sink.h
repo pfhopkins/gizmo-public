@@ -17,9 +17,9 @@ extern struct sink_temp_particle_data       // sinkdata_topass
     MyIDType index;
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    MyDouble Mgas_available_for_riaf_inflow;
-    MyDouble Density_available_for_riaf_inflow;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyDouble Mgas_available_for_inflow;
+    MyDouble Density_available_for_inflow;
 #endif
     MyFloat Mstar_in_Kernel;
     MyFloat Malt_in_Kernel;
@@ -121,6 +121,10 @@ double target_mass_for_wind_spawning(int i);
 double* active_unspawned_mass_ptr(int i);
 double sink_spawnable_wind_mass(int i);
 double sink_wind_spawn_threshold(int i, double spendable_mass);
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+int sink_bh_wind_packet_size();
+double sink_bh_wind_mdot(const struct particle_data& sink);
+#endif
 
 struct SinkWindTemplate {
     double r2 = MAX_REAL_NUMBER;

@@ -71,9 +71,7 @@ struct SinkFeedCallScalars {
                                                  (zero otherwise) — pair-body readers are
                                                  themselves under matching #ifdefs, so the
                                                  fallback zero is never observed */
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyIDType         spawned_wind_cell_id;
-#endif
     uint64_t         rng_ti;             /* (uint64_t)All.Ti_Current, the event time of the draws */
 };
 
@@ -104,8 +102,8 @@ struct SinkFeedLocalIn {
 #endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     MyFloat Sink_AccretionDeficit;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    MyDouble Density_available_for_riaf_inflow;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyDouble Density_available_for_inflow;
 #endif
 #endif
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
@@ -385,9 +383,12 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
     }
 #endif /* DISABLE_SINK_MERGERS */
 
+    [[maybe_unused]] const bool available_for_accretion =
+        sink_gas_is_available_for_accretion(neighbor_particle, scalars.spawned_wind_cell_id);
+
     /* ---- grav-capture check (non-Type5) ---- */
 #if defined(SINK_GRAVCAPTURE_GAS) || defined(SINK_GRAVCAPTURE_NONGAS)
-    if(neighbor_particle.Type != 5 && SwallowID_j < local.claim_token) {
+    if(neighbor_particle.Type != 5 && available_for_accretion && SwallowID_j < local.claim_token) {
         volatile int do_gravcap = 1;
 #ifdef SINGLE_STAR_SINK_DYNAMICS
         {
@@ -442,16 +443,11 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
         if(u < 1) { kernel_main(u, hinv3, hinv * hinv3, &wk, &dwk, -1); }
 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
-        bool outward_own_wind = false;
         double density_for_accretion = local.Density;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-        /* Stochastic disk supply represents inflow. Outward-moving wind
-         * from this sink cannot serve as new supply. Winds that fall back
-         * toward the sink remain eligible for the ordinary capture draw. */
-        outward_own_wind = sink_own_wind_is_outward(neighbor_particle, local.ID, scalars.spawned_wind_cell_id, dpos, dvel);
-        density_for_accretion = local.Density_available_for_riaf_inflow;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        density_for_accretion = local.Density_available_for_inflow;
 #endif
-        if(SwallowID_j < local.claim_token && !outward_own_wind) {
+        if(SwallowID_j < local.claim_token && available_for_accretion) {
             double dm_toacc = (double)local.Sink_AccretionDeficit
                               - out.mass_markedswallow_scratch;
             double f_accreted = 1.;

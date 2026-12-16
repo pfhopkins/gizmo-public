@@ -363,18 +363,28 @@ static SinkWindMix sink_wind_mix(int i, double target_mass)
 }
 #endif
 
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+int sink_bh_wind_packet_size()
+{
+    const int configured = DMAX(2, (int)SINK_WIND_SPAWN);
+    return configured + configured % 2;
+}
+#endif
+
 double sink_wind_spawn_threshold(int i, double spendable_mass)
 {
     const double target_mass = target_mass_for_wind_spawning(i);
-    const double nominal_threshold = SINK_WIND_SPAWN * target_mass;
+    double nominal_threshold = SINK_WIND_SPAWN * target_mass;
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    if(P[i].Type == 5) {nominal_threshold = sink_bh_wind_packet_size() * target_mass;}
+#endif
 #if !defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL))
     if(P[i].Type == 5 && spendable_mass >= nominal_threshold && target_mass > 0.) {
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
         if(P[i].Sink_Mdot_ROI <= P[i].Sink_Mdot) {return MAX_REAL_NUMBER;}
 #endif
         // Match the first packet's worst-case draw before searching for a template.
-        const int packet_size = spendable_mass >= 2. * target_mass ? 2 : 1;
-        return DMAX(nominal_threshold, packet_size * sink_wind_mix(i, target_mass).wind_mass);
+        return DMAX(nominal_threshold, 2. * sink_wind_mix(i, target_mass).wind_mass);
     }
 #else
     (void)spendable_mass;
@@ -670,17 +680,18 @@ void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<dou
     double volume_for_BtoVB = P[j].Mass / CellP[j].Density;
 #ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR /* user manually sets the poloidal and toroidal components here */
     (void)template_index;
-    double inj_scale=All.Sink_spawn_injectionradius/All.cf_atime; Vec3<double> Bfield={}, nx=cross(ny,nz);
-    double cos_theta=dot(nz,dpdir), sin_theta=sqrt(1-cos_theta*cos_theta), cos_phi=dot(nx,dpdir)/sin_theta, sin_phi=dot(ny,dpdir)/sin_theta;
-    /* initialize poloidal component, in the nx,ny,nz coordinate frame */
-    Bfield[0]+= All.B_spawn_pol*d_r*cos_theta*d_r*sin_theta/inj_scale/inj_scale*cos_phi*exp(-1.0*d_r*d_r/inj_scale/inj_scale)/exp(-1.0);
-    Bfield[1]+= All.B_spawn_pol*d_r*cos_theta*d_r*sin_theta/inj_scale/inj_scale*sin_phi*exp(-1.0*d_r*d_r/inj_scale/inj_scale)/exp(-1.0);
-    Bfield[2]+= All.B_spawn_pol*(1-d_r*cos_theta*d_r*sin_theta/inj_scale/inj_scale)    *exp(-1.0*d_r*d_r/inj_scale/inj_scale)/exp(-1.0);
-    /* initialize toroidal component, in the nx,ny,nz coordinate frame */
-    Bfield[0]+= -1*All.B_spawn_tor*(d_r/inj_scale)*sin_theta*sin_phi*exp(-1.0*d_r*d_r/inj_scale/inj_scale)/exp(-1.0);
-    Bfield[1]+=    All.B_spawn_tor*(d_r/inj_scale)*sin_theta*cos_phi*exp(-1.0*d_r*d_r/inj_scale/inj_scale)/exp(-1.0);
-    /* assign it back to the actual evolved B in the lab/simulation coordinate frame */
-    CellP[j].IniB = nx*Bfield[0] + ny*Bfield[1] + nz*Bfield[2]; CellP[j].DtB = {};
+    const Vec3<double> nx = cross(ny, nz);
+    const double x = dot(nx, dpdir), y = dot(ny, dpdir), z = dot(nz, dpdir);
+    const double q = d_r * All.cf_atime / All.Sink_spawn_injectionradius;
+    const double q2 = q * q;
+    const double taper = exp(1. - q2);
+    // Evaluate the existing poloidal/toroidal profile without a polar-angle division.
+    const double poloidal = All.B_spawn_pol * taper;
+    const double toroidal = All.B_spawn_tor * q * taper;
+    const double bx = poloidal * q2 * z * x - toroidal * y;
+    const double by = poloidal * q2 * z * y + toroidal * x;
+    const double bz = poloidal * (1. - q2 * z * sqrt(DMAX(0., 1. - z * z)));
+    CellP[j].IniB = nx * bx + ny * by + nz * bz;
     CellP[j].BPred = CellP[j].B = CellP[j].IniB * ((All.UnitMagneticField_in_gauss/UNIT_B_IN_GAUSS)*(volume_for_BtoVB/All.cf_a2inv));
     
 #else /* set B-fields to be weak relative to local ISM values */
@@ -691,8 +702,8 @@ void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<dou
     const double template_flux = source.B.norm();
     const double template_field = template_flux * All.cf_a2inv * source.Density / source.Mass;
     double Bmag_low_rel_to_progenitor = 1.e-10 * template_field;
-    double u_internal_new_cell = All.Sink_outflow_temperature / (  MEAN_MOLECULAR_WEIGHT_DEFAULT * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS ); // internal energy of new wind cell
-    double Bmag_low_rel_to_pressure = 1.e-3 * sqrt(2.*CellP[j].Density*All.cf_a3inv * u_internal_new_cell); // set to beta = 1e6
+    const double newborn_thermal_energy = CellP[j].Density * All.cf_a3inv * CellP[j].InternalEnergy;
+    const double Bmag_low_rel_to_pressure = 1.e-3 * sqrt(2. * newborn_thermal_energy);
     double Bmag = DMAX(Bmag_low_rel_to_progenitor , Bmag_low_rel_to_pressure); // pick the larger of these (still small) B-field values
 #ifdef MHD_B_SET_IN_PARAMS
     double Bmag_IC = sqrt(All.BiniX*All.BiniX + All.BiniY*All.BiniY + All.BiniZ*All.BiniZ) * All.UnitMagneticField_in_gauss / UNIT_B_IN_GAUSS; // IC B-field sets floor as well
@@ -793,8 +804,16 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {n0max = DMAX(n0max, SINGLE_STAR_FB_SNE_N_EJECTA);}} // so that we can spawn the number of wind particles we want, by setting SINK_WIND_SPAWN high it ispossible to spawn multitudes of SINGLE_STAR_FB_SNE_N_EJECTA, but in practice we usually spawn just one
 #endif
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    if(bh_wind) {
+        // Drain at most one configured shell per active black-hole step.
+        n0max = sink_bh_wind_packet_size();
+        n_particles_split -= n_particles_split % 2;
+    }
+#endif
     const int n_particles_requested = n_particles_split;
     if(n_particles_split > n0max) {n_particles_split = n0max;}
+    if(n_particles_split < 1) {return 0;}
 
 
     /* here is where the details of the split are coded, the rest is bookkeeping */
@@ -830,30 +849,24 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         return 0;   /* no space left: honor the no-split contract (return 0) instead of spawning past MaxPart */
     }
     double launch_kernel = P[i].KernelRadius;
-#ifndef SINGLE_STAR_SINK_DYNAMICS
-    if(bh_wind) {
-        /* A rank-local template can be far away. Use the sink's own physical
-         * resolution as the ceiling, even when the hydro kernel fills with
-         * ejecta or the rank has no ambient gas. */
-        const double source_scale = DMAX(launch_kernel, ForceSoftening_KernelRadius(i));
-        launch_kernel = wind_only_template ? source_scale :
-            DMAX(launch_kernel, DMIN(source_scale, P[dummy_cell_i_to_clone].KernelRadius));
-    }
-#endif
-    double d_r = 0.25 * KERNEL_CORE_SIZE * launch_kernel;
     Vec3<double> template_separation = P[dummy_cell_i_to_clone].Pos - P[i].Pos;
     nearest_xyz(template_separation, -1);
     const double r2 = template_separation.norm_sq();
-    double radius_limit = 0.5 * sqrt(r2);
+    double d_r;
 #ifndef SINGLE_STAR_SINK_DYNAMICS
-    /* A single close ambient cell must not shrink the shell below the
-     * resolution of the gas that supplies its initial fluid state. */
     if(bh_wind) {
-        radius_limit = wind_only_template ? d_r :
-            DMAX(radius_limit, 0.25 * P[dummy_cell_i_to_clone].Get_Particle_Size());
-    }
+        /* Launch at the source resolution. The storage template may be a
+         * prior wind cell or a distant rank-local ambient cell. */
+        if(!(launch_kernel > 0.)) {launch_kernel = ForceSoftening_KernelRadius(i);}
+        const double separation = (P[i].KernelRadius > 0. && P[i].NumNgb > 0.)
+            ? P[i].Get_Particle_Size() : KERNEL_CORE_SIZE * launch_kernel;
+        d_r = DMIN(0.5 * launch_kernel,
+                  DMAX(0.25 * KERNEL_CORE_SIZE * launch_kernel, 0.5 * separation));
+    } else
 #endif
-    d_r = DMIN(d_r, radius_limit);
+    {
+        d_r = DMIN(0.25 * KERNEL_CORE_SIZE * launch_kernel, 0.5 * sqrt(r2));
+    }
 #ifndef SELFGRAVITY_OFF
     d_r = DMAX(d_r , 2.0*EPSILON_FOR_TREERND_SUBNODE_SPLITTING * All.ForceSoftening[0]);
 #endif
@@ -983,7 +996,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
          * sampled mass, so admission cannot favor the light jet pairs. */
         const int launched = j - (NumPart + num_already_spawned);
         if(bh_wind && launched % 2 == 0) {
-            const int packet_size = IMIN(2, n_particles_split - launched);
+            constexpr int packet_size = 2;
             if(packet_size * maximum_cell_mass > total_mass_in_winds) {
                 n_particles_split = launched;
                 break;
@@ -1254,12 +1267,6 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 
         /* note, if you want to use this routine to inject magnetic flux or cosmic rays, do this below */
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-        CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
-#endif
-#ifdef MAGNETIC
-        get_wind_spawn_magnetic_field(j, dummy_cell_i_to_clone, mode, jy, jz, dpdir, d_r);
-#endif
 #ifdef COSMIC_RAY_FLUID
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks=0;
@@ -1295,6 +1302,12 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         CellP[j].InternalEnergyPred = CellP[j].InternalEnergy;
         CellP[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; CellP[j].Gamma = GAMMA_DEFAULT; /* the ionized ideal gas assumed when the energy above was set from a desired temperature */
         CellP[j].Temperature = CellP[j].gas_temperature_from_u(CellP[j].InternalEnergy);
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+        CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
+#endif
+#ifdef MAGNETIC
+        get_wind_spawn_magnetic_field(j, dummy_cell_i_to_clone, mode, jy, jz, dpdir, d_r);
+#endif
         set_eos_pressure(j, P, CellP); /* the clone carries the template's cached pressure: recompute it for this cell's own energy and density */
 #ifndef SINGLE_STAR_SINK_DYNAMICS
         if(bh_wind) {

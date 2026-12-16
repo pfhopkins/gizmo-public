@@ -168,13 +168,13 @@ void set_sink_mdot(int i, int n, double dt)
     /* calculate mdot: gravitational instability accretion rate from Hopkins & Quataert 2011 */
     double gas_mass_for_inflow = SinkTempInfo[i].Mgas_in_Kernel;
     const double density_for_inflow =
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-        SinkTempInfo[i].Density_available_for_riaf_inflow;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        SinkTempInfo[i].Density_available_for_inflow;
 #else
         P[n].DensityAroundParticle;
 #endif
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    gas_mass_for_inflow = SinkTempInfo[i].Mgas_available_for_riaf_inflow;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    gas_mass_for_inflow = SinkTempInfo[i].Mgas_available_for_inflow;
 #endif
     if(gas_mass_for_inflow > 0)
     {
@@ -363,7 +363,7 @@ void set_sink_mdot(int i, int n, double dt)
         {
             double gas_supply = SinkTempInfo[i].Mgas_in_Kernel;
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-            gas_supply = SinkTempInfo[i].Mgas_available_for_riaf_inflow;
+            gas_supply = SinkTempInfo[i].Mgas_available_for_inflow;
 #endif
             const double omega_enc = sqrt(All.G * m_kernel / (r_kernel*r_kernel*r_kernel));
             // Disk material can flow inward through the ROI, but it is
@@ -632,6 +632,17 @@ int sink_isactive(int i)
 
 
 
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+double sink_bh_wind_mdot(const struct particle_data& sink)
+{
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+    return DMAX(sink.Sink_Mdot_ROI - sink.Sink_Mdot, 0.);
+#else
+    return (1. - All.Sink_accreted_fraction) / All.Sink_accreted_fraction * sink.Sink_Mdot;
+#endif
+}
+#endif
+
 void sink_final_operations(void)
 {
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
@@ -773,9 +784,13 @@ void sink_final_operations(void)
 
 #ifdef SINK_WIND_SPAWN
         /* DAA: for wind spawning, we only need to subtract the BAL wind mass from Sink_Mass (or Sink_Mass_Reservoir) --> wind mass subtracted from P.Mass in sink_spawn_particle_wind_shell()  */
-        double dm_wind = (1.-All.Sink_accreted_fraction) / All.Sink_accreted_fraction * dm; /* this is the 'expected' wind mass, will go into reservoir designated for spawning in the next timestep */
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        double dm_wind = sink_bh_wind_mdot(P[n]) * dt;
+#else
+        double dm_wind = (1.-All.Sink_accreted_fraction) / All.Sink_accreted_fraction * dm;
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-        dm_wind = DMAX(P[n].Sink_Mdot_ROI - P[n].Sink_Mdot, 0.) * dt; /* wind mass loss rate from the alpha disk */
+        dm_wind = DMAX(P[n].Sink_Mdot_ROI - P[n].Sink_Mdot, 0.) * dt;
+#endif
 #endif
 #ifdef SINGLE_STAR_FB_JETS
         dm_wind = single_star_jet_mdot(n) * dt; // the unclamped jet rate, shared with the wind/jet channel comparison so the two cannot pick different rates; zero before the jet is launched. The clamps below still limit what is actually taken

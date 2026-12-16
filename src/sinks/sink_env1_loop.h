@@ -61,9 +61,7 @@ struct SinkEnv1CallScalars {
     NlrCommonScalars common;            /* cf_atime, cf_a2inv, cf_a3inv, G, ... */
     double           sink_radius_grav;  /* SinkParticle_GravityKernelRadius */
     int              owner_task;        /* rank owning the actives this call builds; see load_active */
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyIDType         spawned_wind_cell_id;
-#endif
 };
 
 /* Active-particle state passed into the pair body. Trivially copyable for
@@ -157,6 +155,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
     if(!(dP.norm_sq() > 0)) return;   /* the active sink itself, or a degenerate coincident pair */
 
     const double wt = (double)neighbor_particle.Mass;
+    [[maybe_unused]] const bool available_for_accretion =
+        sink_gas_is_available_for_accretion(neighbor_particle, scalars.spawned_wind_cell_id);
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     if(neighbor_particle.Type != 0 && neighbor_particle.Type != 5) {
@@ -185,17 +185,15 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
 #endif
         accum.Mgas_in_Kernel += wt;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-        /* Keep the full environment for gravity and feedback. The RIAF
-         * supply estimate uses the same outflow eligibility as the feed. */
-        const bool eligible_for_inflow = !sink_own_wind_is_outward(neighbor_particle, active.id, scalars.spawned_wind_cell_id, dP, dv);
-        if(eligible_for_inflow) {
-            accum.Mgas_available_for_riaf_inflow += wt;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        /* Keep tagged wind in the environment for gravity and feedback. */
+        if(available_for_accretion) {
+            accum.Mgas_available_for_inflow += wt;
             const double q = dP.norm() * hinv;
             if(q < 1.) {
                 double wk, dwk;
                 kernel_main(q, hinv3, hinv * hinv3, &wk, &dwk, -1);
-                accum.Density_available_for_riaf_inflow += wt * wk;
+                accum.Density_available_for_inflow += wt * wk;
             }
         }
 #endif
@@ -229,11 +227,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
 #endif
 #if (SINK_GRAVACCRETION == 8)
-        if(neighbor_cell
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-           && eligible_for_inflow
-#endif
-        ) {
+        if(neighbor_cell && available_for_accretion) {
             double u_h = dP.norm() / h_i;
             double wk_h = 0, dwk_h = 0;
             if(u_h < 1) { kernel_main(u_h, hinv3, hinv3 * hinv, &wk_h, &dwk_h, -1); }
@@ -269,9 +263,9 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
      * GHOST_WRITEBACK_PARTICLE_MIN(SwallowTime) bundle in sink_env1_loop.cc). */
 #ifdef SINK_GRAVCAPTURE_GAS
 #ifdef GRAIN_FLUID
-    if(neighbor_particle.Mass > 0 && (neighbor_particle.Type == 0 || ((1<<neighbor_particle.Type) & GRAIN_PTYPES)))
+    if(available_for_accretion && neighbor_particle.Mass > 0 && (neighbor_particle.Type == 0 || ((1<<neighbor_particle.Type) & GRAIN_PTYPES)))
 #else
-    if(neighbor_particle.Mass > 0 && neighbor_particle.Type == 0)
+    if(available_for_accretion && neighbor_particle.Mass > 0 && neighbor_particle.Type == 0)
 #endif
     {
         double dr_code = dP.norm();
@@ -368,8 +362,8 @@ struct SinkEnv1Spec {
         MyDouble Mass;
         MyFloat KernelRadius;
         int Type;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-        MyIDType ID, ID_generation;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        MyIDType ID;
 #endif
         struct Gas {
             MyDouble InternalEnergy;
@@ -522,9 +516,8 @@ struct SinkEnv1Spec {
         entry.Mass = pj.Mass;
         entry.KernelRadius = pj.KernelRadius;
         entry.Type = pj.Type;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         entry.ID = pj.ID;
-        entry.ID_generation = pj.ID_generation;
 #endif
         entry.has_gas = ctx.CellP && pj.Type == 0;
         if(entry.has_gas) {
@@ -613,9 +606,9 @@ struct SinkEnv1Spec {
 
         ACCUM_ADD(Sink_SurroudingGasInternalEnergy)
         ACCUM_ADD(Mgas_in_Kernel)
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-        ACCUM_ADD(Mgas_available_for_riaf_inflow)
-        ACCUM_ADD(Density_available_for_riaf_inflow)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        ACCUM_ADD(Mgas_available_for_inflow)
+        ACCUM_ADD(Density_available_for_inflow)
 #endif
         ACCUM_ADD(Mstar_in_Kernel)
         ACCUM_ADD(Malt_in_Kernel)

@@ -2351,6 +2351,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_accr = DMIN(dt_accr, target_mass_for_wind_spawning(p) / pp[p].Sink_Mdot);
 #endif
         } // if(pp[p].Sink_Mdot > 0 && pp[p].Sink_Mass > 0)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        const double wind_mdot = sink_bh_wind_mdot(pp[p]);
+        if(wind_mdot > 0.) {
+            // As in STARFORGE, accrue approximately one launch packet per step.
+            const double packet_mass = sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+            if(packet_mass > 0.) {dt_accr = DMIN(dt_accr, DMAX(1.01 * All.MinSizeTimestep, packet_mass / wind_mdot));}
+        }
+#endif
 #if defined(FIRE_BHS)
         double dt_evol = 4.2e5 / UNIT_TIME_IN_YR; // totally arbitrary hard-coding here //
 #ifdef TURB_DRIVING

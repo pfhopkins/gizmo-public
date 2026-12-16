@@ -60,7 +60,7 @@ SinkEnv1Spec::populate_call_scalars(const neighbor_loop_args& /*args*/)
     scalars.common           = nlr_common_scalars_from_all();
     scalars.sink_radius_grav = SinkParticle_GravityKernelRadius;
     scalars.owner_task       = ThisTask;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     scalars.spawned_wind_cell_id = nlr_host_all_ptr()->SpawnedWindCellID;
 #endif
     return scalars;
