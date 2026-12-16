@@ -339,6 +339,9 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
         if(ok) {
             double M = (double)t.N_got * mu;
             P[t.i].Mass = M;
+#ifdef GALSF_RESOLVEDISM_WINDS
+            SingleStars.M_birth[single_star_slot(P[t.i].StarIdx)] = M * UNIT_MASS_IN_SOLAR;
+#endif
             for(int k = 0; k < 3; k++) {P[t.i].Vel[k] = (double)t.p[k] * ssc_pow2_at_least(t.N_drawn * mu) * ldexp(1.0, -60) / M;}
 #ifdef METALS
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[t.i].Metallicity[k] = (double)t.Z[k] * ssc_pow2_at_least(t.N_drawn * mu) * ldexp(1.0, -100) / M;}

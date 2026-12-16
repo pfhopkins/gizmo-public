@@ -53,7 +53,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite or negative */
 static void stella_stars_check(void)
 {
-    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
+    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, BAD_BIRTH_MASS, NCOUNT};
     long long n[NCOUNT] = {0}; n[NO_DRAWN] = stella_no_drawn_mass; n[BAD_DRAWN] = stella_bad_drawn_mass;
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4) {continue;}
@@ -68,6 +68,10 @@ static void stella_stars_check(void)
         }
         if(!isfinite(Zb)) {n[BAD_Z]++;} else if(Zb < 0 || (Zb == 0 && RestartFlag == 0)) {n[LOW_Z]++;} /* a snapshot may hold a star born in metal-free gas */
         if(!isfinite(P[i].Mass) || P[i].Mass <= 0) {n[BAD_MASS]++;} /* a massless star would be taken for one still collecting its gas */
+#ifdef GALSF_RESOLVEDISM_WINDS
+        const double Mb = SingleStars.M_birth[single_star_slot(P[i].StarIdx)]; /* 0 = not in the file */
+        if(Mb != 0 && !(isfinite(Mb) && Mb >= (1 - 1.e-6) * P[i].Mass * UNIT_MASS_IN_SOLAR)) {n[BAD_BIRTH_MASS]++;} /* 1e-6: the file may hold single precision */
+#endif
     }
     MPI_Allreduce(MPI_IN_PLACE, n, NCOUNT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {
@@ -80,6 +84,7 @@ static void stella_stars_check(void)
         if(n[LOW_Z]) {printf("Single stars: %lld have a SingleStarBirthMetallicity %s\n", n[LOW_Z], RestartFlag == 0 ? "of zero or below" : "below zero");}
         if(n[BAD_MASS]) {printf("Single stars: %lld have a mass of zero or below, or not finite\n", n[BAD_MASS]);}
         if(n[BAD_DRAWN]) {printf("Single stars: %lld Type 4 particles have a SingleStarDrawnMass that is not finite or negative\n", n[BAD_DRAWN]);}
+        if(n[BAD_BIRTH_MASS]) {printf("Single stars: %lld have a SingleStarBirthMass below their mass, or not finite\n", n[BAD_BIRTH_MASS]);}
         fflush(stdout);
     }
     if(n[BAD_AGE]) {endrun(91603);}
@@ -89,6 +94,7 @@ static void stella_stars_check(void)
     if(n[LOW_A]) {endrun(91608);}
     if(n[BAD_MASS]) {endrun(91609);}
     if(n[BAD_DRAWN]) {endrun(91611);}
+    if(n[BAD_BIRTH_MASS]) {endrun(91612);}
 }
 #endif
 
@@ -668,6 +674,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive; 3 (past death at the start) holds for the run of a snapshot, a fresh start decides it again */
             for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2 || (v == 3 && RestartFlag != 0)) ? (uint8_t) v : 0;}}
             break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE: /* both fill an existing record; absent = 0: single_star_wind_state_at_start */
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {((blocknr == IO_SINGLE_STAR_BIRTH_MASS) ? SingleStars.M_birth : SingleStars.last_wind_log_age)[single_star_slot(P[offset + n].StarIdx)] = (blocknr == IO_SINGLE_STAR_BIRTH_MASS || isfinite(v)) ? v : 0;}}
+            break;
+#endif
 #endif
 #endif
 #endif
@@ -1755,6 +1767,9 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
 #ifdef GALSF_FB_MECHANICAL
                    && blocknr != IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+                   && blocknr != IO_SINGLE_STAR_LAST_WIND_LOG_AGE && blocknr != IO_SINGLE_STAR_BIRTH_MASS
+#endif
 #endif
 #endif
                    && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
@@ -1773,6 +1788,9 @@ int read_file(char *fname, int readTask, int lastTask)
                || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
 #ifdef GALSF_FB_MECHANICAL
                || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+               || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
 #endif
 #endif
                )) {continue;}

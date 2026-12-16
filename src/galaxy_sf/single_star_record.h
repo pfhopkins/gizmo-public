@@ -25,11 +25,19 @@ enum single_star_event_state {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_A
 #else
 #define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
 #endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+#define GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X) \
+    X(double, last_wind_log_age, "table age (log10 yr) up to which the winds have left; 0 = none yet") \
+    X(double, M_birth, "mass the star was born with, after its gas collection [Msun]: the winds returned so far are M_birth less its mass")
+#else
+#define GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X)
+#endif
 #define GALSF_RESOLVEDISM_RECORD_FIELDS(X) \
     X(double, M_drawn, "drawn IMF mass [Msun]: the evolution mass for the tables") \
     X(double, Z_birth, "total metallicity at birth (mass fraction)") \
     GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X) \
-    GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X)
 
 /* one record, as it travels between ranks */
 struct single_star_record {
