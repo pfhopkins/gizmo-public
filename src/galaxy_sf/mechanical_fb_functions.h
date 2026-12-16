@@ -258,7 +258,7 @@ static int mechanical_fb_star_active_check(int i, int fb_loop_iteration,
     if(P_arr[i].Type == 5 && !P_arr[i].do_gas_search_this_timestep) return 0;
 #endif
     if(P_arr[i].SNe_ThisTimeStep > 0) { if(fb_loop_iteration < 0 || fb_loop_iteration == 0) return 1; }
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     if(P_arr[i].MassReturn_ThisTimeStep > 0) { if(fb_loop_iteration < 0 || fb_loop_iteration == 1) return 1; }
 #ifdef GALSF_FB_FIRE_RPROCESS
     if(P_arr[i].RProcessEvent_ThisTimeStep > 0) { if(fb_loop_iteration < 0 || fb_loop_iteration == 2) return 1; }
@@ -272,6 +272,20 @@ static int mechanical_fb_star_active_check(int i, int fb_loop_iteration,
 #endif
     return 0;
 }
+
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+/* share w of a cell along its direction from the star less the weighted mean direction: these vectors sum to zero over the kernel */
+KOKKOS_INLINE_FUNCTION
+static double mechfb_balanced_vector(const struct MechFBLocalIn& local, double wk_norm, double w, const Vec3<double>& dp, double r, double *pvec)
+{
+    double p2 = 0;
+    for(int k = 0; k < 3; k++) {
+        pvec[k] = w * (-dp[k] / r + wk_norm * ((double)local.Area_weighted_sum[2 * k + 1] + (double)local.Area_weighted_sum[2 * k + 2]));
+        p2 += pvec[k] * pvec[k];
+    }
+    return sqrt(p2);
+}
+#endif
 
 /* MechFBCallScalars is defined above (after the #ifdef GALSF_FB_MECHANICAL gate).
  * Helpers below are self-contained: include this header directly. */
@@ -327,6 +341,9 @@ static void mechanical_fb_per_source_setup(
         m.momentum_to_couple_term_units = p_coupled;
         m.U_thermal_residual_tocouple = Energy_injected_codeunits - egy_RHS;
     }
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+    if(loop_iteration >= 0) {m.momentum_to_couple_term_units = (double)local.Msne * (double)local.SNe_v_ejecta;} /* all the ejecta's momentum, whatever the gas does; the cell closes the energy below */
+#endif
 #ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
     if(m.feedback_type_is_SNe) {m.momentum_to_couple_term_units = 0;} /* no radial ejecta momentum; the cell's closure below gives the whole energy as heat */
 #endif
@@ -463,6 +480,9 @@ static void mechanical_fb_pair_kernel(
             pnorm += pvec[k] * pvec[k];
         }
         pnorm = sqrt(pnorm);
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+        pnorm = mechfb_balanced_vector(local, m.wk_norm, wk * m.wk_norm, dp, r, pvec);
+#endif
         for(int k = 0; k < 3; k++)
         {
             double v_ba = (Vel_j[k] - (double)local.Vel[k]) / scalars.common.cf_atime;
@@ -510,8 +530,16 @@ static void mechanical_fb_pair_kernel(
         pnorm += pvec[k] * pvec[k];
     }
     pnorm = sqrt(pnorm);
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+    pnorm = mechfb_balanced_vector(local, m.wk_norm, wk_local_norm, dp, r, pvec);
+#endif
     pnorm *= m.pnorm_sum;
     for(int k = 0; k < 3; k++) pvec[k] *= m.pnorm_sum;
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+    if((double)local.Area_weighted_sum[10] < 1.0e-6) { /* all gas along one ray, no balance exists: plain shares and no kick; the cell's closure below makes the energy heat */
+        pnorm = wk_local_norm; for(int k = 0; k < 3; k++) {pvec[k] = 0;}
+    }
+#endif
 #ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
     if(m.feedback_type_is_SNe) {pnorm = wk_local_norm;} /* heat needs no balance: the plain share */
 #endif
@@ -599,8 +627,8 @@ static void mechanical_fb_pair_kernel(
         }
         double d_Egy_internal = pnorm * m.U_thermal_residual_tocouple;
         if(m.retain_thermal_flag == 0) d_Egy_internal = 0;
-#ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
-        if(m.feedback_type_is_SNe && m.retain_thermal_flag) { /* the cell closes its share in the star's frame: its share of the ejecta energy less the kinetic energy it gained */
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+        if(m.retain_thermal_flag) { /* the cell closes its share in the star's frame: its share of the ejecta energy less the kinetic energy it gained */
             double dKE_star_frame = 0;
             for(int k = 0; k < 3; k++) {
                 double v0 = (Vel_j_0[k] - (double)local.Vel[k]) / scalars.common.cf_atime, vf = (Vel_j[k] - (double)local.Vel[k]) / scalars.common.cf_atime;

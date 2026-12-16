@@ -605,7 +605,7 @@ void run(void)
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
-        single_star_feedback_finish(); /* supernovae done or still pending, the step's death rows */
+        single_star_feedback_finish(); /* deaths done or still pending, the step's rows */
 #endif
 #endif
 

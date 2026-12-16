@@ -81,7 +81,7 @@ int density_isactive(int n)
     {
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
         if(P[n].SNe_ThisTimeStep>0) return 1;
-#if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
         if(P[n].MassReturn_ThisTimeStep>0) return 1;
 #ifdef GALSF_FB_FIRE_RPROCESS
         if(P[n].RProcessEvent_ThisTimeStep>0) return 1;
@@ -228,7 +228,7 @@ std::vector<int> density_build_active_list(void)
                         if (is_galsf_stellar_candidate_type(kp[n].Type, k_comoving) && (kp[n].Mass > 0)) {
   #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
                             if (kp[n].SNe_ThisTimeStep > 0) { act = 1; break; }
-    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
                             if (kp[n].MassReturn_ThisTimeStep > 0) { act = 1; break; }
       #ifdef GALSF_FB_FIRE_RPROCESS
                             if (kp[n].RProcessEvent_ThisTimeStep > 0) { act = 1; break; }

@@ -41,7 +41,7 @@ static struct MechFBTouchedList mechfb_get_persistent_home_touched(void);
  * ========================================================================== */
 int mechfb_compute_num_modes(void) {
     int num_modes = 3;
-#if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     num_modes = 4;
 #if defined(GALSF_FB_FIRE_RPROCESS)
     num_modes = 5;
@@ -109,7 +109,7 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
                  * coupling pass will use: SNe if any this step, else stellar mass loss. A star with both shares
                  * these weights between them; separate ones would cost a neighbour pass per channel. */
                 int channel = 0;
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
                 channel = (P[i].SNe_ThisTimeStep > 0) ? 0 : ((P[i].MassReturn_ThisTimeStep > 0) ? 1 : -1);
 #endif
                 if (channel >= 0) {

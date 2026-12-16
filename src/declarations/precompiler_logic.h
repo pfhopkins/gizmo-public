@@ -2394,13 +2394,14 @@
 #if defined(COSMIC_RAY_SUBGRID_LEBRON) && defined(GALSF_FB_MECHANICAL)
 #error "GALSF_RESOLVEDISM: cosmic rays from single-star supernovae are not implemented yet (COSMIC_RAY_SUBGRID_LEBRON takes the supernova rate of a population for every Type-4 particle)"
 #endif
-/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc); AGB deaths have no ejecta yet */
+/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc) */
 #if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #error "GALSF_RESOLVEDISM: GALSF_FB_MECHANICAL for single stars needs GALSF_RESOLVEDISM_STELLAR_TABLES"
 #endif
 #ifdef GALSF_FB_MECHANICAL
 #define GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY /* single stars: supernovae give their whole energy as heat, no radial momentum */
 #define GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS /* single stars: shares over the star's own kernel, weights mass x kernel */
+#define GALSF_RESOLVEDISM_MASS_RETURN_EVENTS /* single stars: mass return (mode 1 of the mechanical feedback loop) with its momentum */
 #endif
 #if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_FB_MECHANICAL)
 #error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES is an option of the single-star supernovae (GALSF_FB_MECHANICAL)"
