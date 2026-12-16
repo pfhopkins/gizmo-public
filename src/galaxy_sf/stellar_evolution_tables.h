@@ -44,7 +44,7 @@ struct StellarEvolutionTables {
     double t_PMS[STBL_NZ * STBL_NM];   /* pre-main-sequence duration (feedback delay) [yr] */
     /* [NZ * NM * NAGE], node-shared.  Pointers into each rank's own mapping of the node segment: all of them from
        v_wind on, since the plain data above is broadcast from rank 0 as one block that ends at v_wind */
-    float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2;
+    float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0, *log_Q_ion_He0, *log_Q_He1;
     /* [NZ * NM * NAGE * NELEM], node-shared */
     float *surface_abundances, *elem_ej_wind_cumulative; /* mass fraction; cumulative wind ejecta [Msun] */
     /* [NZ * NM * NELEM]: absolute SN, AGB and total wind ejecta [Msun] with the table's birth composition */
@@ -79,15 +79,22 @@ KOKKOS_INLINE_FUNCTION void stbl_idx_ZM(const StellarTablesView &T, double logM,
     stbl_idx_bsearch(T.log_M, STBL_NM, logM, im, fm);
 }
 
+/* a grid point found once: cell indices and fractions, read by every column looked up there */
+struct StblCell {int iz, im, ia; double fz, fm, fa;};
+
 /* bilinear on a [NZ x NM] array */
-KOKKOS_INLINE_FUNCTION double stbl_interp2d(const StellarTablesView &T, const double *arr, double logM, double logZ)
+KOKKOS_INLINE_FUNCTION double stbl_interp2d_at(const double *arr, const StblCell &c)
 {
-    int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
+    const int iz = c.iz, im = c.im; const double fz = c.fz, fm = c.fm;
     double v00 = arr[STBL_IDX2(iz,   im  )];
     double v01 = arr[STBL_IDX2(iz,   im+1)];
     double v10 = arr[STBL_IDX2(iz+1, im  )];
     double v11 = arr[STBL_IDX2(iz+1, im+1)];
     return (1-fz)*(1-fm)*v00 + (1-fz)*fm*v01 + fz*(1-fm)*v10 + fz*fm*v11;
+}
+KOKKOS_INLINE_FUNCTION double stbl_interp2d(const StellarTablesView &T, const double *arr, double logM, double logZ)
+{
+    StblCell c; stbl_idx_ZM(T, logM, logZ, &c.iz, &c.fz, &c.im, &c.fm); return stbl_interp2d_at(arr, c);
 }
 
 /* Boundary-aware bilinear: if the four corners of the (logM, logZ) cell share the same remnant_type, standard bilinear;
@@ -114,11 +121,9 @@ KOKKOS_INLINE_FUNCTION double stbl_interp2d_rt_aware(const StellarTablesView &T,
 
 /* trilinear on a [NZ x NM x NAGE] float array; corners flagged dead (-99 in the log tables) are left out and the rest
    renormalised; all dead gives -99; a NaN input or table value gives NaN (never taken as dead) */
-KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age)
+KOKKOS_INLINE_FUNCTION double stbl_interp3d_at(const float *arr, const StblCell &c)
 {
-    int iz, im, ia; double fz, fm, fa;
-    stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
-    stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age, &ia, &fa); /* the age grid is non-uniform */
+    const int iz = c.iz, im = c.im, ia = c.ia; const double fz = c.fz, fm = c.fm, fa = c.fa;
     const double v[8] = {
         arr[STBL_IDX3(iz,   im,   ia  )], arr[STBL_IDX3(iz,   im,   ia+1)],
         arr[STBL_IDX3(iz,   im+1, ia  )], arr[STBL_IDX3(iz,   im+1, ia+1)],
@@ -134,6 +139,15 @@ KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const fl
     if(wsum <= 0) return -99.0;   /* every corner dead -> dead star */
     return vsum / wsum;
 }
+KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age)
+{
+    StblCell c; stbl_idx_ZM(T, logM, logZ, &c.iz, &c.fz, &c.im, &c.fm);
+    stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age, &c.ia, &c.fa); /* the age grid is non-uniform */
+    return stbl_interp3d_at(arr, c);
+}
+
+/* 10^x of a log table value; dead (-99) or NaN gives 0 */
+KOKKOS_INLINE_FUNCTION double stbl_unlog(double x) {return (x > -90.0) ? pow(10.0, x) : 0.0;}
 
 /* nearest-corner remnant type */
 KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double logM, double logZ)

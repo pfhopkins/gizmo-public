@@ -60,7 +60,7 @@ struct StellarTablesView stellar_tables_host_view(void)
     v.type_ia_yields = T.type_ia_yields; v.remnant_type = T.remnant_type;
     v.v_wind = T.v_wind; v.log_L_LW = T.log_L_LW; v.log_L_FUV_total = T.log_L_FUV_total; v.log_L_FUV_M1 = T.log_L_FUV_M1; v.log_L_NUV = T.log_L_NUV;
     v.log_L_OPT_NIR = T.log_L_OPT_NIR; v.log_L_bol = T.log_L_bol; v.log_Q_ion = T.log_Q_ion; v.log_L_ion_tot = T.log_L_ion_tot; v.log_L_ion_H0 = T.log_L_ion_H0;
-    v.log_L_ion_He0 = T.log_L_ion_He0; v.log_L_ion_He1 = T.log_L_ion_He1; v.log_L_ion_He2 = T.log_L_ion_He2;
+    v.log_L_ion_He0 = T.log_L_ion_He0; v.log_L_ion_He1 = T.log_L_ion_He1; v.log_L_ion_He2 = T.log_L_ion_He2; v.log_Q_ion_H0 = T.log_Q_ion_H0; v.log_Q_ion_He0 = T.log_Q_ion_He0; v.log_Q_He1 = T.log_Q_He1;
     v.surface_abundances = T.surface_abundances; v.elem_ej_wind_cumulative = T.elem_ej_wind_cumulative;
     return v;
 }
@@ -137,8 +137,8 @@ static void stellar_tables_device_build(void)
     d.elem_ej_SN_mass = stbl_to_device(h.elem_ej_SN_mass, n2d * STBL_NELEM, "stbl_ej_SN"); d.elem_ej_AGB_mass = stbl_to_device(h.elem_ej_AGB_mass, n2d * STBL_NELEM, "stbl_ej_AGB");
     d.elem_ej_wind_total = stbl_to_device(h.elem_ej_wind_total, n2d * STBL_NELEM, "stbl_wind_total");
     d.type_ia_yields = stbl_to_device(h.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM, "stbl_ia_yields");
-    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2};
-    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2};
+    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2, &h.log_Q_ion_H0, &h.log_Q_ion_He0, &h.log_Q_He1};
+    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2, &d.log_Q_ion_H0, &d.log_Q_ion_He0, &d.log_Q_He1};
     for(size_t k = 0; k < sizeof(src3) / sizeof(src3[0]); k++) {*dst3[k] = stbl_to_device(*src3[k], n3d, "stbl_3d");}
     d.surface_abundances = stbl_to_device(h.surface_abundances, n4d, "stbl_surface_abundances");
     d.elem_ej_wind_cumulative = stbl_to_device(h.elem_ej_wind_cumulative, n4d, "stbl_wind_cumulative");
@@ -167,10 +167,10 @@ void stellar_evolution_tables_free(void)
 void stellar_evolution_tables_load(void)
 {
     const size_t n2d = (size_t)STBL_NZ * STBL_NM, n3d = n2d * STBL_NAGE, n4d = n3d * STBL_NELEM;
-    enum {N3 = 13};
-    float **f3[N3] = {&StellarTbl.v_wind, &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_NUV, &StellarTbl.log_L_OPT_NIR, &StellarTbl.log_L_bol, &StellarTbl.log_Q_ion, &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0, &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2
+    enum {N3 = 16};
+    float **f3[N3] = {&StellarTbl.v_wind, &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_NUV, &StellarTbl.log_L_OPT_NIR, &StellarTbl.log_L_bol, &StellarTbl.log_Q_ion, &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0, &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2, &StellarTbl.log_Q_ion_H0, &StellarTbl.log_Q_ion_He0, &StellarTbl.log_Q_He1
     };
-    const char *n3[N3] = {"v_wind", "log_L_LW", "log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol", "log_Q_ion", "log_L_ion_tot", "log_L_ion_H0", "log_L_ion_He0", "log_L_ion_He1", "log_L_ion_He2"
+    const char *n3[N3] = {"v_wind", "log_L_LW", "log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol", "log_Q_ion", "log_L_ion_tot", "log_L_ion_H0", "log_L_ion_He0", "log_L_ion_He1", "log_L_ion_He2", "log_Q_ion_H0", "log_Q_ion_He0", "log_Q_He1"
     };
     const size_t nfloat = N3 * n3d + 2 * n4d;
 

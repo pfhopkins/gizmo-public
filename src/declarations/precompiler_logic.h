@@ -2314,8 +2314,12 @@
 #if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
 #error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
 #endif
-#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
-#error "GALSF_RESOLVEDISM: luminosities of single stars are not implemented yet"
+/* single stars shine with the band luminosities of the stellar tables (radiation/rt_functions.h); bands without a table column are refused */
+#if (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: luminosities of single stars need GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(RT_SOFT_XRAY) || defined(RT_HARD_XRAY)
+#error "GALSF_RESOLVEDISM: the stellar tables have no X-ray band (RT_XRAY)"
 #endif
 #endif
 

@@ -35,6 +35,14 @@ static void *ssr_enlarged(const void *p, size_t elem, int n_old, int n_new)
     return q;
 }
 
+/* the columns kernels read, where they find them (All is mirrored to the device) */
+static void ssr_publish(void)
+{
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    All.SingleStarRecDev.M_drawn = SingleStars.M_drawn; All.SingleStarRecDev.Z_birth = SingleStars.Z_birth;
+#endif
+}
+
 static void ssr_free_arrays(struct single_star_records *t, int *slots)
 {
 #define SSR_FREE(type, name, comment) gizmo_gpu_free_shared(t->name);
@@ -62,7 +70,7 @@ int single_star_record_resize(int capacity)
         single_star_no_memory = 1; endrun(7821); return 0;
     }
     ssr_free_arrays(&SingleStars, single_star_free_slots);
-    SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots;
+    SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots; ssr_publish();
     for(int s = capacity - 1; s >= n_old; s--) {single_star_free_slots[single_star_n_free++] = s;}
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long)(capacity - n_old) * (long long)ssr_slot_bytes());
     return 1;
@@ -72,7 +80,7 @@ void single_star_records_free_all(void)
 {
     ssr_free_arrays(&SingleStars, single_star_free_slots);
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -(long long)SingleStars.capacity * (long long)ssr_slot_bytes());
-    memset(&SingleStars, 0, sizeof(SingleStars)); single_star_free_slots = NULL; single_star_n_free = 0;
+    memset(&SingleStars, 0, sizeof(SingleStars)); single_star_free_slots = NULL; single_star_n_free = 0; ssr_publish();
 }
 
 int single_star_record_reset(int capacity)

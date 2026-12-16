@@ -44,6 +44,9 @@ struct global_data_all_processes
 {
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   struct StellarTablesView StellarTablesDev; /*!< the stellar-evolution tables where kernels of the default execution space read them (galaxy_sf/stellar_evolution_tables.cc); kept across a restart (core/begrun.cc) */
+#ifdef GALSF_RESOLVEDISM
+  struct SingleStarRecordView SingleStarRecDev; /*!< current addresses of the star-record columns; set whenever the records are (re)allocated */
+#endif
   char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
 #endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
