@@ -86,7 +86,14 @@
 
 static double fac_mu, fac_vsic_fix;
 #ifdef MAGNETIC
-static inline int is_spawned_cell(int i) {return (P[i].ID == All.SpawnedWindCellID) || (P[i].ID == All.SpawnedWindCellID + 1);} /* jet/wind or ejecta cell */
+static inline int is_spawned_cell(int i) /* jet/wind or ejecta cell */
+{
+#ifdef SINK_WIND_SPAWN
+    return (P[i].ID == All.SpawnedWindCellID) || (P[i].ID == All.SpawnedWindCellID + 1);
+#else
+    return 0;
+#endif
+}
 #endif
 #ifdef MAGNETIC
 static double fac_magnetic_pressure;
