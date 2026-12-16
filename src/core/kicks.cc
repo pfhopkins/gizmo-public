@@ -24,7 +24,7 @@
  *  to allow boundary conditions other than periodic and open, etc.)
  */
 
-void apply_long_range_kick(integertime tstart, integertime tend);
+void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
 void do_first_halfstep_kick(void)
 {
@@ -40,7 +40,7 @@ void do_first_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 0);
     }
 #endif
     const double t_kick_adapt0 = my_second();
@@ -142,7 +142,7 @@ void do_second_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep + ti_step / 2;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 1);
     }
 #endif
     const double t_kick2_adapt0 = my_second();
@@ -284,11 +284,11 @@ void do_hermite_correction(void) // corrector step
 
 
 #ifdef PMGRID
-void apply_long_range_kick(integertime tstart, integertime tend)
+void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
-    if(gpu_pm_kick_run(NumPart, dt_gravkick)) {return;}
+    if(gpu_pm_kick_run(NumPart, dt_gravkick, mode)) {return;}
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
 #endif
@@ -318,6 +318,15 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             P[i].Vel += dvel;
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
             host_walk_shadow_update_particle(i);
+#endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+            /* On the opening PM half-kick (mode == 0), every gas cell's mesh velocity steps to the PM midpoint;
+               on the closing PM half-kick (mode == 1), inactive gas cells also step their mesh velocity across
+               the PM boundary, whereas active gas cells refresh ParticleVel from the closed P[i].Vel in
+               do_the_kick(..., mode=1) immediately below. */
+            if((P[i].Type == 0) && ((mode == 0) || !TimeBinActive[P[i].TimeBin])) {CellP[i].ParticleVel += dvel;}
+#else
+            (void)mode;
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
             if(P[i].Type == 4) {

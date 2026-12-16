@@ -280,10 +280,13 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             double dMass = 0;
             if(mode != 0)
             {
-                dMass = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtMass;
-                if(dMass * cell[i].dMass < 0) {dMass = 0;}
-                if((fabs(dMass) > fabs(cell[i].dMass))) {dMass = cell[i].dMass;}
-                cell[i].dMass -= dMass;
+                if(regular_closing_kick)
+                {
+                    dMass = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtMass;
+                    if(dMass * cell[i].dMass < 0) {dMass = 0;}
+                    if((fabs(dMass) > fabs(cell[i].dMass))) {dMass = cell[i].dMass;}
+                    cell[i].dMass -= dMass;
+                }
             } else {dMass = cell[i].dMass;}
             if(dMass < -0.99 * cell[i].MassTrue) {dMass = -0.99 * cell[i].MassTrue;}
 
@@ -552,6 +555,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         }
 #endif
         pp[i].Vel += dp * (1.0 / mass_new);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        /* A mesh-generating point that follows the flow drifts with the mid-step velocity (particle_drift_velocity
+           reads ParticleVel for MFV gas cells, as it reads Vel for MFM). The regular closing kick is omitted because
+           density() has just refreshed ParticleVel from VelPred at the end of the step. */
+        if((pp[i].Type == 0) && !regular_closing_kick) {cell[i].ParticleVel += dp * (1.0 / mass_new);}
+#endif
 
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
         double dilation = timestep_dilation_factor(i, pp);
@@ -588,7 +597,27 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 
             if(mode == 1)
             {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                /* density() (+ gradients() in mode 6) just populated ParticleVel = VelPred + dv_mesh_smooth,
+                   where dv_mesh_smooth = 0 for fully Lagrangian motion (mode 7) and holds the kernel-smoothing
+                   / regularization offset in modes 5-6. Anchoring to the post-closing-kick pp[i].Vel before
+                   VelPred is overwritten includes the closing half-kick on ParticleVel and keeps the mesh
+                   velocity at the PM midpoint across sub-steps of a longer PM step (and closed across
+                   PM_Ti_endstep right after apply_long_range_kick(..., mode=1)). */
+                if(regular_closing_kick) {cell[i].ParticleVel = pp[i].Vel + (cell[i].ParticleVel - cell[i].VelPred);}
+#endif
                 cell[i].VelPred = pp[i].Vel;
+#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
+                /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,
+                   whereas VelPred is the instantaneous velocity at All.Ti_Current (which drift_particle_impl
+                   advances by GravPM * dt_pm from now). Shifting VelPred from the PM midpoint to Ti_Current
+                   keeps VelPred consistent across unequal hydro timebins when mode 5/6 averages neighbor VelPred. */
+                if(regular_closing_kick && (All.Ti_Current > All.PM_Ti_begstep) && (All.Ti_Current < All.PM_Ti_endstep)) {
+                    const integertime pm_mid = All.PM_Ti_begstep + (All.PM_Ti_endstep - All.PM_Ti_begstep) / 2;
+                    const double dt_mid_to_now = get_gravkick_factor_impl(pm_mid, All.Ti_Current, -1, tables);
+                    cell[i].VelPred += pp[i].GravPM * dt_mid_to_now;
+                }
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 pp[i].Mass = cell[i].MassTrue; cell[i].Mass = pp[i].Mass;
 #endif
