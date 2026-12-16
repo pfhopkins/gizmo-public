@@ -9,11 +9,11 @@
  *
  * Owns:
  *   - GHOST_WRITEBACK_BUNDLE(hydro_force) manifest (PARTICLE_MAX(wakeup) +
- *     MFV GAS_ADD(dMass))
+ *     MFV GAS_ADD(dMass) + METALS_EXACT_PAIRWISE_EXCHANGE GAS_ADD_ARRAY(Dyield))
  *   - DeviceContext extension lifecycle (UVM int[TIMEBINS] for
  *     TimeBinActive, UVM int for need_wakeup)
  *   - Ghost lifecycle (ghost_writeback_begin pre-zeros ghost-region
- *     wakeup + MFV dMass before bundle snapshot; ghost_writeback_end
+ *     wakeup + MFV dMass (+ METALS_EXACT_PAIRWISE_EXCHANGE Dyield) before bundle snapshot; ghost_writeback_end
  *     calls bundle's reverse-comm; ghost_write_detector_begin/end forward
  *     to the mesh helpers)
  *   - apply_active_writeback (the body from the retired out2particle_hydra
@@ -83,6 +83,9 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dMass)
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    GHOST_WRITEBACK_GAS_ADD_ARRAY(Dyield, NUM_METAL_SPECIES)
 #endif
 GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 
@@ -254,7 +257,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))
         {
             struct particle_data *kp = P;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
             struct gas_cell_data *kc = CellP;
 #endif
             const int nl = num_local;
@@ -264,6 +267,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                     const int j = nl + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     kc[j].dMass = 0;
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+                    for(int k = 0; k < NUM_METAL_SPECIES; k++) {kc[j].Dyield[k] = 0;}
 #endif
                     kp[j].wakeup = 0;
                 });
@@ -285,6 +291,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[j].dMass = 0;
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+                for(int k = 0; k < NUM_METAL_SPECIES; k++) {CellP[j].Dyield[k] = 0;}
+#endif
                 P[j].wakeup = 0;
             }
         }
@@ -297,8 +306,8 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    /* MFV bundle also carries CellP[j].dMass, which can be non-zero without any wakeup. */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    /* the bundle also carries CellP[j].dMass (MFV) or Dyield, which can be non-zero without any wakeup. */
     const int skip_local_scan = 0;
 #else
     const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
@@ -1049,7 +1058,7 @@ int hydro_force_final_gpu(void)
         }
 #endif
 
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+#if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* exact exchange: applied once per touched cell after the loop, as on the host */
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kp[i].Metallicity[k] = DMAX(kp[i].Metallicity[k] + kc[i].Dyield[k] / kp[i].Mass, 0.01 * kp[i].Metallicity[k]); }
 #endif
 
@@ -1416,6 +1425,9 @@ struct pre_hydro_force_ghost_payload {
 #ifdef TURB_DIFFUSION
     MyFloat TD_DiffCoeff;
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int     MetalExchangeNumPairs;
+#endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     MyFloat Kappa_Conduction;
 #endif
@@ -1513,6 +1525,9 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
 #ifdef TURB_DIFFUSION
         p.TD_DiffCoeff = C_d[index].TD_DiffCoeff;
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        p.MetalExchangeNumPairs = C_d[index].MetalExchangeNumPairs;
+#endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
         p.Kappa_Conduction = C_d[index].Kappa_Conduction;
 #endif
@@ -1608,6 +1623,9 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
 #endif
 #ifdef TURB_DIFFUSION
     C_d[index].TD_DiffCoeff = p.TD_DiffCoeff;
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    C_d[index].MetalExchangeNumPairs = p.MetalExchangeNumPairs;
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     C_d[index].Kappa_Conduction = p.Kappa_Conduction;
@@ -1764,7 +1782,11 @@ void hydro_force(void)
             pre_hydro_force_ghost_pack_device,
             pre_hydro_force_ghost_unpack_device
         };
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec); /* the pair count of an inactive neighbour changed in the gradient pass too */
+#else
         gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("pre_hydro_force", &pre_hydro_rec);
+#endif
     }
 #else
     gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");

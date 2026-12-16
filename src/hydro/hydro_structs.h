@@ -142,6 +142,9 @@ struct hydro_data_in
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Metallicity[NUM_METAL_SPECIES];
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs;
+#endif
 
 #ifdef CHIMES_TURB_DIFF_IONS
     MyDouble ChimesNIons[CHIMES_TOTSIZE];

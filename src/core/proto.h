@@ -1682,6 +1682,11 @@ long long gravity_unshippable_import_count(void);
 int gravity_incomplete_import_example(char *buf, int buflen);
 void gravity_clear_incomplete_import(void);
 void hydro_force(void);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
+int metal_exchange_take_touched(const int **list);
+void metal_exchange_release_touched(void);
+#endif
 void init(void);
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);

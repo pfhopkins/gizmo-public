@@ -1783,6 +1783,18 @@
 #endif
 #endif
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+#if !defined(METALS) || !defined(TURB_DIFF_METALS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE needs METALS with TURB_DIFF_METALS"
+#endif
+#if !defined(HYDRO_MESHLESS_FINITE_MASS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is validated with HYDRO_MESHLESS_FINITE_MASS only (with HYDRO_MESHLESS_FINITE_VOLUME metal is not yet conserved across cell merges)"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL) || defined(TRANSPORT_SUBCYCLE) || defined(CHIMES_TURB_DIFF_IONS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is not implemented yet with GALSF_ISMDUSTCHEM_MODEL, TRANSPORT_SUBCYCLE or CHIMES_TURB_DIFF_IONS"
+#endif
+#endif
+
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED)
 #define OUTPUT_DUST_TO_GAS_RATIO // helpful if these special modules are on to see this output and save it for use in analysis
 /* All three modules above are written against the Metallicity[] passive-scalar

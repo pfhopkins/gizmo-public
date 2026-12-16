@@ -774,6 +774,9 @@ void init(void)
 #endif
 
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        CellP[i].MetalExchangeNumPairs = 0;
+#endif
 #ifdef TURB_DIFFUSION
         CellP[i].TD_DiffCoeff = 0;
 

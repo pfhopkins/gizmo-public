@@ -5089,6 +5089,9 @@ void gizmo_kokkos_finalize(void)
     cbe_collisions_gpu_buffers_release();
     extern void rt_chem_gpu_buffers_release(void);
     rt_chem_gpu_buffers_release();
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    metal_exchange_release_touched();
+#endif
 #ifdef GALSF_FB_MECHANICAL
     mechfb_release_touched_tracker();
 #endif

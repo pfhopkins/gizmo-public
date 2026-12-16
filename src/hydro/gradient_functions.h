@@ -190,6 +190,9 @@ struct GasGraddata_out_
     struct Quantities_for_Gradients Maxima;
     struct Quantities_for_Gradients Minima;
     MyFloat MaxDistance;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs; /* pairs of this cell visited (the hydro pass visits the same pairs) */
+#endif
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
     MyDouble SolidVelocityDifferences[3][3]; /* a solid's sums over its solid neighbours: the velocity-gradient numerator, */
     MyDouble SolidSeparationMoments[3][3];   /* the separation moment matrix of the same least-squares fit, */
@@ -511,6 +514,9 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
                                   struct particle_data *P, struct gas_cell_data *CellP)
 {
     double r2, h_j;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    if(P[j].KernelRadius <= 0) {out->MetalExchangeNumPairs += 1;} /* no gradient pair, but the hydro pass moves mass and metals with such a neighbour */
+#endif
     if(!gradient_pair_separation(local->Pos, kernel, j, P, CellP, &r2, &h_j)) return;
 
 #ifdef TURB_DIFF_DYNAMIC
@@ -537,6 +543,9 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    out->MetalExchangeNumPairs += 1; /* GradientsSpec::pair_kernel adds the same pair to the neighbour's count */
+#endif
 
 #if (NUMDIMS == 3)
     double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */

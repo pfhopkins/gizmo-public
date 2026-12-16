@@ -325,7 +325,7 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
 
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)) /* update the metal masses from exchange */
+#if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* update the metal masses from exchange */
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] = DMAX(P[i].Metallicity[k] + CellP[i].Dyield[k] / P[i].Mass , 0.01*P[i].Metallicity[k]);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL) /* update the dust masses from exchange: offsets within Dyield match Metallicity layout */
             {int dc0 = ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY; /* base offset for dustchem in Metallicity/Dyield */
@@ -452,6 +452,38 @@ void hydro_final_operations_and_cleanup(void)
         } // closes P[i].Type==0 check and so closes loop over particles i
     } // for (loop over active particles) //
     } // if (!hydro_force_final_gpu())
+
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
+    static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
+    long long n_fl = 0; double m_fl = 0;
+    const int *touched = NULL; const int n_touched = metal_exchange_take_touched(&touched), n_loop = (n_touched >= 0) ? n_touched : N_gas;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_fl,m_fl)
+#endif
+    for(int n = 0; n < n_loop; n++)
+    {
+        const int i = (n_touched >= 0) ? touched[n] : n;
+        if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+        CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
+        const double m_metal_ref = P[i].Mass;
+        if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
+        int floored = 0;
+        for(int k=0;k<NUM_METAL_SPECIES;k++) {
+            if(CellP[i].Dyield[k] == 0) {continue;}
+            double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* not expected: the debit bound keeps every cell within its holding */
+            P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
+        }
+        n_fl += floored;
+    }
+    n_floored += n_fl; mass_floored += m_fl;
+    if(PRINT_STATUS_THIS_STEP) /* same on every task */
+    {
+        double loc[2] = {(double)n_floored, mass_floored}, glob[2] = {0, 0};
+        MPI_Reduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); n_floored = 0; mass_floored = 0;
+        if(ThisTask == 0 && glob[0] > 0) {printf("METALS_EXACT_PAIRWISE_EXCHANGE: floored %.0f cells at zero since the last report, metal mass added %g (code), Time %.10g\n", glob[0], glob[1], All.Time);}
+    }
+#endif
 
     
 #ifdef TURB_DRIVING
