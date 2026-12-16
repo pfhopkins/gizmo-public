@@ -664,6 +664,11 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_SINGLE_STAR_BIRTH_DENSITY: /* fills an existing record */
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive; 3 (past death at the start) holds for the run of a snapshot, a fresh start decides it again */
+            for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2 || (v == 3 && RestartFlag != 0)) ? (uint8_t) v : 0;}}
+            break;
+#endif
 #endif
 #endif
         case IO_AGE:		/* Age of stars */
@@ -1748,6 +1753,9 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_SINGLE_STAR_DRAWN_MASS && blocknr != IO_SINGLE_STAR_BIRTH_Z /* initial conditions may carry single stars */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                    && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+                   && blocknr != IO_SINGLE_STAR_EVENT_BITS
+#endif
 #endif
                    && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
 #endif
@@ -1763,6 +1771,9 @@ int read_file(char *fname, int readTask, int lastTask)
             if(All.ICFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+               || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#endif
 #endif
                )) {continue;}
 #endif

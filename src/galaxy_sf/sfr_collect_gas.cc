@@ -353,7 +353,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
             host_walk_shadow_update_particle(t.i); /* mass and position */
             kept.push_back(t.i); M_collected_here += M;
         } else {
-            P[t.i].Mass = 0; /* removed with the next rearrangement */
+            P[t.i].Mass = 0; host_walk_shadow_update_particle(t.i); /* removed with the next rearrangement */
             single_star_record_free(P[t.i].StarIdx); P[t.i].StarIdx = 0;
         }
         if(!any_bad[0]) {

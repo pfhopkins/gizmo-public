@@ -792,6 +792,9 @@ enum iofields
   IO_SINGLE_STAR_BIRTH_Z,         /* single stars: total metallicity at birth */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
+#ifdef GALSF_FB_MECHANICAL
+  IO_SINGLE_STAR_EVENT_BITS,      /* single stars: 0 alive, 1 supernova done, 2 white dwarf, 3 past death in the initial conditions */
+#endif
 #endif
 #endif
   IO_SPAWNED_EJECTA_ORIGIN,

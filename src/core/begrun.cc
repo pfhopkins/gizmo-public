@@ -499,6 +499,9 @@ void begrun(void)
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
         All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+        All.MaxStellarTimestep = all.MaxStellarTimestep;
+#endif
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION
         All.FacSfThreshMJ = all.FacSfThreshMJ;
         All.SFCooldownFreeFallFraction = all.SFCooldownFreeFallFraction;
@@ -776,6 +779,9 @@ void begrun(void)
 
 
   if(All.ComovingIntegrationOn) {init_drift_table();}
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+  single_star_feedback_start(); /* stars past their death in the initial conditions; main() polls for its stop */
+#endif
 
   if(RestartFlag == 2)
     { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
@@ -1271,6 +1277,9 @@ void open_outputfiles(void)
         fprintf(FdSNeFBLogFile,"%s   (6) Mean timestep of active particles [code units] \n",prefix_char);
         fprintf(FdSNeFBLogFile,"%s   (7) Mean event rates of active particles [code units] \n",prefix_char);
     }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+    single_star_events_open();
+#endif
 #endif
 
 #if defined(RT_CHEM_PHOTOION) && defined(OUTPUT_ADDITIONAL_RUNINFO)
@@ -2340,6 +2349,11 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
         strcpy(tag[nt], "PhotoionMaxTimestep");
         addr[nt] = &All.PhotoionMaxTimestep;
+        id[nt++] = REAL;
+#endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+        strcpy(tag[nt], "MaxStellarTimestep");
+        addr[nt] = &All.MaxStellarTimestep;
         id[nt++] = REAL;
 #endif
 
@@ -3613,6 +3627,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MIN; printf("Tag %s not set in parameter file: defaulting to the hydrogen-burning limit (%g Msun)\n",tag[i],SINGLE_STAR_IMF_MASS_MIN); continue;}
                 if(strcmp("IMFSampleMaxMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MAX_DEFAULT; printf("Tag %s not set in parameter file: defaulting to %g Msun\n",tag[i],SINGLE_STAR_IMF_MASS_MAX_DEFAULT); continue;}
 #endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+                if(strcmp("MaxStellarTimestep",tag[i])==0) {*((double *)addr[i])=50000.; printf("Tag %s not set in parameter file: defaulting to 50 kyr\n",tag[i]); continue;}
+#endif
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
                 if(strcmp("SfEffPerFreeFall",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to scaling-default of unity (=%g) \n",tag[i],alternate_tag[i],All.MaxSfrTimescale); continue;}
                 if(strcmp("SinkAccretionFactor",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to Hopkins and Quataert best-estimate (=%g) \n",tag[i],alternate_tag[i],All.SinkAccretionFactor); continue;}
@@ -3981,6 +3998,9 @@ void read_parameter_file(char *fname)
         if(ThisTask==0) {printf("TreeUpdateHostBelowActive must be >= 0 (0 = no count-based host routing, positive = rank-local force-update count below which the host tree update is used)\n");} endrun(1);
     }
     gizmo_gpu_offload_report();
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+    if(!(isfinite(All.MaxStellarTimestep) && All.MaxStellarTimestep >= 0)) {if(ThisTask==0) {printf("MaxStellarTimestep must be finite and >=0 [yr] (0 = no limit)\n");} endrun(1);}
+#endif
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION
     if(!(isfinite(All.FacSfThreshMJ) && All.FacSfThreshMJ > 0)) {if(ThisTask==0) {printf("FacSfThreshMJ must be finite and >0\n");} endrun(1);}
     if(!(isfinite(All.SFCooldownFreeFallFraction) && All.SFCooldownFreeFallFraction >= 0)) {if(ThisTask==0) {printf("SFCooldownFreeFallFraction must be finite and >=0 (0 = no cool-down)\n");} endrun(1);}

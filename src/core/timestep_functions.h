@@ -2321,6 +2321,24 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
     }
 #endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+    if(pp[p].StarIdx > 0 && All.MaxStellarTimestep > 0) { /* living single stars: a cap in physical time, not a step to the death */
+        double dt_star = All.MaxStellarTimestep / UNIT_TIME_IN_YR;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        dt_star *= timestep_dilation_factor(p, pp);
+#endif
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+        if(dt > dt_star) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            pp[p].TimestepDilationFactor = old_dilation;
+#endif
+            return -1;
+        }
+#else
+        if(dt > dt_star && single_star_is_alive(p)) {dt = dt_star;}
+#endif
+    }
+#endif
 
 
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)

@@ -130,7 +130,11 @@ void determine_where_SNe_occur(void)
      * are five fewer places for rank skew to be absorbed. */
     const double loc_fb_diag[6] = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible};
     double glob_fb_diag[6] = {0,0,0,0,0,0};
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+    single_star_deaths_reduce(loc_fb_diag, glob_fb_diag); /* the same sums, with the death rows of single stars */
+#else
     MPI_Reduce(loc_fb_diag, glob_fb_diag, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#endif
     mpi_dtmean = glob_fb_diag[0]; mpi_rmean = glob_fb_diag[1]; mpi_ptotal = glob_fb_diag[2];
     mpi_nhosttotal = glob_fb_diag[3]; mpi_ntotal = glob_fb_diag[4]; mpi_npossible = glob_fb_diag[5];
 
@@ -464,6 +468,9 @@ void mechanical_fb_calc_toplevel(void)
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
         int dummy_active = 0;
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_prepare(num_active > 0 ? nl_active_vec.data() : &dummy_active, num_active);
+#endif
         mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
                               num_active, LocalGasMechFBInfoTemp, N_gas,
                               active_modes, num_active_modes);

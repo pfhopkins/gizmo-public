@@ -42,6 +42,9 @@ struct StellarEvolutionTables {
     double lifetime_yr[STBL_NZ * STBL_NM], remnant_mass[STBL_NZ * STBL_NM];
     int    remnant_type[STBL_NZ * STBL_NM];
     double t_PMS[STBL_NZ * STBL_NM];   /* pre-main-sequence duration (feedback delay) [yr] */
+#ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
+    double sn_energy_erg[7];           /* by remnant type, the file's attributes */
+#endif
     /* [NZ * NM * NAGE], node-shared.  Pointers into each rank's own mapping of the node segment: all of them from
        v_wind on, since the plain data above is broadcast from rank 0 as one block that ends at v_wind */
     float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0, *log_Q_ion_He0, *log_Q_He1;

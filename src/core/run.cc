@@ -604,6 +604,9 @@ void run(void)
             mechanical_fb_calc_toplevel();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_finish(); /* supernovae done or still pending, the step's death rows */
+#endif
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */

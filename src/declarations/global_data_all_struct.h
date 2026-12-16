@@ -484,6 +484,9 @@ struct global_data_all_processes
   double OverDensThresh;
   double PhysDensThresh;
   double MaxSfrTimescale;
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+  double MaxStellarTimestep;         /*!< largest timestep of a living single star [yr], 0 = no limit */
+#endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
   double IMFSampleMinMass;           /*!< lower end of the sampled IMF [Msun] (0.08 = full IMF) */
   double IMFSampleMaxMass;           /*!< upper end of the sampled IMF [Msun] (default 350) */
