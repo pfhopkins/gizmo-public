@@ -395,11 +395,12 @@ def test_shu_jets_mhd_from_zero_field(num_mpi_ranks, num_omp_threads):
     only coupling across them, and it did amplify the field: E_mag/E_th of the gas rose from ~1e-11 to 3e-7 at t = 2e-3
     and 1e-5 by 2.25e-3, against ~1e-11 throughout with B_n = 0 on faces touching a spawned cell (3 ranks; jets start at
     t = 1.25e-3). Radiative feedback is on so the sink forms early (t ~ 5e-4)."""
+    time_max = 3e-3
     generate_ics()
     build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags=MHD_RAD_JETS,
-                       param_overrides={"TimeMax": 3e-3, "TimeBetSnapshot": 2.5e-4})
+                       param_overrides={"TimeMax": time_max, "TimeBetSnapshot": 2.5e-4})
     final_snap = get_final_snapshot(TEST_NAME, MHD_RAD_JETS)
-    assert_final_time(final_snap, TEST_NAME)
+    assert_final_time(final_snap, TEST_NAME, time_max=time_max)
     units = parse_params(str(TEST_DIR / f"{TEST_NAME}.params"))
     l_cm, m_g, v_cms = (float(units[k]) for k in ("UnitLength_in_cm", "UnitMass_in_g", "UnitVelocity_in_cm_per_s"))
     b_gauss = float(units.get("UnitMagneticField_in_gauss", 1.0))
