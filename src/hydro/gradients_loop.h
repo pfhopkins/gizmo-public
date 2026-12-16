@@ -65,12 +65,12 @@
  * host-only optional modules so every excluded config runs the untouched
  * host path with zero overhead. */
 #if !defined(KERNEL_CRK_FACES) && !defined(TURB_DIFF_DYNAMIC) \
- && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)) \
+ && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && (defined(CHIMES) || defined(COOL_GRACKLE))) \
  && !defined(HYDRO_SPH) && !defined(MHD_BATTERY_MECHANISMS) \
  && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
  && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \
  && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(NUCLEAR_NETWORK_NEUTRINOS) \
- && !defined(RT_FREEFREE) && !defined(GALSF_FB_FIRE_RT_LONGRANGE) \
+ && !defined(RT_FREEFREE) && !(defined(RADTRANSFER) && defined(GALSF_FB_FIRE_RT_LONGRANGE)) \
  && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
  && !defined(SPH_TP12_ARTIFICIAL_RESISTIVITY) \
  && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \

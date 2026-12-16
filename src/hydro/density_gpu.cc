@@ -4983,6 +4983,43 @@ static KOKKOS_INLINE_FUNCTION int gx_query_nonfinite_dev(double v)
     return (((b >> 52) & 0x7ffULL) == 0x7ffULL) ? 1 : 0;
 }
 
+namespace {
+struct GxQbuildDevPool {
+    int *d_act = nullptr;
+    size_t act_cap = 0;
+    int *d_pos = nullptr;
+    size_t pos_cap = 0;
+    struct gx_query_t *d_q = nullptr;
+    size_t q_cap = 0;
+    int in_use = 0;
+    int closed = 0;
+};
+static GxQbuildDevPool g_gx_qbuild_pool;
+
+static void gx_qbuild_pool_free_unfenced(void)
+{
+    if(g_gx_qbuild_pool.d_q)   {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_q);   g_gx_qbuild_pool.d_q = nullptr;   g_gx_qbuild_pool.q_cap = 0;}
+    if(g_gx_qbuild_pool.d_pos) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_pos); g_gx_qbuild_pool.d_pos = nullptr; g_gx_qbuild_pool.pos_cap = 0;}
+    if(g_gx_qbuild_pool.d_act) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_act); g_gx_qbuild_pool.d_act = nullptr; g_gx_qbuild_pool.act_cap = 0;}
+}
+} /* anonymous namespace */
+
+extern "C" int gx_qbuild_pool_trim_if_idle(void)
+{
+    if(g_gx_qbuild_pool.in_use) {return 0;}
+    if(!g_gx_qbuild_pool.d_act && !g_gx_qbuild_pool.d_pos && !g_gx_qbuild_pool.d_q) {return 0;}
+    try { Kokkos::DefaultExecutionSpace().fence("gx_qbuild_pool_trim"); }
+    catch(...) { return 0; }
+    gx_qbuild_pool_free_unfenced();
+    return 1;
+}
+
+extern "C" void gx_qbuild_pool_release(void)
+{
+    g_gx_qbuild_pool.closed = 1;
+    gx_qbuild_pool_free_unfenced();
+}
+
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
@@ -4990,19 +5027,44 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
 {
     if(gizmo_particle_storage_is_device_resident() == 0
        || n_act <= 0 || !active_list || !queries_out || !n_queries_out || !q_bad_out
+       || g_gx_qbuild_pool.closed || g_gx_qbuild_pool.in_use
        || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act)) {
         return 0;
     }
-    const size_t act_b = (size_t)n_act * sizeof(int);
-    const size_t pos_b = (size_t)n_act * sizeof(int);
-    if(!gizmo_device_has_room(act_b + pos_b, 0.5)) {return 0;}
-    int *d_act = (int *) gizmo_gpu_alloc_device(act_b, "gx_qbuild_act");
-    int *d_pos = (int *) gizmo_gpu_alloc_device(pos_b, "gx_qbuild_pos");
-    if(!d_act || !d_pos) {
-        if(d_pos) {gizmo_gpu_free_device_unfenced(d_pos);}
-        if(d_act) {gizmo_gpu_free_device_unfenced(d_act);}
-        return 0;
+    struct InUseGuard {
+        int &f;
+        explicit InUseGuard(int &flag) : f(flag) {f = 1;}
+        ~InUseGuard() {f = 0;}
+    } use_guard(g_gx_qbuild_pool.in_use);
+
+    const size_t want_act = (size_t)n_act;
+    const size_t act_b = want_act * sizeof(int);
+    size_t add_b = 0;
+    if(want_act > g_gx_qbuild_pool.act_cap) {add_b += act_b;}
+    if(want_act > g_gx_qbuild_pool.pos_cap) {add_b += act_b;}
+    if(add_b > 0 && !gizmo_device_has_room(add_b, 0.5)) {return 0;}
+    if(want_act > g_gx_qbuild_pool.act_cap) {
+        size_t grow = (g_gx_qbuild_pool.act_cap > 0 && want_act < g_gx_qbuild_pool.act_cap * 2)
+                      ? (g_gx_qbuild_pool.act_cap * 2) : want_act;
+        int *na = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "gx_qbuild_act");
+        if(!na && grow > want_act) {grow = want_act; na = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "gx_qbuild_act");}
+        if(!na) {return 0;}
+        if(g_gx_qbuild_pool.d_act) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_act);}
+        g_gx_qbuild_pool.d_act = na;
+        g_gx_qbuild_pool.act_cap = grow;
     }
+    if(want_act > g_gx_qbuild_pool.pos_cap) {
+        size_t grow = (g_gx_qbuild_pool.pos_cap > 0 && want_act < g_gx_qbuild_pool.pos_cap * 2)
+                      ? (g_gx_qbuild_pool.pos_cap * 2) : want_act;
+        int *np = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "gx_qbuild_pos");
+        if(!np && grow > want_act) {grow = want_act; np = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "gx_qbuild_pos");}
+        if(!np) {return 0;}
+        if(g_gx_qbuild_pool.d_pos) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_pos);}
+        g_gx_qbuild_pool.d_pos = np;
+        g_gx_qbuild_pool.pos_cap = grow;
+    }
+    int *d_act = g_gx_qbuild_pool.d_act;
+    int *d_pos = g_gx_qbuild_pool.d_pos;
     bool ok = gizmo_gpu_copy_to_device_staged(d_act, active_list, act_b) != 0;
     int n_q = 0;
     const struct particle_data *P_d = P;
@@ -5032,34 +5094,29 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
             ok = false;
         }
     }
-    if(!ok) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
-        return 0;
-    }
+    if(!ok) {return 0;}
     struct gx_query_t *h_q = (struct gx_query_t *) malloc((size_t)(n_q > 0 ? n_q : 1) * sizeof(struct gx_query_t));
-    if(!h_q) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
-        return 0;
-    }
+    if(!h_q) {return 0;}
     if(n_q == 0) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
         *queries_out = h_q;
         *n_queries_out = 0;
         *q_bad_out = -1;
         return 1;
     }
-    const size_t q_b = (size_t)n_q * sizeof(struct gx_query_t);
-    struct gx_query_t *d_q = gizmo_device_has_room(q_b, 0.5)
-        ? (struct gx_query_t *) gizmo_gpu_alloc_device(q_b, "gx_qbuild_out") : nullptr;
-    if(!d_q) {
-        free(h_q);
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
-        return 0;
+    const size_t want_q = (size_t)n_q;
+    const size_t q_b = want_q * sizeof(struct gx_query_t);
+    if(want_q > g_gx_qbuild_pool.q_cap) {
+        if(!gizmo_device_has_room(q_b, 0.5)) {free(h_q); return 0;}
+        size_t grow = (g_gx_qbuild_pool.q_cap > 0 && want_q < g_gx_qbuild_pool.q_cap * 2)
+                      ? (g_gx_qbuild_pool.q_cap * 2) : want_q;
+        struct gx_query_t *nq = (struct gx_query_t *) gizmo_gpu_alloc_device(grow * sizeof(struct gx_query_t), "gx_qbuild_out");
+        if(!nq && grow > want_q) {grow = want_q; nq = (struct gx_query_t *) gizmo_gpu_alloc_device(grow * sizeof(struct gx_query_t), "gx_qbuild_out");}
+        if(!nq) {free(h_q); return 0;}
+        if(g_gx_qbuild_pool.d_q) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_q);}
+        g_gx_qbuild_pool.d_q = nq;
+        g_gx_qbuild_pool.q_cap = grow;
     }
+    struct gx_query_t *d_q = g_gx_qbuild_pool.d_q;
     int any_nonfin = 0;
     const double sf = safety_factor;
     try {
@@ -5092,9 +5149,6 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
         ok = false;
     }
     if(ok && !gizmo_gpu_copy_from_device_staged(h_q, d_q, q_b)) {ok = false;}
-    gizmo_gpu_free_device_unfenced(d_q);
-    gizmo_gpu_free_device_unfenced(d_pos);
-    gizmo_gpu_free_device_unfenced(d_act);
     if(!ok) {
         free(h_q);
         return 0;
@@ -6696,7 +6750,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef COSMIC_RAY_FLUID
                 for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
                     double cr_dt = out.DtCosmicRayEnergy[kb];
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
                     cr_dt += kc_write[ii].DtCosmicRayEnergy_StreamingLoss[kb];
 #endif
                     kc_write[ii].DtCosmicRayEnergy[kb] = cr_dt;
@@ -6898,7 +6952,7 @@ void transport_gradients_evaluate_gpu(
             if(!enabled) {
 #ifdef COSMIC_RAY_FLUID
                 for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {kc_write[i].Gradients.CosmicRayPressure[k] = {};}
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
                 for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {kc_write[i].CosmicRayDiffusionCoeff[k] = 0;}
 #endif
 #endif
@@ -7023,12 +7077,12 @@ void transport_gradients_evaluate_gpu(
                 Vec3<MyDouble> gv = {{g_cr[k][0], g_cr[k][1], g_cr[k][2]}};
                 if(sph_gradients_flag_i) {gv *= sph_fac;} else {gv = kc[i].NV_T.matvec(gv);}
                 kc_write[i].Gradients.CosmicRayPressure[k] = gv;
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
                 if(kc != kc_write) {kc[i].Gradients.CosmicRayPressure[k] = gv;}
 #endif
             }
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
-            CR_assign_diffusion_coeff_simple(i, kp, kc);
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
+            CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, kp, kc);
             if(kc != kc_write) {
                 for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {kc_write[i].CosmicRayDiffusionCoeff[k] = kc[i].CosmicRayDiffusionCoeff[k];}
             }

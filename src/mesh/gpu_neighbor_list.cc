@@ -3060,32 +3060,98 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * rows, which describe members at the index's reference time.  Positions:
      * [aa*3 + k] for axis k. */
     size_t radii_bytes = (size_t)((num_active > 0) ? num_active : 1) * sizeof(double);
-    double *d_radii = (double *) ngl_alloc_shared(radii_bytes, "ngl_pairs_radii");
-    if(!d_radii) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the per-active search radii", radii_bytes); return;}
     size_t srcpos_bytes = (size_t)((num_active > 0) ? num_active : 1) * 3 * sizeof(double);
-    double *d_source_pos = (double *) ngl_alloc_shared(srcpos_bytes, "ngl_pairs_source_pos");
-    if(!d_source_pos) {ngl_build_leave_empty(gnl, num_active, d_radii, NULL, NULL, NULL, "the per-active source positions", srcpos_bytes); return;}
-    /* A query named by its particle index is searched from where that particle is, so it must be at the time of
-     * the search: the import that brought its neighbours, the walk on the other route and the pair kernels all
-     * read its stored position, and a prediction here would put the list in a frame of its own.  A source at
-     * any other position passes it (source_positions_host). */
-    long queries_not_current = 0;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) reduction(+:queries_not_current)
-#endif
-    for(int aa = 0; aa < num_active; aa++) {
-        const int i = active_indices_host[aa];
-        d_radii[aa] = search_radii_host ? search_radii_host[aa] : nlr_particle_symmetric_radius(P_shared[i], radius_policy);
-        if(source_positions_host) {
-            for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = source_positions_host[aa*3 + k];}
+    const bool gpu_gather_queries = (!gizmo_gpu_default_space_is_host()
+                                     && !callers_array
+                                     && gizmo_particle_storage_is_device_resident()
+                                     && own_frame.exact
+                                     && !search_radii_host
+                                     && !source_positions_host
+                                     && num_active >= 4096);
+    double *d_radii = nullptr;
+    double *d_source_pos = nullptr;
+    bool query_bufs_on_device = false;
+    auto free_query_bufs = [&](double *&r, double *&sp) {
+        if(query_bufs_on_device) {
+            if(sp) {gizmo_gpu_free_device_unfenced(sp); sp = nullptr;}
+            if(r)  {gizmo_gpu_free_device_unfenced(r);  r  = nullptr;}
         } else {
-            if(!callers_array && P_shared[i].Ti_current != t_now) {queries_not_current++;}
-            for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = (double)P_shared[i].Pos[k];}
+            if(sp) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(sp); sp = nullptr;}
+            if(r)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(r);  r  = nullptr;}
+        }
+    };
+    if(gpu_gather_queries) {
+        d_radii = (double *) ngl_alloc_device(radii_bytes, "ngl_pairs_radii_dev");
+        d_source_pos = d_radii ? (double *) ngl_alloc_device(srcpos_bytes, "ngl_pairs_source_pos_dev") : nullptr;
+        if(d_radii && d_source_pos) {
+            query_bufs_on_device = true;
+        } else {
+            if(d_source_pos) {gizmo_gpu_free_device(d_source_pos); d_source_pos = nullptr;}
+            if(d_radii)      {gizmo_gpu_free_device(d_radii);      d_radii      = nullptr;}
+        }
+    }
+    if(!query_bufs_on_device) {
+        d_radii = (double *) ngl_alloc_shared(radii_bytes, "ngl_pairs_radii");
+        if(!d_radii) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the per-active search radii", radii_bytes); return;}
+        d_source_pos = (double *) ngl_alloc_shared(srcpos_bytes, "ngl_pairs_source_pos");
+        if(!d_source_pos) {ngl_build_leave_empty(gnl, num_active, d_radii, NULL, NULL, NULL, "the per-active source positions", srcpos_bytes); return;}
+    }
+    long queries_not_current = 0;
+    if(query_bufs_on_device) {
+        const int *d_act = gnl->d_active;
+        const struct particle_data *P_dev = P_shared;
+        double *r_out = d_radii;
+        double *sp_out = d_source_pos;
+        const mode_b_radius_policy_t pol = radius_policy;
+        const integertime t_check = t_now;
+        long long bad_ti_cnt = 0;
+        bool gather_ok = true;
+        try {
+            Kokkos::parallel_reduce("ngb_gather_queries", Kokkos::RangePolicy<>(0, num_active),
+                KOKKOS_LAMBDA(const int aa, long long &l_bad) {
+                    const int i = d_act[aa];
+                    const struct particle_data &pi = P_dev[i];
+                    r_out[aa] = nlr_particle_symmetric_radius(pi, pol);
+                    if(pi.Ti_current != t_check) {l_bad += 1;}
+                    sp_out[aa * 3 + 0] = (double)pi.Pos[0];
+                    sp_out[aa * 3 + 1] = (double)pi.Pos[1];
+                    sp_out[aa * 3 + 2] = (double)pi.Pos[2];
+                }, bad_ti_cnt);
+            if(gizmo_gpu_check_last_error("ngb_gather_queries", num_active, 0)) {gather_ok = false;}
+        } catch(...) {
+            try { Kokkos::fence("ngb_gather_queries_recover"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "gpu_ngb_list_build: ngb_gather_queries recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gather_ok = false;
+        }
+        if(!gather_ok) {
+            free_query_bufs(d_radii, d_source_pos);
+            ngl_stop_empty(gnl, num_active, 90009001, __LINE__,
+                           "gpu_ngb_list_build (caller '%s'): device query gather failed; neighbour list left empty",
+                           caller_label ? caller_label : "?");
+            return;
+        }
+        queries_not_current = (long)bad_ti_cnt;
+    } else {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(+:queries_not_current)
+#endif
+        for(int aa = 0; aa < num_active; aa++) {
+            const int i = active_indices_host[aa];
+            d_radii[aa] = search_radii_host ? search_radii_host[aa] : nlr_particle_symmetric_radius(P_shared[i], radius_policy);
+            if(source_positions_host) {
+                for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = source_positions_host[aa*3 + k];}
+            } else {
+                if(!callers_array && P_shared[i].Ti_current != t_now) {queries_not_current++;}
+                for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = (double)P_shared[i].Pos[k];}
+            }
         }
     }
     if(queries_not_current > 0) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        free_query_bufs(d_radii, d_source_pos);
         ngl_stop_empty(gnl, num_active, 7743, __LINE__, "gpu_ngb_list_build (caller '%s'): %ld of %d queries named by "
                        "particle index are not at the time of the search, so they have no position the rest of the step "
                        "agrees on; neighbour list left empty", caller_label ? caller_label : "?", queries_not_current, num_active);
@@ -3095,7 +3161,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     /* Allocate CSR offsets (64-bit row pointers) */
     size_t offsets_bytes = (size_t)(num_active + 1) * sizeof(int64_t);
     gnl->offsets = (int64_t *) ngl_alloc_shared(offsets_bytes, "ngl_pairs_offsets");
-    if(!gnl->offsets) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR row offsets", offsets_bytes); return;}
+    if(!gnl->offsets) {
+        free_query_bufs(d_radii, d_source_pos);
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the CSR row offsets", offsets_bytes);
+        return;
+    }
 
     /* Per-particle scratchpad for fused single-pass build.
      * On CPU (HostSpace), avoid allocating/freeing num_active * 512 * 4 bytes (0.5-2 GB)
@@ -3275,13 +3345,21 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
     } else {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
-     * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
+     * gas-per-rank), wrapping to negative int -> ~UINT64_MAX after promotion to size_t. */
     size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
     int *d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
-    if(!d_scratch) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes); return;}
+    if(!d_scratch) {
+        free_query_bufs(d_radii, d_source_pos);
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes);
+        return;
+    }
     size_t counts_bytes = na_safe * sizeof(int);
     int *d_counts  = (int *) ngl_alloc_device(counts_bytes, "ngl_pairs_counts");
-    if(!d_counts) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, d_scratch, NULL, "the per-active neighbour counts", counts_bytes); return;}
+    if(!d_counts) {
+        free_query_bufs(d_radii, d_source_pos);
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL, d_scratch, NULL, "the per-active neighbour counts", counts_bytes);
+        return;
+    }
 
     /* Drain any prior async GPU work before the passes below. */
     Kokkos::fence();
@@ -3290,7 +3368,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         int *scratch = d_scratch;
         int *counts = d_counts;
         int smode = search_mode;
-
         double sr_fac = search_radius_factor;
         double j_rad_scale = j_kernel_radius_scale;
         const double *radii = d_radii;
@@ -3310,37 +3387,29 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             Kokkos::single(Kokkos::PerThread(team), [&]() {counts[aa] = cnt;});
         };
         int rows = queries_per_team;
-        if(lanes_per_query > 1)
-        {
+        if(lanes_per_query > 1) {
             const int rows_max = gizmo_gpu_team_size_max_rows(fused_rows, lanes_per_query, 0);
             if(rows > rows_max) {rows = rows_max;}
         }
-        if(lanes_per_query > 1 && rows >= 1)
-        {
+        if(lanes_per_query > 1 && rows >= 1) {
             const int league = (num_active + rows - 1) / rows;
             Kokkos::parallel_for("ngb_fused_rows", Kokkos::TeamPolicy<>(league, rows, lanes_per_query), fused_rows);
             Kokkos::fence();
             gizmo_gpu_check_last_error("ngb_fused_rows", num_active);
+        } else {
+            Kokkos::parallel_for("ngb_fused", num_active, KOKKOS_LAMBDA(int aa) {
+                double h_i = radii[aa] * sr_fac;
+                double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                               &scratch[(size_t)aa * NGL_SCRATCH_STRIDE], NGL_SCRATCH_STRIDE);
+                counts[aa] = cnt;
+            });
+            Kokkos::fence();
+            gizmo_gpu_check_last_error("ngb_fused", num_active);
         }
-        else
-        {
-        Kokkos::parallel_for("ngb_fused", num_active, KOKKOS_LAMBDA(int aa) {
-            double h_i = radii[aa] * sr_fac;
-            double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
-            int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
-                                           &scratch[(size_t)aa * NGL_SCRATCH_STRIDE], NGL_SCRATCH_STRIDE);
-            counts[aa] = cnt;
-        });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("ngb_fused", num_active);
-        }
-
     }
 
-    /* GPU exclusive prefix scan: counts → offsets, returning total.
-       Counts are correct even for overflow particles (search_neighbors_sfc_gpu
-       returns the true count regardless of bounded write). parallel_scan into
-       host scalar total_ll already synchronizes the execution space. */
+    /* GPU exclusive prefix scan: counts -> offsets, returning total (synchronizes stream). */
     int64_t total_ll = 0;
     {
         int *counts = d_counts;
@@ -3352,11 +3421,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 update += v;
             }, total_ll);
     }
-    /* Sanity guard: the CSR index (gnl->total_pairs / gnl->offsets) is 64-bit,
-     * so INT_MAX is no longer a ceiling. Still abort cleanly on a nonsensical
-     * total_pairs (negative => prefix-scan corruption; or a count so large the
-     * neighbors allocation byte size would overflow size_t) rather than letting
-     * a bad value reach kokkos_malloc / the device compact pass. */
     if(total_ll < 0 || (uint64_t)total_ll > (uint64_t)(SIZE_MAX / sizeof(int))) {
         fprintf(stderr,
             "[NGL FATAL rank=%d] CSR total_pairs implausible: caller=%s num_active=%d "
@@ -3370,17 +3434,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     gnl->offsets[num_active] = total;
     gnl->total_pairs = total;
 
-    /* A caller that bounds its list (max_pairs >= 0, fit_sources set): above the bound nothing more is allocated; the list is
-     * handed back empty and valid, with the longest prefix of the active particles whose pairs fit (at least one) in
-     * *fit_sources, for the caller to search again.  No stop is requested: the caller decides. */
     if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
         int k = 1;
         while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
         *fit_sources = k;
-        gizmo_gpu_free_device(d_counts);
-        gizmo_gpu_free_device(d_scratch);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        gizmo_gpu_free_device_unfenced(d_counts);
+        gizmo_gpu_free_device_unfenced(d_scratch);
+        free_query_bufs(d_radii, d_source_pos);
         ngl_leave_csr_empty(gnl, num_active);
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
@@ -3389,7 +3449,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     /* Allocate CSR neighbors array (length is 64-bit; element type stays int) */
     size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
     gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
-    if(!gnl->neighbors) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, d_scratch, d_counts, "the CSR neighbour list", neighbors_bytes); return;}
+    if(!gnl->neighbors) {
+        free_query_bufs(d_radii, d_source_pos);
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL, d_scratch, d_counts, "the CSR neighbour list", neighbors_bytes);
+        return;
+    }
 
     /* Compact: copy from per-particle scratchpad into dense CSR neighbors[]. */
     {
@@ -3420,9 +3484,9 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         gizmo_gpu_check_last_error("ngb_compact", num_active);
     }
 
-    /* Free temporaries.  The staged query radii and positions are kept for the trim below. */
-    gizmo_gpu_free_device(d_scratch);
-    gizmo_gpu_free_device(d_counts);
+    /* Free temporaries (stream already fenced above). */
+    gizmo_gpu_free_device_unfenced(d_scratch);
+    gizmo_gpu_free_device_unfenced(d_counts);
     }
 
 
@@ -3442,12 +3506,18 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     struct NglQueryStagingGuard {
         double *radii;
         double *src_pos;
+        bool on_device;
         void release() {
-            if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
-            if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
+            if(on_device) {
+                if(src_pos) {gizmo_gpu_free_device_unfenced(src_pos); src_pos = NULL;}
+                if(radii)   {gizmo_gpu_free_device_unfenced(radii);   radii   = NULL;}
+            } else {
+                if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
+                if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
+            }
         }
         ~NglQueryStagingGuard() {release();}
-    } query_staging_guard{d_radii, d_source_pos};
+    } query_staging_guard{d_radii, d_source_pos, query_bufs_on_device};
     const integertime time1 = t_now;
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;

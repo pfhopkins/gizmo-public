@@ -1376,7 +1376,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
  * wakeup). Builds with exotic post-gradient writers fall back to the full
  * particle+cell refresh. */
 #if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
-    && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
+    && !defined(HYDRO_SPH) \
     && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
     && !defined(KERNEL_CRK_FACES) \
     && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
@@ -1430,6 +1430,9 @@ struct pre_hydro_force_ghost_payload {
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
     Vec3<MyFloat> NonIdealMHDFluxPred;
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyFloat CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
 #endif
 #ifdef RADTRANSFER
     MyFloat Rad_Kappa[N_RT_FREQ_BINS];
@@ -1528,6 +1531,9 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
         p.NonIdealMHDFluxPred = C_d[index].NonIdealMHDFluxPred;
 #endif
+#ifdef COSMIC_RAY_FLUID
+        for(int kcr = 0; kcr < N_CR_PARTICLE_BINS; kcr++) { p.CosmicRayDiffusionCoeff[kcr] = C_d[index].CosmicRayDiffusionCoeff[kcr]; }
+#endif
 #ifdef RADTRANSFER
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = C_d[index].Rad_Kappa[kf]; }
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
@@ -1623,6 +1629,9 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
     C_d[index].NonIdealMHDFluxPred = p.NonIdealMHDFluxPred;
+#endif
+#ifdef COSMIC_RAY_FLUID
+    for(int kcr = 0; kcr < N_CR_PARTICLE_BINS; kcr++) { C_d[index].CosmicRayDiffusionCoeff[kcr] = p.CosmicRayDiffusionCoeff[kcr]; }
 #endif
 #ifdef RADTRANSFER
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { C_d[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }

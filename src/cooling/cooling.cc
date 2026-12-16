@@ -439,7 +439,6 @@ static int    *g_cool_map_buf   = NULL;
 static int     g_cool_map_cap   = 0;
 static int    *g_cool_act_dev   = NULL;
 static int     g_cool_act_cap   = 0;
-static int    *g_cool_cnt_dev   = NULL;
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
 static int    *g_cr_bucket_map  = NULL;
 static int     g_cr_bucket_cap  = 0;
@@ -1027,7 +1026,6 @@ static void cooling_gpu_buffers_release(void)
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
     if(g_cool_act_dev)   {gizmo_gpu_free_device(g_cool_act_dev);   g_cool_act_dev   = NULL; g_cool_act_cap   = 0;}
-    if(g_cool_cnt_dev)   {gizmo_gpu_free_device(g_cool_cnt_dev);   g_cool_cnt_dev   = NULL;}
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
     if(g_cr_bucket_map)  {gizmo_gpu_free_device(g_cr_bucket_map);  g_cr_bucket_map = NULL; g_cr_bucket_cap = 0;}
     if(g_cr_bucket_cnt)  {gizmo_gpu_free_device(g_cr_bucket_cnt);  g_cr_bucket_cnt = NULL;}
@@ -1067,38 +1065,36 @@ void cooling_parent_routine(void)
                 g_cool_map_buf = nb; g_cool_map_cap = n_all;
             }
         }
-        if(!g_cool_cnt_dev) {
-            g_cool_cnt_dev = (int *) gizmo_gpu_alloc_device(sizeof(int), "cool_cnt_dev");
-        }
-        if(g_cool_act_cap >= n_all && g_cool_act_dev && g_cool_map_cap >= n_all && g_cool_map_buf && g_cool_cnt_dev) {
+        if(g_cool_act_cap >= n_all && g_cool_act_dev && g_cool_map_cap >= n_all && g_cool_map_buf) {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace ex_f;
             using UmDevInt  = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             try {
                 Kokkos::deep_copy(ex_f, UmDevInt(g_cool_act_dev, (size_t)n_all), UmHostCInt(ActiveParticleList.data(), (size_t)n_all));
-                Kokkos::deep_copy(ex_f, UmDevInt(g_cool_cnt_dev, 1), 0);
                 const int *d_act = g_cool_act_dev;
                 int *d_map = g_cool_map_buf;
-                int *d_cnt = g_cool_cnt_dev;
                 struct particle_data *kp_f = P;
                 struct gas_cell_data *kc_f = CellP;
-                Kokkos::parallel_for("cool_filter_active", Kokkos::RangePolicy<>(ex_f, 0, n_all), KOKKOS_LAMBDA(int k) {
-                    const int i = d_act[k];
-                    if(kp_f[i].Type != 0 || kp_f[i].Mass <= 0) {return;}
+                /* Order-preserving compaction via parallel_scan: eliminates single-address atomic
+                 * contention on 9M-cell steps AND preserves Peano-Hilbert spatial coherence inside
+                 * GPU warps so adjacent threads cool cells in the same ISM temperature/density regime. */
+                int n_filtered = 0;
+                Kokkos::parallel_scan("cool_filter_active", Kokkos::RangePolicy<>(ex_f, 0, n_all),
+                    KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
+                        const int i = d_act[k];
+                        int pass = 1;
+                        if(kp_f[i].Type != 0 || kp_f[i].Mass <= 0) {pass = 0;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-                    if(eos_branch_of(kc_f[i].CompositionType) != EOS_BRANCH_NONE) {return;}
+                        else if(eos_branch_of(kc_f[i].CompositionType) != EOS_BRANCH_NONE) {pass = 0;}
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-                    if((kc_f[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (kc_f[i].Density>=All.OverDensThresh))) {return;}
+                        else if((kc_f[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (kc_f[i].Density>=All.OverDensThresh))) {pass = 0;}
 #endif
-                    const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
-                    d_map[pos] = i;
-                });
-                Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_cnt(&N_active);
-                Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_cnt_v(g_cool_cnt_dev);
-                Kokkos::deep_copy(ex_f, h_cnt, d_cnt_v);
-                ex_f.fence("cool_filter_cnt");
+                        if(final_pass && pass) {d_map[update] = i;}
+                        update += pass;
+                    }, n_filtered);
+                N_active = n_filtered;
                 cool_map_on_device = 1;
             } catch(const std::exception &) {
                 try { ex_f.fence("cool_filter_err"); }
@@ -5041,6 +5037,7 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
     density_hbm_gas_mirror_release();
+    gx_qbuild_pool_release();
     gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();
     gx_top_leaf_map_release();

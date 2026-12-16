@@ -1212,7 +1212,7 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 
 /* These builds use host-only physics, shared state or a non-idempotent update
  * before the integer-timeline checks. Keep their full host assignment. */
-#if !defined(FORCE_EQUAL_TIMESTEPS) && !defined(COSMIC_RAY_FLUID) \
+#if !defined(FORCE_EQUAL_TIMESTEPS) \
     && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
     && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
@@ -1242,6 +1242,23 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 #ifdef GRAIN_COLLISIONS
 #include "../solids/grain_helper_functions.h"
 #endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_courant_dt_impl(double L_particle, double cr_speed)
+{
+    return 0.4 * (L_particle * All.cf_atime) / cr_speed;
+}
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_transport_dt_impl(int p, int k_CRegy, double L_particle,
+                                                                  struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double kappa_cr_eff = fabs(cell[p].CosmicRayDiffusionCoeff[k_CRegy]);
+    kappa_cr_eff *= cosmicrayfluid_rsol_corrfac(k_CRegy);
+    double cr_m1_speed = CRFLUID_REDUCED_C_CODE(k_CRegy);
+    double cr_speed = DMAX(DMIN(cr_m1_speed, cell[p].MaxSignalVel),
+                           DMIN(cr_m1_speed, kappa_cr_eff / (pp[p].Get_Particle_Size() * All.cf_atime)));
+    return cosmic_ray_courant_dt_impl(L_particle, cr_speed);
+}
 #endif
 template<class ActiveBins>
 static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
@@ -2061,11 +2078,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     {
                         if(cell[p].CosmicRayEnergy[k_CRegy] > 0)
                         {
-                            double dt_courant_CR = cosmic_ray_transport_dt(p, k_CRegy, L_particle);
+                            double dt_courant_CR = cosmic_ray_transport_dt_impl(p, k_CRegy, L_particle, pp, cell);
                             dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                         } else {dt_conduction=10.*dt;}
                     } else {
-                        double dt_courant_CR = cosmic_ray_courant_dt(L_particle, cr_m1_speed);
+                        double dt_courant_CR = cosmic_ray_courant_dt_impl(L_particle, cr_m1_speed);
                         dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                     }
                     if(dt_conduction < dt) {

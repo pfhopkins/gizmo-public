@@ -608,13 +608,17 @@ extern "C" void gpu_gravtree_reset_solo_comm_cache(void)
 }
 
 /* Collective on GizmoGpuComm (every rank enters gpu_gravtree_walk_primary when Ewald_iter==0):
- * count sibling ranks sharing this physical GPU that have >= 256 filtered gravity candidates.
+ * count sibling ranks sharing this physical GPU that actually demand GPU offload on this step
+ * (either above GravityHostWalkBelowActive, or >= 256 candidates with estimated gravity work
+ * >= 256 * GravityHostWalkMaxWork or single-element straggler >= 1024 * GravityHostWalkMaxWork).
+ * Light sibling ranks that will run on host CPU in milliseconds do not cancel solo_gpu_step for
+ * an overloaded galactic-core straggler sharing the GPU.
  * On first call, check collectively (MPI_LAND) whether every rank on this GPU is coherent and
  * device-resident; system-memory and discrete-GPU ranks then pay zero per-step collective cost. */
-static void gpu_gravtree_sync_active_ranks_on_gpu(int num_active_cands)
+static void gpu_gravtree_sync_active_ranks_on_gpu(const int *idx, int num_active_cands)
 {
     int active_on_gpu = 0;
-    const int local_heavy = (num_active_cands >= 256) ? 1 : 0;
+    int local_heavy = 0;
     if(GizmoGpuComm != MPI_COMM_NULL && GizmoRanksPerGpu > 1) {
         if(!g_grav_solo_comm_checked) {
             int local_ok = (gizmo_gpu_memory_is_host_coherent() && gizmo_particle_storage_is_device_resident()) ? 1 : 0;
@@ -624,7 +628,23 @@ static void gpu_gravtree_sync_active_ranks_on_gpu(int num_active_cands)
             g_grav_solo_comm_checked = 1;
         }
         if(g_grav_solo_comm_enabled) {
-            MPI_Allreduce(&local_heavy, &active_on_gpu, 1, MPI_INT, MPI_SUM, GizmoGpuComm);
+            int local_will_gpu = 0;
+            if(num_active_cands > 0) {
+                if(!gravity_walk_route_to_host(num_active_cands)) {
+                    local_will_gpu = 1;
+                } else if(idx != nullptr && gravity_last_ninter_is_enabled()) {
+                    const long long per_part_cap = (long long) All.GravityHostWalkMaxWork;
+                    unsigned int max_known = 0u;
+                    const long long est_total = gravity_walk_estimate_work(idx, num_active_cands, &max_known);
+                    if((long long) max_known >= per_part_cap * 1024LL
+                       || (num_active_cands >= 64 && est_total >= per_part_cap * 1800LL)
+                       || (num_active_cands >= 256 && est_total >= per_part_cap * 256LL)) {
+                        local_will_gpu = 1;
+                    }
+                }
+            }
+            local_heavy = (local_will_gpu && num_active_cands >= 256) ? 1 : 0;
+            MPI_Allreduce(&local_will_gpu, &active_on_gpu, 1, MPI_INT, MPI_SUM, GizmoGpuComm);
         }
     }
     g_grav_active_ranks_on_gpu = active_on_gpu;
@@ -3501,7 +3521,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
     if(host_candidates_left) {*host_candidates_left = (num_active_total > 0) ? num_active_total : 0;}
     if(Ewald_iter > 0) {return 0;}
-    if(num_active_total <= 0) {gpu_gravtree_sync_active_ranks_on_gpu(0); return 0;}
+    if(num_active_total <= 0) {gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0); return 0;}
 
     /* The CPU walk (forcetree.cc) drifts a particle or a node whose Ti_current is stale at the
      * moment it opens it. This walk drifts nothing: the targets are the active set, drifted here
@@ -3739,7 +3759,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         }
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
-    gpu_gravtree_sync_active_ranks_on_gpu(num_active);
+    gpu_gravtree_sync_active_ranks_on_gpu(idx_host, num_active);
     if(num_active <= 0) {g_grav_host_cand_pos.clear(); myfree(idx_host); return 0;}
 
     /* Few enough candidates (and below GravityHostWalkMaxWork heavy-straggler override)

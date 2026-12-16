@@ -33,7 +33,7 @@ MyFloat alpha_recomb_grain(int i, MyFloat temp, MyFloat x_elec, MyFloat shieldfa
     if(i < 0) return 0;
     MyFloat psi = grain_charge_psi(i, temp, x_elec, shieldfac, pp, cell);
     /* Weingartner & Draine 2001 Table 3 coefficients: C[ion][7] */
-    const double C_table[12][7] = {
+    static constexpr double C_table[12][7] = {
         {12.25, 8.074E-6, 1.378, 5.087E2, 1.586E-2, 0.4723, 1.102E-5}, // H+
         {5.572, 3.185E-7, 1.512, 5.115E3, 3.903E-7, 0.4956, 5.494E-7}, // He+
         {45.58, 6.089E-3, 1.128, 4.331E2, 4.845E-2, 0.8120, 1.333E-4}, // C+
@@ -105,6 +105,63 @@ MyFloat return_electron_fraction_from_Cplus(int i, MyFloat temp, MyFloat x_elec,
     if(i < 0) return 0;
     MyFloat x_Cplus = pp[i].Metallicity[2]/All.SolarAbundances[2] * 1.6e-4 * f_Cplus(i, temp, x_elec, shieldfac, pp, cell);
     return x_Cplus;
+}
+
+/* Bit-for-bit identical hoist of all x_elec-invariant C+ quantities out of the find_abundances_and_rates
+ * fixed-point loop (avoids recomputing 2x get_FUV_G0/evaluate_NH_from_GradRho + 7 transcendentals every iteration
+ * while preserving the exact floating-point division and summation order of f_Cplus()). */
+struct CplusIterCache {
+    MyFloat prefac;
+    MyFloat ionization_rate;
+    MyFloat k_rr_plus_dr;
+    MyFloat k_cplus_H2_nH2;
+    MyFloat nHcgs;
+    MyFloat nHcgs_psi;
+    MyFloat psi_num;
+    MyFloat k_gr_num;
+    MyFloat gr_temp_fac;
+    MyFloat gr_psi_exp;
+    int valid;
+};
+
+KOKKOS_INLINE_FUNCTION
+void cplus_iter_cache_init(struct CplusIterCache &c, int i, MyFloat temp, MyFloat shieldfac, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    c.valid = 0;
+    if(i < 0) {return;}
+    const MyFloat ionization_rate = total_ionization_rate_C(i, shieldfac, pp, cell);
+    const MyFloat alpha = sqrt(temp / 6.67e-3), beta = sqrt(temp / 1.943e6), gamma = 0.7849 + 0.1597 * exp(-49550 / temp);
+    const MyFloat k_rr = 2.995e-9 / (alpha * pow(1 + alpha, 1. - gamma) * pow(1 + beta, 1 + gamma));
+    const MyFloat k_dr = pow(temp, -1.5) * (6.346e-9 * exp(-12.17 / temp) + 9.793e-9 * exp(-73.8 / temp) + 1.634e-6 * exp(-15230 / temp));
+    const MyFloat k_cplus_H2 = 2.31e-13 * pow(temp, -1.3) * exp(-23 / temp);
+    const MyFloat nHcgs = HYDROGEN_MASSFRAC * cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    const MyFloat nHcgs_psi = cell[i].Density * All.cf_a3inv * HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    const MyFloat nH2 = 0.5 * nHcgs * cell[i].MolecularMassFraction;
+    const MyFloat G0_gr = get_FUV_G0(i, shieldfac, 0, pp, cell);
+    const MyFloat Z = pp[i].Metallicity[0] / All.SolarAbundances[0];
+    /* Weingartner & Draine 2001 Table 3 row 2 (C+): {45.58, 6.089E-3, 1.128, 4.331E2, 4.845E-2, 0.8120, 1.333E-4} */
+    c.prefac          = pp[i].Metallicity[2] / All.SolarAbundances[2] * 1.6e-4;
+    c.ionization_rate = ionization_rate;
+    c.k_rr_plus_dr    = k_rr + k_dr;
+    c.k_cplus_H2_nH2  = k_cplus_H2 * nH2;
+    c.nHcgs           = nHcgs;
+    c.nHcgs_psi       = nHcgs_psi;
+    c.psi_num         = G0_gr * sqrt(temp);
+    c.k_gr_num        = Z * 1e-14 * 45.58;
+    c.gr_temp_fac     = 4.331E2 * pow(temp, 4.845E-2);
+    c.gr_psi_exp      = -0.8120 - 1.333E-4 * log(temp);
+    c.valid           = 1;
+}
+
+KOKKOS_INLINE_FUNCTION
+MyFloat return_electron_fraction_from_Cplus_cached(const struct CplusIterCache &c, MyFloat x_elec)
+{
+    if(!c.valid) {return 0;}
+    const MyFloat ne = c.nHcgs * x_elec;
+    const MyFloat psi = c.psi_num / (c.nHcgs_psi * x_elec) + 50;
+    const MyFloat k_gr = c.k_gr_num / (1 + 6.089E-3 * pow(psi, 1.128) * (1 + c.gr_temp_fac * pow(psi, c.gr_psi_exp)));
+    const MyFloat f_cp = c.ionization_rate / (c.ionization_rate + k_gr * c.nHcgs + c.k_rr_plus_dr * ne + c.k_cplus_H2_nH2);
+    return c.prefac * f_cp;
 }
 
 /* Contribution of O+ to electrons */

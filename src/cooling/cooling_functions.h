@@ -241,9 +241,17 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     (void)rt_ion_sums_opt;
 #endif
 #ifdef COOL_LOW_TEMPERATURES
+    /* return_electron_fraction_from_heavy_ions() depends on n_elec ONLY via (n_elec > 0.01);
+       hoist the high-ne branch once and evaluate the low-ne branch lazily at most once per call. */
+    const double heavy_ion_hi = return_electron_fraction_from_heavy_ions(target, T_lin, rho, 1.0, pp, cell);
+    double heavy_ion_lo = 0.0;
+    int heavy_ion_lo_ready = 0;
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
     const double alkali_elec = (target >= 0) ? return_electron_fraction_from_alkali(target, T_lin, pp, cell) : 0.0;
     const double mol_ion_elec = (target >= 0) ? return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell) : 0.0;
+    const double oplus_prefac = (target >= 0) ? (pp[target].Metallicity[4] / All.SolarAbundances[4] * 3.2e-4) : 0.0;
+    struct CplusIterCache cplus_cache;
+    cplus_iter_cache_init(cplus_cache, target, T_lin, shieldfac, pp, cell);
 #endif
 #endif
 
@@ -323,12 +331,20 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         neold = n_elec;
         n_elec = nHp + nHep + 2 * nHepp;
 #ifdef COOL_LOW_TEMPERATURES
-        n_elec += return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+        if(n_elec > 0.01) {
+            n_elec += heavy_ion_hi;
+        } else {
+            if(!heavy_ion_lo_ready) {
+                heavy_ion_lo = return_electron_fraction_from_heavy_ions(target, T_lin, rho, 0.0, pp, cell);
+                heavy_ion_lo_ready = 1;
+            }
+            n_elec += heavy_ion_lo;
+        }
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
             n_elec += alkali_elec + mol_ion_elec;
-            n_elec += return_electron_fraction_from_Cplus(target, T_lin, neold, shieldfac, pp, cell);
-            n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
+            n_elec += return_electron_fraction_from_Cplus_cached(cplus_cache, neold);
+            n_elec += oplus_prefac * f_Oplus(nHp);
         }
 #endif
 #endif

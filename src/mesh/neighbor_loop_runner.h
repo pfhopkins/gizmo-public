@@ -2129,6 +2129,7 @@ struct NlrIterDriver {
     bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
     bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
     bool                              host_radii_seeded    = true;      /* false when Mode D will seed L.iter_slot_radius directly on device */
+    bool                              host_buffers_deferred = false;    /* true when large Mode D defers host scratch/accum/radii/active_set allocation unless a host fallback fires */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
@@ -2152,7 +2153,11 @@ struct NlrIterDriver {
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
                            const typename Spec::CallScalars& s,
                            bool device_radii_active = true,
-                           bool skip_host_radii_seed = false);
+                           bool skip_host_radii_seed = false,
+                           bool defer_host_buffers = false);
+
+    /* Materialize deferred host per-subgroup arrays lazily before any Mode-B or host fallback. */
+    bool ensure_host_buffers(bool seed_radii_and_active);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */

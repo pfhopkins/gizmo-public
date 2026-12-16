@@ -3208,8 +3208,27 @@ struct LETSendBuffers {
     }
 };
 
+struct LETRunWireBuf {
+    unsigned char *kinds, *payload;
+    size_t kinds_cap, payload_cap;
+    LETSubtreeHeader *hdr;
+    int hcap;
+
+    size_t bytes() const {return kinds_cap + payload_cap + (size_t) hcap * sizeof(LETSubtreeHeader);}
+
+    void release()
+    {
+        free(kinds);
+        free(payload);
+        free(hdr);
+        *this = {};
+    }
+};
+
 static std::vector<LETSendBuffers> let_send_pool;
 static size_t let_send_pool_bytes = 0;
+static std::vector<LETRunWireBuf> g_run_wire_pool;
+static size_t g_run_wire_pool_bytes = 0;
 extern "C" int gizmo_gpu_register_let_pool_cleanup(void (*release)());
 
 static void let_pack_release_all()
@@ -3217,6 +3236,9 @@ static void let_pack_release_all()
     for(auto &slot : let_send_pool) {slot.release();}
     std::vector<LETSendBuffers>().swap(let_send_pool);
     let_send_pool_bytes = 0;
+    for(auto &rb : g_run_wire_pool) {rb.release();}
+    std::vector<LETRunWireBuf>().swap(g_run_wire_pool);
+    g_run_wire_pool_bytes = 0;
 }
 
 struct LETSourceRange {
@@ -3524,7 +3546,7 @@ static int g_pack_dest_n = 0;
 
 /* A run of own top leaves packed for one destination, kept until the destination's runs are joined. */
 struct LETPackRun {
-    int dest, k0, k1, n, hcnt, hcap, failed;
+    int dest, k0, k1, n, hcnt, hcap, failed, leased_pool;
     int record_offset, header_offset;
     size_t payload_offset, payload_bytes, kinds_cap, payload_cap;
     unsigned char *kinds, *payload;
@@ -3619,6 +3641,15 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 
     const long long n_runs = (long long) runs.size();
     if(n_runs <= 0) {return 1;}
+    /* Lease persistent per-run wire buffers (when available and not optional_split) to eliminate
+     * ~144 x 10 geometric reallocs + GB-scale page faults on every fat-rank tree build. */
+    const bool use_run_pool = (!optional_split && !let_send_pool.empty());
+    if(use_run_pool && (long long) g_run_wire_pool.size() < n_runs)
+    {
+        try {g_run_wire_pool.resize((size_t) n_runs, LETRunWireBuf{});}
+        catch(const std::bad_alloc &) {}
+    }
+    const long long run_pool_n = use_run_pool ? (long long) g_run_wire_pool.size() : 0LL;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
@@ -3634,6 +3665,31 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         if(dc->pack_oom) {x.failed = 1; continue;}
         const int oom_before = pk->pack_oom;
         if(optional_split) {pk->pack_oom = 0;}
+        if(u < run_pool_n)
+        {
+            x.leased_pool = 1;
+            LETRunWireBuf &rb = g_run_wire_pool[(size_t) u];
+            if(rb.kinds)
+            {
+                free(pk->wire_kinds);
+                let_wire_note_delta(pk, (long long) rb.kinds_cap - (long long) pk->wire_kinds_cap);
+                pk->wire_kinds = rb.kinds; pk->wire_kinds_cap = rb.kinds_cap;
+                rb.kinds = NULL; rb.kinds_cap = 0;
+            }
+            if(rb.payload)
+            {
+                free(pk->wire_payload);
+                let_wire_note_delta(pk, (long long) rb.payload_cap - (long long) pk->wire_payload_cap);
+                pk->wire_payload = rb.payload; pk->wire_payload_cap = rb.payload_cap;
+                rb.payload = NULL; rb.payload_cap = 0;
+            }
+            if(rb.hdr)
+            {
+                x.hdr = rb.hdr; x.hcap = rb.hcap;
+                let_wire_note_delta(pk, (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader));
+                rb.hdr = NULL; rb.hcap = 0;
+            }
+        }
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
@@ -3696,6 +3752,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
             payload_bytes += x.payload_bytes;
         }
         int hcap = 0;
+        LETSendBuffers *slot = let_send_pool.empty() ? NULL : &let_send_pool[(size_t) r];
         if(!failed && total > 0) {
             if(payload_bytes > SIZE_MAX - (size_t) total - (LET_WIRE_UNIT_BYTES - 1)) {
                 pk->pack_oom = 1;
@@ -3707,16 +3764,48 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                            ThisTask, (double) bytes / 1e9);
                     pk->pack_oom = 1;
                 } else {
+                    if(slot) {
+                        slot->leased = true;
+                        hcap = slot->header_cap;
+                        if(hcap > 0) {let_wire_note_delta(pk, (long long) hcap * (long long) sizeof(struct LETSubtreeHeader));}
+                        send_hdr_per_rank[r] = slot->headers;
+                        slot->headers = NULL;
+                        slot->header_cap = 0;
+                    }
                     grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);
+                    if(slot) {slot->header_cap = send_hdr_per_rank[r] ? hcap : 0;}
                     if(!pk->pack_oom) {
                         const size_t padded_bytes = needed_units * LET_WIRE_UNIT_BYTES;
-                        send_per_rank[r] = (unsigned char *) malloc(padded_bytes);
-                        if(!send_per_rank[r]) {
-                            if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double) padded_bytes / (1024.0 * 1024.0));}
-                            pk->wire_failed_bytes += (long long) padded_bytes;
-                            pk->pack_oom = 1;
+                        if(slot && slot->payload) {
+                            if(slot->payload_cap >= padded_bytes) {
+                                send_per_rank[r] = slot->payload;
+                                slot->payload = NULL;
+                                let_wire_note_delta(pk, (long long) slot->payload_cap);
+                            } else {
+                                unsigned char *np = (unsigned char *) realloc(slot->payload, padded_bytes);
+                                if(!np) {
+                                    if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream realloc failed (%g MB)\n", (double) padded_bytes / (1024.0 * 1024.0));}
+                                    pk->wire_failed_bytes += (long long) padded_bytes;
+                                    pk->pack_oom = 1;
+                                } else {
+                                    send_per_rank[r] = np;
+                                    slot->payload = NULL;
+                                    slot->payload_cap = padded_bytes;
+                                    let_wire_note_delta(pk, (long long) padded_bytes);
+                                }
+                            }
                         } else {
-                            let_wire_note_delta(pk, (long long) padded_bytes);
+                            send_per_rank[r] = (unsigned char *) malloc(padded_bytes);
+                            if(!send_per_rank[r]) {
+                                if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double) padded_bytes / (1024.0 * 1024.0));}
+                                pk->wire_failed_bytes += (long long) padded_bytes;
+                                pk->pack_oom = 1;
+                            } else {
+                                if(slot) {slot->payload_cap = padded_bytes;}
+                                let_wire_note_delta(pk, (long long) padded_bytes);
+                            }
+                        }
+                        if(!pk->pack_oom && send_per_rank[r]) {
                             memset(send_per_rank[r] + bytes, 0, padded_bytes - bytes);
                             units = (int) needed_units;
                         }
@@ -3726,7 +3815,20 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         }
         failed |= pk->pack_oom != 0;
         if(failed) {
-            if(optional_split && send_hdr_per_rank[r]) {
+            if(slot && slot->leased) {
+                if(send_hdr_per_rank[r]) {
+                    let_wire_note_delta(pk, -((long long) hcap * (long long) sizeof(struct LETSubtreeHeader)));
+                    slot->headers = send_hdr_per_rank[r];
+                    slot->header_cap = hcap;
+                    send_hdr_per_rank[r] = NULL;
+                }
+                if(send_per_rank[r]) {
+                    let_wire_note_delta(pk, -((long long) slot->payload_cap));
+                    slot->payload = send_per_rank[r];
+                    send_per_rank[r] = NULL;
+                }
+                slot->leased = false;
+            } else if(optional_split && send_hdr_per_rank[r]) {
                 let_wire_note_delta(pk, -((long long) hcap * (long long) sizeof(struct LETSubtreeHeader)));
                 free(send_hdr_per_rank[r]); send_hdr_per_rank[r] = NULL;
             }
@@ -3746,7 +3848,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(n_runs > 1)
 #endif
     for(long long u = 0; u < n_runs; u++) {
-        const LETPackRun &x = runs[u];
+        LETPackRun &x = runs[u];
         const int r = dests_in[x.dest];
         if(send_units[r] > 0 && x.n > 0) {
             unsigned char *const stream = send_per_rank[r];
@@ -3781,7 +3883,35 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 #endif
         let_wire_note_delta(pk, -((long long) x.kinds_cap + (long long) x.payload_cap
                                 + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
-        free(x.kinds); free(x.payload); free(x.hdr);
+        if(x.leased_pool) {
+            LETRunWireBuf &rb = g_run_wire_pool[(size_t) u];
+            rb.kinds = x.kinds; rb.kinds_cap = x.kinds_cap;
+            rb.payload = x.payload; rb.payload_cap = x.payload_cap;
+            rb.hdr = x.hdr; rb.hcap = x.hcap;
+            x.kinds = NULL; x.payload = NULL; x.hdr = NULL;
+            x.kinds_cap = 0; x.payload_cap = 0; x.hcap = 0;
+        } else {
+            free(x.kinds); free(x.payload); free(x.hdr);
+        }
+    }
+    if(run_pool_n > 0) {
+        bool any_oom = (g_let_pack_oom != 0);
+        for(int t = 0; t < g_pack_ctx_n && !any_oom; t++) {
+            if(g_pack_ctx[t].pack_oom) {any_oom = true;}
+        }
+        const size_t large_run_cap = 1280ULL * 1024 * 1024;
+        const size_t run_pool_cap = (NTask <= 8 && gizmo_tree_speculative_grow_fits(large_run_cap, 0))
+                                    ? large_run_cap : (256ULL * 1024 * 1024);
+        g_run_wire_pool_bytes = 0;
+        for(size_t u = 0; u < g_run_wire_pool.size(); u++) {
+            LETRunWireBuf &rb = g_run_wire_pool[u];
+            const size_t bytes = rb.bytes();
+            if(any_oom || bytes > run_pool_cap - g_run_wire_pool_bytes) {
+                rb.release();
+            } else {
+                g_run_wire_pool_bytes += bytes;
+            }
+        }
     }
     if(optional_split)
     {
@@ -4706,42 +4836,88 @@ static int let_header_target(const struct LETSubtreeHeader *h, int rcount, int *
  * usable headers must come in increasing, non-overlapping order, as pack writes them.  Returns 0 on a
  * malformed stream or contradictory headers. */
 static int let_wire_plan_stream(const unsigned char *stream, int rcount, int runits, int slot_base, int sender,
-                                const struct LETSubtreeHeader *hdrs, int hcount, std::vector<struct let_decode_block> &blocks)
+                                const struct LETSubtreeHeader *hdrs, int hcount, std::vector<struct let_decode_block> &blocks,
+                                int allow_omp = 0)
 {
     const size_t span = (size_t) runits * LET_WIRE_UNIT_BYTES;
     if(rcount <= 0 || runits < 0 || (size_t) rcount > span) {return 0;}
     const struct let_wire_kind_sizes ks = let_wire_build_kind_sizes();
-    size_t off = (size_t) rcount;   /* the records follow the kind bytes; off <= span throughout */
-    int pos = 0;                    /* first record not yet cut into a block */
-    /* cut records [pos, end) into blocks of one context */
-    auto cut = [&](int end, int lo, int hi, int exit_to) -> int {
+    /* First cut the header intervals into block descriptors (no per-record byte scan yet). */
+    const size_t base_idx = blocks.size();
+    auto fail_plan = [&]() -> int { blocks.resize(base_idx); return 0; };
+    int pos = 0;
+    auto push_cuts = [&](int end, int lo, int hi, int exit_to) {
         for(int j0 = pos; j0 < end; j0 += LET_DECODE_BLOCK_RECORDS)
         {
             const int j1 = (end - j0 > LET_DECODE_BLOCK_RECORDS) ? j0 + LET_DECODE_BLOCK_RECORDS : end;
-            const size_t blk_start = off;
-            for(int j = j0; j < j1; j++)
-            {
-                const int k = (int) stream[j];
-                const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
-                if(sz == 0 || sz > span - off) {return 0;}
-                off += sz;
-            }
-            blocks.push_back({stream, stream + blk_start, stream + off, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
+            blocks.push_back({stream, NULL, NULL, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
         }
         pos = end;
-        return 1;
     };
     for(int hh = 0; hh < hcount; hh++)
     {
         int topleaf_no, exit_to;
         if(!let_header_target(&hdrs[hh], rcount, &topleaf_no, &exit_to)) {continue;}
-        if(hdrs[hh].wire_offset < pos) {return 0;}
-        if(!cut(hdrs[hh].wire_offset, 0, rcount, LET_WIRE_EXIT)) {return 0;}
-        if(!cut(hdrs[hh].wire_offset + hdrs[hh].count, hdrs[hh].wire_offset, hdrs[hh].wire_offset + hdrs[hh].count, exit_to)) {return 0;}
+        if(hdrs[hh].wire_offset < pos) {return fail_plan();}
+        push_cuts(hdrs[hh].wire_offset, 0, rcount, LET_WIRE_EXIT);
+        push_cuts(hdrs[hh].wire_offset + hdrs[hh].count, hdrs[hh].wire_offset, hdrs[hh].wire_offset + hdrs[hh].count, exit_to);
     }
-    if(!cut(rcount, 0, rcount, LET_WIRE_EXIT)) {return 0;}
-    if(span - off >= LET_WIRE_UNIT_BYTES) {return 0;}
-    for(size_t q = off; q < span; q++) {if(stream[q]) {return 0;}}
+    push_cuts(rcount, 0, rcount, LET_WIRE_EXIT);
+    const size_t n_new = blocks.size() - base_idx;
+    if(allow_omp && rcount >= 16384 && n_new >= 32)
+    {
+        std::vector<size_t> blk_len(n_new, 0);
+        int any_bad = 0;
+        const long long n_new_ll = (long long) n_new;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:any_bad)
+#endif
+        for(long long bi = 0; bi < n_new_ll; bi++)
+        {
+            const struct let_decode_block &b = blocks[base_idx + (size_t) bi];
+            size_t len = 0;
+            int local_bad = 0;
+            for(int j = b.j0; j < b.j1; j++)
+            {
+                const int k = (int) stream[j];
+                const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
+                if(sz == 0) {local_bad = 1; break;}
+                len += sz;
+            }
+            if(local_bad) {any_bad = 1;}
+            else {blk_len[(size_t) bi] = len;}
+        }
+        if(any_bad) {return fail_plan();}
+        size_t off = (size_t) rcount;
+        for(size_t bi = 0; bi < n_new; bi++)
+        {
+            const size_t len = blk_len[bi];
+            if(len > span - off) {return fail_plan();}
+            blocks[base_idx + bi].payload = stream + off;
+            off += len;
+            blocks[base_idx + bi].end = stream + off;
+        }
+        if(span - off >= LET_WIRE_UNIT_BYTES) {return fail_plan();}
+        for(size_t q = off; q < span; q++) {if(stream[q]) {return fail_plan();}}
+        return 1;
+    }
+    size_t off = (size_t) rcount;
+    for(size_t bi = 0; bi < n_new; bi++)
+    {
+        struct let_decode_block &b = blocks[base_idx + bi];
+        const size_t blk_start = off;
+        for(int j = b.j0; j < b.j1; j++)
+        {
+            const int k = (int) stream[j];
+            const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
+            if(sz == 0 || sz > span - off) {return fail_plan();}
+            off += sz;
+        }
+        b.payload = stream + blk_start;
+        b.end = stream + off;
+    }
+    if(span - off >= LET_WIRE_UNIT_BYTES) {return fail_plan();}
+    for(size_t q = off; q < span; q++) {if(stream[q]) {return fail_plan();}}
     return 1;
 }
 
@@ -4951,8 +5127,9 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 return LET_UNPACK_INTERNAL;
             }
 
+            const int plan_inner_omp = (n_active * 2 < let_pack_workers()) ? 1 : 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(n_active > 1)
+#pragma omp parallel for schedule(dynamic) if(n_active > 1 && !plan_inner_omp)
 #endif
             for(int a = 0; a < n_active; a++)
             {
@@ -4960,7 +5137,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 try
                 {
                     if(!let_wire_plan_stream(s.stream, s.rcount, s.runits, s.slot_base, s.r,
-                                             s.hdrs, s.hcount, sender_blocks[(size_t) a]))
+                                             s.hdrs, s.hcount, sender_blocks[(size_t) a], plan_inner_omp))
                     {
                         s.bad = 1;
                     }
@@ -5562,6 +5739,15 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         } catch(const std::bad_alloc &) {source_ranges.clear();}
     }
 #endif
+    if(n_own > 1 && n_cover_dest > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
+        const size_t pool_total = let_send_pool_bytes + g_run_wire_pool_bytes;
+        if(let_send_pool.size() != (size_t) NTask || (pool_total &&
+           !gizmo_tree_speculative_grow_fits(pool_total, 0))) {
+            let_pack_release_all();
+        }
+        try {let_send_pool.resize((size_t) NTask);}
+        catch(const std::bad_alloc &) {let_pack_release_all();}
+    }
     const LETSourceRange *source_root = source_ranges.empty() ? NULL : source_ranges.data();
     if(n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2)
     {
@@ -5671,14 +5857,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             have_rank_roots = 0;
         }
     }
-    if(n_own > 1 && n_cover_dest > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
-        if(let_send_pool.size() != (size_t) NTask || (let_send_pool_bytes &&
-           !gizmo_tree_speculative_grow_fits(let_send_pool_bytes, 0))) {
-            let_pack_release_all();
-        }
-        try {let_send_pool.resize((size_t) NTask);}
-        catch(const std::bad_alloc &) {let_pack_release_all();}
-    }
+    /* let_send_pool was initialized above before both run-split and per-destination paths. */
 
     auto pack_destination = [&](int r, LETPackContext *pk) {
         if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0; return;}
@@ -5885,6 +6064,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         g_let_open_evals     += g_pack_ctx[t].open_evals;
         if(g_pack_ctx[t].wire_failed_bytes > 0) {gizmo_let_wire_note_failed(g_pack_ctx[t].wire_failed_bytes);}
     }
+    if(g_let_pack_oom && !g_run_wire_pool.empty()) {
+        for(size_t u = 0; u < g_run_wire_pool.size(); u++) {g_run_wire_pool[u].release();}
+        g_run_wire_pool_bytes = 0;
+    }
     if(total_wire_peak > 0) {gizmo_let_wire_grow(total_wire_peak);}
     if(total_wire_live < total_wire_peak) {gizmo_let_wire_grow(total_wire_live - total_wire_peak);}
 
@@ -5938,7 +6121,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Reclaim streaming buffers only after every MPI operation has completed.
      * Bound idle memory per rank and drop the cache on an allocation failure. */
-    const size_t send_pool_cap = 512ULL * 1024 * 1024;
+    const size_t large_send_cap = 1280ULL * 1024 * 1024;
+    const size_t send_pool_cap = (NTask <= 8 && gizmo_tree_speculative_grow_fits(large_send_cap, 0))
+                                 ? large_send_cap : (512ULL * 1024 * 1024);
     let_send_pool_bytes = 0;
     for(int r = 0; r < NTask; r++) {
         if(!let_send_pool.empty()) {

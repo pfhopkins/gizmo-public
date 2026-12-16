@@ -2289,7 +2289,191 @@ KOKKOS_INLINE_FUNCTION double CR_calculate_adiabatic_gasCR_exchange_term(int i, 
     return d_CR; // return final value
 }
 
-#if defined(COSMIC_RAY_FLUID) && ((CRFLUID_DIFFUSION_MODEL <= 0) || (CRFLUID_DIFFUSION_MODEL == 8))
+#if defined(COSMIC_RAY_FLUID) && (!defined(COOLING) || (!defined(CHIMES) && !defined(COOL_GRACKLE)))
+#define CRFLUID_DIFFUSION_DEVICE_SUPPORTED 1
+#endif
+
+#if defined(COSMIC_RAY_FLUID)
+
+#ifndef CRFLUID_SET_SC_MODEL
+#define CRFLUID_SET_SC_MODEL 1 /* set which mode to return from the SC subroutine here, of the various choices for how to e.g. model fCas, fQLT */
+#endif
+
+KOKKOS_INLINE_FUNCTION double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_data *cell)
+{
+    (void)target; (void)cell;
+    double dimensionless_kappa_relative_to_GV_protons = 1;
+#if (N_CR_PARTICLE_BINS > 1)
+    dimensionless_kappa_relative_to_GV_protons = All.CR_diffusion_coeff_bin_factor[k_CRegy];
+#else
+    (void)k_CRegy;
+#endif
+    return All.CosmicRayDiffusionCoeff * dimensionless_kappa_relative_to_GV_protons;
+}
+
+KOKKOS_INLINE_FUNCTION double Get_AlfvenMachNumber_Local_pp(int i, double vA_idealMHD_codeunits, int use_shear_corrected_vturb_flag,
+                                                            struct particle_data *pp, struct gas_cell_data *cell)
+{
+    int i1, i2; double v2_t=0, dv2_t=0, b2_t=0, db2_t=0, M_A, h0, EPSILON_SMALL=1.e-50;
+    for(i1=0;i1<3;i1++)
+    {
+        v2_t += cell[i].VelPred[i1]*cell[i].VelPred[i1];
+        for(i2=0;i2<3;i2++) {dv2_t += cell[i].Gradients.Velocity[i1][i2]*cell[i].Gradients.Velocity[i1][i2];}
+#ifdef MAGNETIC
+        for(i2=0;i2<3;i2++) {db2_t += cell[i].Gradients.B[i1][i2]*cell[i].Gradients.B[i1][i2];}
+#endif
+    }
+#ifdef MAGNETIC
+    b2_t = cell[i].Bfield().norm_sq();
+#endif
+    v2_t=sqrt(v2_t); b2_t=sqrt(b2_t); dv2_t=sqrt(dv2_t); db2_t=sqrt(db2_t); dv2_t/=All.cf_atime; db2_t/=All.cf_atime; b2_t*=All.cf_a2inv; db2_t*=All.cf_a2inv; v2_t/=All.cf_atime; dv2_t/=All.cf_atime;
+    h0=pp[i].Get_Particle_Size()*All.cf_atime;
+
+    if(use_shear_corrected_vturb_flag == 1)
+    {
+        dv2_t = sqrt((1./2.)*((cell[i].Gradients.Velocity[1][0]+cell[i].Gradients.Velocity[0][1]) *
+            (cell[i].Gradients.Velocity[1][0]+cell[i].Gradients.Velocity[0][1]) + (cell[i].Gradients.Velocity[2][0]+cell[i].Gradients.Velocity[0][2]) *
+            (cell[i].Gradients.Velocity[2][0]+cell[i].Gradients.Velocity[0][2]) + (cell[i].Gradients.Velocity[2][1]+cell[i].Gradients.Velocity[1][2]) * (cell[i].Gradients.Velocity[2][1]+cell[i].Gradients.Velocity[1][2])) +
+            (2./3.)*((cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[0][0] + cell[i].Gradients.Velocity[1][1]*cell[i].Gradients.Velocity[1][1] +
+            cell[i].Gradients.Velocity[2][2]*cell[i].Gradients.Velocity[2][2]) - (cell[i].Gradients.Velocity[1][1]*cell[i].Gradients.Velocity[2][2] + cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[1][1] +
+            cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[2][2]))) * All.cf_a2inv;
+#ifdef MAGNETIC
+        db2_t = sqrt((1./2.)*((cell[i].Gradients.B[1][0]+cell[i].Gradients.B[0][1]) * (cell[i].Gradients.B[1][0]+cell[i].Gradients.B[0][1]) +
+            (cell[i].Gradients.B[2][0]+cell[i].Gradients.B[0][2]) * (cell[i].Gradients.B[2][0]+cell[i].Gradients.B[0][2]) +
+            (cell[i].Gradients.B[2][1]+cell[i].Gradients.B[1][2]) * (cell[i].Gradients.B[2][1]+cell[i].Gradients.B[1][2])) +
+            (2./3.)*((cell[i].Gradients.B[0][0]*cell[i].Gradients.B[0][0] + cell[i].Gradients.B[1][1]*cell[i].Gradients.B[1][1] +
+            cell[i].Gradients.B[2][2]*cell[i].Gradients.B[2][2]) - (cell[i].Gradients.B[1][1]*cell[i].Gradients.B[2][2] +
+            cell[i].Gradients.B[0][0]*cell[i].Gradients.B[1][1] + cell[i].Gradients.B[0][0]*cell[i].Gradients.B[2][2]))) * All.cf_a3inv;
+#endif
+        double db_v_equiv = h0 * db2_t * vA_idealMHD_codeunits / (EPSILON_SMALL + b2_t);
+        double dv_e = sqrt((h0*dv2_t)*(h0*dv2_t) + db_v_equiv*db_v_equiv + EPSILON_SMALL);
+        double vA_eff = sqrt(vA_idealMHD_codeunits*vA_idealMHD_codeunits + db_v_equiv*db_v_equiv + EPSILON_SMALL);
+        M_A = (EPSILON_SMALL + dv_e) / (EPSILON_SMALL + vA_eff);
+    } else {
+        M_A = h0*(EPSILON_SMALL + dv2_t) / (EPSILON_SMALL + vA_idealMHD_codeunits);
+        M_A = DMAX(M_A , h0*(EPSILON_SMALL + db2_t) / (EPSILON_SMALL + b2_t));
+    }
+    M_A = DMAX( EPSILON_SMALL , M_A );
+    return M_A;
+}
+
+KOKKOS_INLINE_FUNCTION double diffusion_coefficient_self_confinement(int mode, int target, int k_CRegy, double M_A, double L_scale, double b_muG,
+    double vA_noion, double rho_cgs, double temperature, double cs_thermal, double nh0, double nHe0, double f_ion, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    (void)f_ion;
+    double vol_inv = cell[target].Density*All.cf_a3inv / pp[target].Mass, fturb_multiplier=1, f_QLT=1, R_CR_GV, Z_charge_CR, M_cr_mp; Vec3<double> b0={}, p0={};
+    int target_bin_centering_for_CR_quantities = -1;
+    R_CR_GV=return_CRbin_CR_rigidity_in_GV(target_bin_centering_for_CR_quantities,k_CRegy,cell); Z_charge_CR=return_CRbin_CR_charge_in_e(target,k_CRegy); M_cr_mp=return_CRbin_CRmass_in_mp(target,k_CRegy);
+    (void)Z_charge_CR; (void)f_QLT;
+    int k; (void)k; double n_cgs=rho_cgs/PROTONMASS_CGS, EPSILON_SMALL=1.e-50, e_CR=0, e_B=0, bhat_dot_CR_Pgrad=0, B2=0;
+#ifdef MAGNETIC
+    b0=cell[target].BPred*(vol_inv*All.cf_a2inv);
+    B2=b0.norm_sq(); e_B=0.5*B2; B2=1./sqrt(B2+MIN_REAL_NUMBER); b0*=B2;
+#else
+    b0=cell[target].Gradients.CosmicRayPressure[k_CRegy];
+    B2=b0.norm_sq(); e_B=cell[target].Pressure*All.cf_a3inv; b0/=sqrt(B2+MIN_REAL_NUMBER);
+#endif
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    double R0_m=All.CR_global_min_rigidity_in_bin[k_CRegy], R0_p=All.CR_global_max_rigidity_in_bin[k_CRegy];
+    double fac_dXdlnR = 1.0 / log(R0_p/R0_m);
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+        double R0_k=All.CR_global_rigidity_at_bin_center[k];
+        if(R0_k>R0_m && R0_k<R0_p) {
+            e_CR += cell[target].CosmicRayEnergyPred[k] * fac_dXdlnR * vol_inv;
+            p0 += cell[target].Gradients.CosmicRayPressure[k] * (fac_dXdlnR * All.cf_a3inv/All.cf_atime);
+        }}
+#else
+    e_CR=cell[target].CosmicRayEnergyPred[k_CRegy]*vol_inv; p0=cell[target].Gradients.CosmicRayPressure[k_CRegy]*(All.cf_a3inv/All.cf_atime);
+#endif
+    bhat_dot_CR_Pgrad = dot(b0, p0);
+    double beta=return_CRbin_beta_factor(target_bin_centering_for_CR_quantities,k_CRegy,cell), Omega_gyro=beta*(0.00898734*b_muG/R_CR_GV) * UNIT_TIME_IN_CGS, r_L=beta*C_LIGHT_CODE/Omega_gyro, kappa_0=r_L*beta*C_LIGHT_CODE;
+    double x_LL = DMAX( r_L / L_scale, EPSILON_SMALL ), vA_code=Get_Gas_ion_Alfven_speed_i(target, pp, cell), k_turb=1./L_scale, k_L=1./r_L;
+
+    if(mode==1) {f_QLT = 100;}
+    fturb_multiplier = pow(M_A,3./2.);
+    if(mode==2) {fturb_multiplier *= 100.;}
+    if(mode==3) {fturb_multiplier = pow(M_A,3./2.) * 1./(pow(M_A,1./2.)*pow(x_LL,1./6.));}
+    if(mode==4) {fturb_multiplier = pow(M_A,3./2.) / pow(x_LL,1./10.);}
+
+    double U0bar_grain=3., rhograin_int_cgs=1., fac_grain=R_CR_GV*sqrt(n_cgs)*U0bar_grain/(b_muG*rhograin_int_cgs), f_grainsize = DMAX(8.e-4*pow(fac_grain*(temperature/1.e4),0.25), 3.e-3*sqrt(fac_grain)), Z_sol=1.;
+#ifdef METALS
+    Z_sol = pp[target].Metallicity[0]/0.014;
+#endif
+    double G_dust = vA_code*k_L * Z_sol * f_grainsize;
+    double RGV_dust_crit = 0.01 * (vA_code*UNIT_VEL_IN_KMS) / (1. + pow(cs_thermal*UNIT_VEL_IN_KMS/8.1,2));
+    if(R_CR_GV < RGV_dust_crit) {G_dust *= pow(R_CR_GV/RGV_dust_crit, 2);}
+    if(mode<0) {G_dust = 0;}
+    double G_ion_neutral = (5.77e-11 * n_cgs * (0.97*nh0 + 0.03*nHe0) * sqrt(temperature)) * UNIT_TIME_IN_CGS / sqrt(M_cr_mp);
+    double fac_turb = sqrt(k_turb*k_L) * fturb_multiplier;
+    double G_turb_plus_linear_landau = (vA_noion + sqrt(M_PI)*cs_thermal/4.) * fac_turb;
+    double G_adiabatic = 0.5*pp[target].Particle_DivVel*All.cf_a2inv;
+    double Gamma_NLL = (sqrt(M_PI)/8.) * cs_thermal / r_L;
+    double f_cas_ET = 7. * (vA_noion / (beta * C_LIGHT_CODE)) * log(1.+L_scale/r_L);
+    double S_ext_turb = f_cas_ET * vA_noion * fac_turb * M_A*M_A * (r_L/L_scale);
+    double S_ext_gri  = vA_code * fabs(bhat_dot_CR_Pgrad) / (e_B + MIN_REAL_NUMBER);
+    double Gamma_LIN = -(G_ion_neutral + G_turb_plus_linear_landau + G_dust + G_adiabatic);
+    double S_ext = S_ext_turb + S_ext_gri;
+
+    if(mode==5) {S_ext=S_ext_turb + S_ext_gri; Gamma_LIN=-DMAX(DMIN(fturb_multiplier,1.),100.)*vA_noion*k_turb*(0.+1.*pow(k_L/k_turb,0.25))*((e_CR+EPSILON_SMALL)/(e_B+EPSILON_SMALL));}
+    if(mode==6) {double S_lin = 9.0e-19*UNIT_LENGTH_IN_CGS * (1.+M_A) * sqrt(vA_noion*vA_noion + cs_thermal*cs_thermal) * pow(r_L*UNIT_LENGTH_IN_CGS/1.5e12 , -0.66);
+        S_ext = 0.1*S_ext_turb + 0.01*S_ext_gri; Gamma_LIN=S_lin - (G_ion_neutral+G_adiabatic+1.e-10*G_dust); Gamma_NLL += vA_noion/r_L;}
+    if(mode==7) {f_cas_ET=vA_noion/(0.007 * C_LIGHT_CODE); S_ext_turb=f_cas_ET*vA_noion*fac_turb*M_A*M_A*pow(r_L/L_scale,2./3.); S_ext=S_ext_turb+S_ext_gri;}
+
+    double fac=0, f0 = Gamma_LIN/(2.*Gamma_NLL + MIN_REAL_NUMBER), f1 = 4.*Gamma_NLL*S_ext / (Gamma_LIN*Gamma_LIN + MIN_REAL_NUMBER);
+    if(f0>0) {fac=f0*(1.+sqrt(1.+f1));} else {if(f1>0.1) {fac=f0*(1.-sqrt(1.+f1));} else {fac=(S_ext/(fabs(Gamma_LIN)+MIN_REAL_NUMBER))*(1.-f1/4.);}}
+    double gyro_avg_factor = 3./4.;
+    return (kappa_0 / fac) * (4./(3.*M_PI*gyro_avg_factor)) * (UNIT_VEL_IN_CGS*UNIT_LENGTH_IN_CGS);
+}
+
+KOKKOS_INLINE_FUNCTION double diffusion_coefficient_extrinsic_turbulence(int mode, int target, int k_CRegy, double M_A, double L_scale, double b_muG,
+    double vA_noion, double rho_cgs, double temperature, double cs_thermal, double nh0, double nHe0, double f_ion, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    (void)target; (void)nHe0; (void)f_ion; (void)pp;
+    double f_cas_ET=MAX_REAL_NUMBER, EPSILON_SMALL=1.e-50, h0_kpc=L_scale*UNIT_LENGTH_IN_KPC;
+    if(mode <= 0)
+    {
+        f_cas_ET = 0.007 * C_LIGHT_CODE / vA_noion;
+        if(mode==-2) {f_cas_ET = 1;}
+    }
+    if(mode >= 0)
+    {
+        int target_bin_centering_for_CR_quantities = -1;
+        double R_CR_GV=return_CRbin_CR_rigidity_in_GV(target_bin_centering_for_CR_quantities,k_CRegy,cell);
+        double n1=rho_cgs/PROTONMASS_CGS, T4=temperature/1.e4, fcasET_colless = 0.04*cs_thermal/vA_noion;
+        double fcasET_viscBrg = 0.03*pow(EPSILON_SMALL + M_A,4./3.)*T4/pow(EPSILON_SMALL + b_muG*h0_kpc*n1*R_CR_GV*T4,1./6.);
+        double fcasET_viscMol = 0.41*pow(EPSILON_SMALL + M_A,4./3.)*nh0/pow(EPSILON_SMALL + b_muG*h0_kpc*n1*R_CR_GV/(EPSILON_SMALL + T4),1./6.);
+        double f_cas_ET_fast = fcasET_colless + fcasET_viscBrg + fcasET_viscMol;
+        double fast_gyrores_dampingsuppression = 1.;
+        double beta_half = cs_thermal / vA_noion; if(beta_half > 1.) {fast_gyrores_dampingsuppression=0;} else {fast_gyrores_dampingsuppression*=exp(-beta_half*beta_half*beta_half);}
+        double f_neutral_crit = 0.001 * pow(T4,0.25) / (pow(n1*beta_half*beta_half,0.75) * sqrt(h0_kpc));
+        if(nh0 > 2.*f_neutral_crit) {fast_gyrores_dampingsuppression=0;} else {fast_gyrores_dampingsuppression*=exp(-(nh0*nh0*nh0*nh0)/(f_neutral_crit*f_neutral_crit*f_neutral_crit*f_neutral_crit));}
+        if(mode==2) {fast_gyrores_dampingsuppression=0; f_cas_ET_fast = 0.0009 * pow(R_CR_GV*h0_kpc*h0_kpc/b_muG,1./3.)/(M_A*M_A);}
+        if(mode==3) {fast_gyrores_dampingsuppression=0; f_cas_ET_fast = 0.003 * (h0_kpc + 0.1*pow(R_CR_GV*h0_kpc*h0_kpc/b_muG,1./3.)/(M_A*M_A) + 2.4e-7*R_CR_GV/b_muG);}
+        f_cas_ET = 1./(EPSILON_SMALL + 1./(EPSILON_SMALL+f_cas_ET) + fast_gyrores_dampingsuppression / (EPSILON_SMALL+f_cas_ET_fast));
+    }
+    return 1.e32 * h0_kpc / (EPSILON_SMALL + M_A*M_A) * f_cas_ET;
+}
+
+KOKKOS_INLINE_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
+#ifdef MAGNETIC
+    Vec3<double> Bvec_tmp = cell[i].Bfield(); double B2_tot = Bvec_tmp.norm_sq(); CRPressureGradMag = dot(Bvec_tmp, cell[i].Gradients.CosmicRayPressure[k_CRegy]);
+    CRPressureGradMag = sqrt((1.e-40 + CRPressureGradMag*CRPressureGradMag) / (1.e-46 + B2_tot));
+#endif
+    double L_gradient_min = pp[i].Get_Particle_Size() * All.cf_atime;
+    double L_gradient_max = DMAX(1000.*L_gradient_min, 500.0*pp[i].KernelRadius*All.cf_atime);
+    double nH_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
+    double L_mean_free_path = (3.e25 / nH_cgs) / UNIT_LENGTH_IN_CGS;
+    L_gradient_max = DMIN(L_gradient_max, L_mean_free_path);
+
+    double CRPressureGradScaleLength = Get_Gas_CosmicRayPressure(i, k_CRegy, cell) / CRPressureGradMag * All.cf_atime;
+    if(CRPressureGradScaleLength > 0) {CRPressureGradScaleLength = 1.0/(1.0/CRPressureGradScaleLength + 1.0/L_gradient_max);} else {CRPressureGradScaleLength=0;}
+    CRPressureGradScaleLength = sqrt(L_gradient_min*L_gradient_min + CRPressureGradScaleLength*CRPressureGradScaleLength);
+    return CRPressureGradScaleLength;
+}
+
+#if ((CRFLUID_DIFFUSION_MODEL <= 0) || (CRFLUID_DIFFUSION_MODEL == 8))
 #define CRFLUID_DIFFUSION_SIMPLE_DEVICE
 /* Device-callable cosmic-ray diffusion coefficient assignment for models 0, 8, and <0
  * (all dependencies are device-callable, allowing fusion into the transport gradient kernel). */
@@ -2348,4 +2532,107 @@ KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple(int i, struct parti
     }
 }
 #endif
+
+KOKKOS_INLINE_FUNCTION void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#ifdef CRFLUID_DIFFUSION_SIMPLE_DEVICE
+    CR_assign_diffusion_coeff_simple(i, pp, cell);
+    return;
+#else
+    int k_CRegy; double DiffusionCoeff, CR_kappa_streaming, CRPressureGradScaleLength, v_streaming;
+#if (CRFLUID_DIFFUSION_MODEL > 0) && (CRFLUID_DIFFUSION_MODEL != 5) && (CRFLUID_DIFFUSION_MODEL != 8)
+    double cs_thermal, M_A, L_scale, vA_code, vA_noion, gizmo2gauss, Omega_per_GeV_ifveqc, Bmag, unit_kappa_code, b_muG, E_B, f_ion, temperature, EPSILON_SMALL;
+    unit_kappa_code=UNIT_VEL_IN_CGS*UNIT_LENGTH_IN_CGS; gizmo2gauss=UNIT_B_IN_GAUSS; f_ion=1; temperature=0; EPSILON_SMALL=1.e-50;
+    Bmag=2.*cell[i].Pressure*All.cf_a3inv; cs_thermal=sqrt(cell[i].soundspeed2_from_u(cell[i].InternalEnergyPred));
+#ifdef MAGNETIC
+    Vec3<double> B = cell[i].Bfield() * All.cf_a2inv; Bmag=B.norm_sq();
+#endif
+    Bmag=sqrt(DMAX(Bmag,0)); b_muG=Bmag*gizmo2gauss/1.e-6; b_muG=sqrt(b_muG*b_muG + 1.e-6); vA_code=sqrt(Bmag*Bmag/(cell[i].Density*All.cf_a3inv)); vA_noion=vA_code; E_B=0.5*Bmag*Bmag*(pp[i].Mass/(cell[i].Density*All.cf_a3inv));
+    Omega_per_GeV_ifveqc=(0.00898734*b_muG) * UNIT_TIME_IN_CGS;
+    (void)vA_code; (void)E_B; (void)Omega_per_GeV_ifveqc;
+    double rho_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+    double nh0 = 0, nHe0 = 0;
+#ifdef COOLING
+    double ne=1, nhp=0, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
+    temperature = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, pp, cell); rho_cgs=rho*UNIT_DENSITY_IN_CGS;
+    f_ion = DMIN(DMAX(DMAX(DMAX(1-nh0, nhp), ne/1.2), 1.e-8), 1.);
+#ifdef RT_CHEM_PHOTOION_HE
+    nHe0 = cell[i].HeI;
+#else
+    nHe0 = yhelium(i, pp) * nh0;
+#endif
+#endif
+    M_A = Get_AlfvenMachNumber_Local_pp(i, vA_noion, 0, pp, cell);
+    L_scale = pp[i].Get_Particle_Size()*All.cf_atime;
+    (void)cs_thermal; (void)M_A; (void)L_scale; (void)b_muG; (void)vA_noion; (void)rho_cgs; (void)temperature; (void)nh0; (void)nHe0; (void)f_ion; (void)unit_kappa_code; (void)EPSILON_SMALL;
+#endif
+
+#ifdef MAGNETIC
+    const Vec3<double> cr_grad_Bvec = cell[i].Bfield();
+    const double cr_grad_B2_inv = 1.0 / (1.e-46 + cr_grad_Bvec.norm_sq());
+#endif
+    const double cr_L_grad_min = pp[i].Get_Particle_Size() * All.cf_atime;
+    const double cr_L_grad_min_sq = cr_L_grad_min * cr_L_grad_min;
+    const double cr_nH_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
+    const double cr_L_grad_max = DMIN(DMAX(1000. * cr_L_grad_min, 500.0 * pp[i].KernelRadius * All.cf_atime), (3.e25 / cr_nH_cgs) / UNIT_LENGTH_IN_CGS);
+    const double cr_inv_L_grad_max = 1.0 / cr_L_grad_max;
+
+    for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++)
+    {
+        v_streaming=0; DiffusionCoeff=0; CR_kappa_streaming=0; (void)v_streaming;
+        {
+#ifdef MAGNETIC
+            double gdotB = dot(cr_grad_Bvec, cell[i].Gradients.CosmicRayPressure[k_CRegy]);
+            double CRPressureGradMag = sqrt((1.e-40 + gdotB * gdotB) * cr_grad_B2_inv);
+#else
+            double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
+#endif
+            double L_tmp = Get_Gas_CosmicRayPressure(i, k_CRegy, cell) / CRPressureGradMag * All.cf_atime;
+            if(L_tmp > 0) {L_tmp = 1.0 / (1.0 / L_tmp + cr_inv_L_grad_max);} else {L_tmp = 0;}
+            CRPressureGradScaleLength = sqrt(cr_L_grad_min_sq + L_tmp * L_tmp);
+        }
+#if (CRFLUID_DIFFUSION_MODEL == 3)
+        DiffusionCoeff = (3.e29/unit_kappa_code) * (1.-f_ion + f_ion/30.);
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 4)
+        double ni_m3=f_ion*(rho_cgs/PROTONMASS_CGS)/1.e-3, T6=temperature/1.e6, Lturbkpc=L_scale*UNIT_LENGTH_IN_KPC, Lgradkpc=CRPressureGradScaleLength*UNIT_LENGTH_IN_KPC, h0_fac=0.1*pp[i].Get_Particle_Size()*All.cf_atime*All.cf_a2inv*UNIT_VEL_IN_KMS, dv2_10=cell[i].Gradients.Velocity.frobenius_norm_sq()*h0_fac*h0_fac;
+        double ecr_14 = cell[i].CosmicRayEnergyPred[k_CRegy] * (cell[i].Density*All.cf_a3inv/pp[i].Mass) * UNIT_PRESSURE_IN_CGS / 1.0e-14;
+        v_streaming = Get_Gas_ion_Alfven_speed_i(i, pp, cell);
+        CR_kappa_streaming = GAMMA_COSMICRAY(k_CRegy) * CRPressureGradScaleLength * (v_streaming + (1./UNIT_VEL_IN_KMS)*(4.1*pow(MIN_REAL_NUMBER+ni_m3*T6,0.25)/pow(MIN_REAL_NUMBER+ecr_14*Lgradkpc,0.5) + 1.2*pow(MIN_REAL_NUMBER+dv2_10*ni_m3,0.75)/(MIN_REAL_NUMBER+ecr_14*sqrt(Lturbkpc))));
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 5)
+        v_streaming = cell[i].fast_MHD_wavespeed();
+        CR_kappa_streaming = GAMMA_COSMICRAY(k_CRegy) * v_streaming * CRPressureGradScaleLength;
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 1) || (CRFLUID_DIFFUSION_MODEL == 2) || (CRFLUID_DIFFUSION_MODEL == 7)
+        int scatter_modes = 0;
+#if (CRFLUID_DIFFUSION_MODEL==1)
+        scatter_modes = -1;
+#endif
+#if (CRFLUID_DIFFUSION_MODEL==2)
+        scatter_modes = 1;
+#endif
+#if defined(CRFLUID_SET_ET_MODEL)
+        scatter_modes = CRFLUID_SET_ET_MODEL;
+#endif
+        DiffusionCoeff = diffusion_coefficient_extrinsic_turbulence(scatter_modes,i,k_CRegy,M_A,L_scale,b_muG,vA_noion,rho_cgs,temperature,cs_thermal,nh0,nHe0,f_ion, pp, cell) / unit_kappa_code;
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 6) || (CRFLUID_DIFFUSION_MODEL == 7)
+        int target_bin_centering_for_CR_quantities = -1;
+        double Omega_gyro_ifveqc=(0.00898734*b_muG/return_CRbin_CR_rigidity_in_GV(target_bin_centering_for_CR_quantities,k_CRegy,cell)) * UNIT_TIME_IN_CGS, r_L=C_LIGHT_CODE/Omega_gyro_ifveqc, kappa_0=r_L*C_LIGHT_CODE;
+        CR_kappa_streaming = diffusion_coefficient_self_confinement(CRFLUID_SET_SC_MODEL,i,k_CRegy,M_A,L_scale,b_muG,vA_noion,rho_cgs,temperature,cs_thermal,nh0,nHe0,f_ion, pp, cell) / unit_kappa_code;
+        if(!isfinite(CR_kappa_streaming)) {CR_kappa_streaming = 1.e30/unit_kappa_code;}
+        CR_kappa_streaming = DMIN( DMAX( DMIN(DMAX(CR_kappa_streaming,kappa_0) , 1.0e10*GAMMA_COSMICRAY(k_CRegy) * CRPressureGradScaleLength*CRFLUID_REDUCED_C_CODE(k_CRegy)) , 1.e25/unit_kappa_code ) , 1.e34/unit_kappa_code );
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 7)
+        CR_kappa_streaming = 1. / (EPSILON_SMALL +  1./(CR_kappa_streaming+EPSILON_SMALL) + 1./(DiffusionCoeff+EPSILON_SMALL) ); DiffusionCoeff=0; if(!isfinite(CR_kappa_streaming)) {CR_kappa_streaming = 1.e30/unit_kappa_code;}
+        CR_kappa_streaming = DMIN( DMAX( CR_kappa_streaming , kappa_0 ) , 1.0e10*GAMMA_COSMICRAY(k_CRegy) * CRPressureGradScaleLength*CRFLUID_REDUCED_C_CODE(k_CRegy) ); CR_kappa_streaming = DMIN( DMAX( CR_kappa_streaming , 1.e25/unit_kappa_code ) , 1.e34/unit_kappa_code );
+#endif
+        DiffusionCoeff = DiffusionCoeff + CR_kappa_streaming;
+        if((DiffusionCoeff<=0)||(isnan(DiffusionCoeff))) {DiffusionCoeff=0;}
+        cell[i].CosmicRayDiffusionCoeff[k_CRegy] = DiffusionCoeff;
+    }
+#endif /* CRFLUID_DIFFUSION_SIMPLE_DEVICE */
+}
+#endif /* COSMIC_RAY_FLUID */
 

@@ -1340,7 +1340,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                          csr_pairs_now, transport_sub,
                                          grad_weights, grad_weight_pairs,
                                          run_on_host, update_gas_and_ir_kappas);
-#if (defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE))
+#if (defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED))
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
@@ -1349,7 +1349,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
 #if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
             rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
 #endif
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
             for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
             if(CellP[i].Density > 0 && P[i].Mass > 0) {
                 CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
@@ -2237,6 +2237,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                         G, pass, limiter, mass_i, rho_i, psize,
                         rad_e_arg, rad_flux_arg, et_arg, rad_kappa_arg, rad_flux_lim_arg);
                 }
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
+                if(ip) {
+                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP_canon[i].CosmicRayDiffusionCoeff[k] = 0; }
+                    if(CellP_canon[i].Density > 0 && P_canon[i].Mass > 0) {
+                        CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P_canon, CellP_canon);
+                    }
+                }
+#endif
                 (void)P_canon; (void)d_in; (void)d_out;
             });
             Kokkos::fence("grad_gpu_finalize");
@@ -2292,6 +2300,20 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #endif
             };
             (void) grad_stream_d2h_scatter(d_out, act_host, n_act, unpack_out);
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+                for(int aa = 0; aa < n_act; aa++) {
+                    const int i = act_host[aa];
+                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
+                    if(CellP[i].Density > 0 && P[i].Mass > 0) {
+                        CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
+                    }
+                }
+            }
+#endif
             gpu_particles_arena_invalidate();
         }
     }
@@ -2390,6 +2412,12 @@ void hydro_gradient_calc(void)
         const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
         const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
         int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
+        /* On coherent CPU+GPU machines (GH200/GB200) running in host system-memory (ATS) mode,
+         * device gradient kernels would read/write host-resident P[]/CellP[] across NVLink-C2C
+         * from multiple ranks per GPU; keep those calls on local host OpenMP threads. */
+        if(gizmo_gpu_memory_is_host_coherent() && !gizmo_particle_storage_is_device_resident()) {
+            local_ready = 0;
+        }
 #ifdef EOS_ELASTIC
         if(!in_place) { local_ready = 0; }
 #endif

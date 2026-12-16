@@ -22,6 +22,9 @@
 #include "../solids/grain_helper_functions.h"
 #endif
 #endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#endif
 
 /*! \file timestep.c
  *  routines for assigning new timesteps
