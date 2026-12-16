@@ -9,6 +9,7 @@
    Device-safe: plain functions over flat arrays, no STL, no recursion, no MPI; loops have independent iterations
    (Kokkos::parallel_for / parallel_reduce). */
 #include <stdint.h>
+#include "../../declarations/gpu_rng.h" /* gizmo_child_identity_parent */
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
@@ -27,14 +28,13 @@ KOKKOS_INLINE_FUNCTION int hbt_key_cmp(hbt_key_t a, hbt_key_t b)
 
 KOKKOS_INLINE_FUNCTION int hbt_key_equal(hbt_key_t a, hbt_key_t b) {return (a.id == b.id) && (a.child == b.child);}
 
-/* highest set bit of x, -1 for x = 0 */
-KOKKOS_INLINE_FUNCTION int hbt_top_bit(uint64_t x) {int b = -1; while(x) {x >>= 1; b++;} return b;}
 
-/* parent key of a split or spawned particle; returns 0 for an original particle (child 0) */
+/* parent key of a split or spawned particle; returns 0 for an original particle (child 0) and for a top-bit child number */
 KOKKOS_INLINE_FUNCTION int hbt_key_parent(hbt_key_t k, hbt_key_t *parent)
 {
-    if(k.child == 0) {return 0;}
-    *parent = hbt_key_make(k.id, k.child ^ (((uint64_t)1) << hbt_top_bit(k.child)));
+    uint64_t parent_child = 0, parent_generation = 0;
+    if(!gizmo_child_identity_parent(k.child, &parent_child, &parent_generation)) {return 0;}
+    *parent = hbt_key_make(k.id, parent_child);
     return 1;
 }
 

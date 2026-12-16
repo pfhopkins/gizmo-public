@@ -201,6 +201,54 @@ GIZMO_RNG_INLINE uint64_t gizmo_gpu_rand_poisson(uint64_t key, uint64_t counter,
     return (x > 0) ? (uint64_t)(x + 0.5) : 0;
 }
 
+/* Child numbers of split cells and spawned stars: unique within one ID. ID_generation holds two parts: its low 6 bits p are the
+   first free bit of this particle's number range (all numbers child + m 2^p are its own and its descendants'), the rest k counts
+   the children made since p stopped at 31. The first 31 children get one bit each, as before (child + 2^p; generation p + 1).
+   Later ones get the Elias-gamma code of k at bit p (1, 3, 3, 5 ... bits), 65535 per cell; each child's range starts above its
+   code. With no bit left the number comes from the top-bit range (hash of the parent plus k): distinct among the children of
+   one parent, but between two parents of one ID unique with probability only (about 2^-38 per pair with 2^24 children each), and
+   without a recoverable parent. Returns 0, 1 for a top-bit number, 2 if the counter is full (nothing assigned). */
+template <class P_t> inline int gizmo_assign_child_identity(P_t &parent, P_t &child)
+{
+    const uint64_t c = (uint64_t) parent.ID_child_number, g = (uint64_t) parent.ID_generation;
+    const int p = (int) (g & 63); uint64_t k = g >> 6;
+    if(p < 31) {child.ID_child_number = (decltype(child.ID_child_number)) (c + ((uint64_t) 1 << p)); parent.ID_generation = p + 1; child.ID_generation = p + 1; return 0;}
+    if(++k >= ((uint64_t) 1 << 24)) {return 2;}
+    int N = 0, top = 0; while((k >> (N + 1)) != 0) {N++;}
+    if(p + 2 * N + 1 <= 63)
+    {
+        const uint64_t code = ((uint64_t) 1 << N) | ((k - ((uint64_t) 1 << N)) << (N + 1));
+        child.ID_child_number = (decltype(child.ID_child_number)) (c + (code << p)); child.ID_generation = p + 2 * N + 1;
+    }
+    else
+    {
+        const uint64_t base = gizmo_rng_particle_identity((uint64_t) parent.ID, c, 0) >> 1;
+        child.ID_child_number = (decltype(child.ID_child_number)) (((uint64_t) 1 << 63) | ((base + k) & (((uint64_t) 1 << 63) - 1))); child.ID_generation = 63; top = 1;
+    }
+    parent.ID_generation = (decltype(parent.ID_generation)) (p + 64 * k);
+    return top;
+}
+
+/* The parent of a child number: its number and its generation just before this birth. Returns 0 for an original particle
+   (child number 0) and for a top-bit number (the group finder then cannot follow it through its parent). Below 2^31 the parent is the number with its highest bit cleared, as before. */
+GIZMO_RNG_INLINE int gizmo_child_identity_parent(uint64_t child, uint64_t *parent_child, uint64_t *parent_generation)
+{
+    if(child == 0 || (child >> 63)) {return 0;}
+    int pos = 0;
+    for(;;)
+    {
+        int z = 0, start; while(((child >> (pos + z)) & 1) == 0) {z++;}
+        if(pos + z < 31) {start = pos; *parent_generation = (uint64_t) (pos + z); pos += z + 1;}
+        else
+        {
+            if(pos < 31) {pos = 31; z = 0; while(((child >> (pos + z)) & 1) == 0) {z++;}}
+            const uint64_t kk = ((uint64_t) 1 << z) | ((child >> (pos + z + 1)) & (((uint64_t) 1 << z) - 1));
+            start = pos; *parent_generation = (uint64_t) pos + 64 * (kk - 1); pos += 2 * z + 1;
+        }
+        if(pos >= 64 || (child >> pos) == 0) {*parent_child = child & (((uint64_t) 1 << start) - 1); return 1;}
+    }
+}
+
 /* The random-number key of one particle that stays fixed while it moves: its identity and its type. It
    changes only when the particle's type, child number or generation does, and so serves draws that must
    not change from step to step. Works on any particle structure carrying these fields. */

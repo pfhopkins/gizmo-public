@@ -518,10 +518,7 @@ void star_formation_parent_routine(void)
                         if(NextInTimeBin[i] >= 0) {PrevInTimeBin[NextInTimeBin[i]] = i_star;}
                         NextInTimeBin[i] = i_star;
                         if(LastInTimeBin[P[i].TimeBin] == i) {LastInTimeBin[P[i].TimeBin] = i_star;}
-                        P[i_star].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); // particle 'i' retains its child number; this ensures uniqueness
-                        P[i].ID_generation = P[i].ID_generation + 1;
-                        if(P[i].ID_generation > 30) {P[i].ID_generation=0;} // roll over at 32 generations (unlikely to ever reach this)
-                        P[i_star].ID_generation = P[i].ID_generation; // ok, all set!
+                        assign_child_identity(i, i_star); // particle 'i' retains its child number; the new one gets a number unique within this ID
                         P[i_star].Mass = mass_of_star; /* i_star = NumPart+stars_spawned (>= MaxPartGas); no CellP[i_star] write — CellP[] is sized All.MaxPartGas */
                         P[i].Mass -= P[i_star].Mass; CellP[i].Mass = P[i].Mass; /* i is still gas here */
                         if(P[i].Mass<0) {P[i].Mass=0;} CellP[i].Mass = P[i].Mass;
@@ -848,6 +845,7 @@ void star_formation_parent_routine(void)
     
     
     
+    report_child_identity_top_bit();
     {   /* every count this pass changed, in one reduction */
         long long local[3] = {stars_spawned, stars_converted, num_sink_formed}, total[3];
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
