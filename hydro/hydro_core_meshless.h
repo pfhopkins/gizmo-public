@@ -235,6 +235,13 @@
                 }
             }
         } // closes loop of alternative reconstructions if invalid pressures are found //
+#ifdef MAGNETIC
+        /* A vacuum-trapped face touching a spawned (jet/wind/ejecta) cell books B_n = 0. Spawned cells are launched
+           supersonically into their surroundings, so their faces are often trapped (no fluxes), and a kept B_n is then the
+           only coupling across them: at jet launch it amplifies the field around the sink by orders of magnitude, even in a
+           run started with B = 0. */
+        if(Riemann_out.vacuum_trapped && (Riemann_out.P_M > 0) && (local.IsSpawnedCell || is_spawned_cell(j))) {Riemann_out.B_normal_corrected = 0;}
+#endif
         
         /* --------------------------------------------------------------------------------- */
         /* Calculate the fluxes (EQUATION OF MOTION) -- all in physical units -- */
