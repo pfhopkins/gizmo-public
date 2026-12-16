@@ -404,6 +404,7 @@
 #define CPU_HIIHEATING     31
 #define CPU_PHOTOION_PER_DIRECTION CPU_HIIHEATING  /* its own bucket: the build refuses GALSF_FB_FIRE_RT_HIIHEATING beside it */
 #define CPU_LOCALWIND      32
+#define CPU_STELLA_RADPRESSURE CPU_LOCALWIND  /* its own bucket: GALSF_FB_FIRE_RT_LOCALRP is refused beside it */
 #define CPU_COOLSFRIMBAL   33
 #define CPU_AGSDENSCOMPUTE 34
 #define CPU_AGSDENSWAIT    35

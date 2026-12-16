@@ -1164,7 +1164,11 @@ void open_outputfiles(void)
 #else
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
 #endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE)
+    fprintf(FdBalance, "Stella radp    = '%c' / '%c'\n", CPU_Symbol[CPU_STELLA_RADPRESSURE], CPU_SymbolImbalance[CPU_STELLA_RADPRESSURE]);
+#else
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
+#endif
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
     fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
     fprintf(FdBalance, "Transport-ghost= '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_GHOST], CPU_SymbolImbalance[CPU_TRANSPORT_GHOST]);

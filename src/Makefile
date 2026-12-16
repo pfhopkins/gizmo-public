@@ -1371,6 +1371,10 @@ ifeq (GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION,$(findstring GALSF_RESOLVEDISM_PH
 GPU_OBJS += galaxy_sf/photoion_per_direction.o
 INCL     += galaxy_sf/photoion_per_direction.h
 endif
+ifeq (GALSF_RESOLVEDISM_RADPRESSURE,$(findstring GALSF_RESOLVEDISM_RADPRESSURE,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/stella_radpressure.o
+INCL     += galaxy_sf/stella_radpressure_loop.h
+endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
 # (nuclear_physics_functions.h, included by nuclear.cc) so no separate physics .o is needed.
@@ -1497,6 +1501,8 @@ nuclear/nuclear.o: nuclear/nuclear.cc nuclear/nuclear_physics_functions.h $(INCL
 galaxy_sf/stellar_evolution_tables.o: galaxy_sf/stellar_evolution_tables.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 galaxy_sf/photoion_per_direction.o: galaxy_sf/photoion_per_direction.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/stella_radpressure.o: galaxy_sf/stella_radpressure.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

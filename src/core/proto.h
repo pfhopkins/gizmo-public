@@ -1590,6 +1590,10 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pv
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
 void radiation_pressure_winds_consolidated(void);
 #endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+void stella_radiation_pressure(void);
+int stella_radp_star_shines(int i);
+#endif
 
 #if defined(SINK_PARTICLES)
 #endif

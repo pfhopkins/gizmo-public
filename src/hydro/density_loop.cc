@@ -92,6 +92,9 @@ int density_isactive(int n)
 #endif
 #endif
 
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+        if(stella_radp_star_shines(n)) return 1; /* its radiation pressure needs a fresh kernel, comoving or not */
+#endif
 #if defined(GALSF)
         if(P[n].DensityAroundParticle <= 0) return 1;
         if(host_all->ComovingIntegrationOn == 0)
@@ -170,7 +173,7 @@ std::vector<int> density_build_active_list(void)
     std::vector<int> active_list_concat;
     if (n_act <= 0) { return active_list_concat; }
 
-#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE) /* stella_radp_star_shines reads the stellar tables on the host */
     if (gizmo_particle_storage_is_device_resident()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
     {

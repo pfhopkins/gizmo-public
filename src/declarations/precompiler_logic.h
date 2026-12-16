@@ -2326,8 +2326,11 @@
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
 #error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
 #endif
-#if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
 #error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
+#endif
+#if defined(GALSF_FB_FIRE_RT_LOCALRP)
+#error "GALSF_RESOLVEDISM: single stars have their own radiation pressure on dust (GALSF_RESOLVEDISM_RADPRESSURE); GALSF_FB_FIRE_RT_LOCALRP would push the gas with the rates of a stellar population"
 #endif
 /* single stars shine with the band luminosities of the stellar tables (radiation/rt_functions.h); bands without a table column are refused */
 #if (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
@@ -2342,6 +2345,12 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: its time bucket (CPU_PHOTOION_PER_DIRECTION) is the HII-heating slot; GALSF_FB_FIRE_RT_HIIHEATING cannot be on beside it"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the sources are single stars with table luminosities (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && defined(RT_RAD_PRESSURE_FORCES)
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the M1 radiation transport pushes the gas itself (RT_RAD_PRESSURE_FORCES); set RT_DISABLE_RAD_PRESSURE or leave this flag off"
 #endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
