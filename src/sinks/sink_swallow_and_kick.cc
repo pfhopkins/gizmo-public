@@ -26,6 +26,7 @@
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
 #include "../core/wakeup_sidecar.h"
+#include "../core/predict_functions.h"
 #include "sink_functions.h"
 #include "sink_swk_loop.h"
 #include "../declarations/gpu_rng.h"
@@ -281,6 +282,25 @@ bool fire_sn_spawn_ready(int i)
 }
 #endif
 
+double sink_spawnable_wind_mass(int i)
+{
+    const double bank = *active_unspawned_mass_ptr(i);
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    if(P[i].Type == 5) {
+        // Only dynamical mass already present on the sink can be ejected.
+        double spendable = P[i].Mass;
+#if defined(SINK_SWALLOWGAS) || defined(SINK_GRAVCAPTURE_GAS)
+        spendable -= P[i].Sink_Mass;
+#ifdef SINK_ALPHADISK_ACCRETION
+        spendable -= P[i].Sink_Mass_Reservoir;
+#endif
+#endif
+        return DMIN(bank, DMAX(0., spendable));
+    }
+#endif
+    return bank;
+}
+
 void spawn_sink_wind_feedback(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
@@ -313,7 +333,7 @@ void spawn_sink_wind_feedback(void)
         if((NumPart+n_particles_split+(int)(2.*(SINK_WIND_SPAWN+0.1)) < nmax) && (ptype_can_spawn==1)) // basic condition: particle is a 'spawner' (sink), and code can handle the event safely without crashing.
         {
             int sink_eligible_to_spawn = 0; // flag to check eligibility for spawning
-            if(*active_unspawned_mass_ptr(i) >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn, in whichever reservoir currently holds the discrete-spawn channel
+            if(sink_spawnable_wind_mass(i) >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn, in whichever reservoir currently holds the discrete-spawn channel
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             if(P[i].Type == 4) {sink_eligible_to_spawn = fire_sn_spawn_ready(i);}
 #endif
@@ -329,72 +349,52 @@ void spawn_sink_wind_feedback(void)
             if(sink_eligible_to_spawn)
             {
                 int dummy_gas_tag = -1;
-                double r2 = MAX_REAL_NUMBER;
-                const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
+                const Vec3<double> sink_position = P[i].Pos;
                 const int ng = N_gas;
-                MyIDType excluded_template_id = 0;
+                MyIDType wind_template_id = 0;
 #ifndef SINGLE_STAR_SINK_DYNAMICS
-                /* A BH launch must not clone an earlier wind cell. Using the
-                 * nearest ejecta places a new shell inside the previous one
-                 * and seeds its fluid state from the resulting pileup. */
-                if(P[i].Type == 5) {excluded_template_id = All.SpawnedWindCellID;}
+                if(P[i].Type == 5) {wind_template_id = All.SpawnedWindCellID;}
 #endif
-                int gpu_best_j = -1;
-                if(gizmo_gpu_find_nearest_gas(px, py, pz, ng, excluded_template_id, &gpu_best_j))
+                if(!gizmo_gpu_find_nearest_gas(sink_position[0], sink_position[1], sink_position[2],
+                                               ng, wind_template_id, &dummy_gas_tag))
                 {
-                    dummy_gas_tag = gpu_best_j;
-                }
-                else
+                    // Prefer ambient gas. If this rank has none, a wind cell
+                    // supplies storage only, never the fallback launch scale.
+                    const auto candidate = [&](int j) -> SinkWindTemplate {
+                        if(P[j].Type != 0 || P[j].Mass <= 0 || CellP[j].Density <= 0 ||
+                           CellP[j].recent_refinement_flag != 0) {return {};}
+                        Vec3<double> separation = P[j].Pos - sink_position;
+                        nearest_xyz(separation, -1);
+                        return {separation.norm_sq(), j, wind_template_id != 0 && P[j].ID == wind_template_id};
+                    };
+                    SinkWindTemplate best;
 #ifdef _OPENMP
-                if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
-                {
-                    const int nthr = omp_get_max_threads();
-                    std::vector<double> t_r2((size_t) nthr, MAX_REAL_NUMBER);
-                    std::vector<int> t_idx((size_t) nthr, -1);
+                    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
+                    {
+                        const int nthr = omp_get_max_threads();
+                        std::vector<SinkWindTemplate> thread_best((size_t)nthr);
 #pragma omp parallel num_threads(nthr)
-                    {
-                        const int tid = omp_get_thread_num();
-                        double best_r2 = MAX_REAL_NUMBER;
-                        int best_j = -1;
+                        {
+                            SinkWindTemplate local;
 #pragma omp for schedule(static)
-                        for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
-                        {
-                            if(P[j].Type == 0 && P[j].Mass > 0 && CellP[j].Density > 0 && CellP[j].recent_refinement_flag == 0 &&
-                               (excluded_template_id == 0 || P[j].ID != excluded_template_id))
-                            {
-                                Vec3<double> separation{P[j].Pos[0] - px, P[j].Pos[1] - py, P[j].Pos[2] - pz};
-                                nearest_xyz(separation, -1);
-                                const double dx2 = separation.norm_sq();
-                                if(dx2 < best_r2) {best_r2 = dx2; best_j = j;}
+                            for(int j = 0; j < ng; j++) {
+                                const auto c = candidate(j);
+                                if(c.better_than(local)) {local = c;}
                             }
+                            thread_best[(size_t)omp_get_thread_num()] = local;
                         }
-                        t_r2[(size_t) tid] = best_r2;
-                        t_idx[(size_t) tid] = best_j;
-                    }
-                    for(int t = 0; t < nthr; t++) {
-                        if(t_idx[(size_t) t] >= 0 && (t_r2[(size_t) t] < r2 || (t_r2[(size_t) t] == r2 && (dummy_gas_tag < 0 || t_idx[(size_t) t] < dummy_gas_tag)))) {
-                            r2 = t_r2[(size_t) t];
-                            dummy_gas_tag = t_idx[(size_t) t];
+                        for(const auto& c : thread_best) {
+                            if(c.better_than(best)) {best = c;}
                         }
-                    }
-                }
-                else
+                    } else
 #endif
-                {
-                    for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
                     {
-                        if(P[j].Type==0)
-                        {
-                            if((P[j].Mass>0) && (CellP[j].Density>0) && (CellP[j].recent_refinement_flag==0) &&
-                               (excluded_template_id == 0 || P[j].ID != excluded_template_id))
-                            {
-                                Vec3<double> separation{P[j].Pos[0] - px, P[j].Pos[1] - py, P[j].Pos[2] - pz};
-                                nearest_xyz(separation, -1);
-                                const double dx2 = separation.norm_sq();
-                                if(dx2 < r2) {r2=dx2; dummy_gas_tag=j;}
-                            }
+                        for(int j = 0; j < ng; j++) {
+                            const auto c = candidate(j);
+                            if(c.better_than(best)) {best = c;}
                         }
                     }
+                    dummy_gas_tag = best.index;
                 }
                 if(dummy_gas_tag >= 0)
                 {
@@ -632,17 +632,10 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 {
     if(ghost_require_no_live_pool_for_layout_change("sink_spawn_particle_wind_shell")) {return 0;}
     double *unspawned_mass_ptr = active_unspawned_mass_ptr(i); // whichever reservoir currently holds the discrete-spawn channel for this particle
-    double total_mass_in_winds = *unspawned_mass_ptr;
+    double total_mass_in_winds = sink_spawnable_wind_mass(i);
 #ifndef SINGLE_STAR_SINK_DYNAMICS
     const bool bh_wind = P[i].Type == 5;
-    if(bh_wind) {
-        // The disk and BH are not part of the mass available to spawn.
-        double held_mass = P[i].Sink_Mass;
-#ifdef SINK_ALPHADISK_ACCRETION
-        held_mass += P[i].Sink_Mass_Reservoir;
-#endif
-        total_mass_in_winds = DMIN(total_mass_in_winds, DMAX(0., P[i].Mass - held_mass));
-    }
+    const bool wind_only_template = bh_wind && P[dummy_cell_i_to_clone].ID == All.SpawnedWindCellID;
 #endif
     bool spawning_snia = false;
     bool distribute_ssp_balance = false;
@@ -751,9 +744,14 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     }
     double launch_kernel = P[i].KernelRadius;
 #ifndef SINGLE_STAR_SINK_DYNAMICS
-    /* The sink kernel can be filled with wind well inside the resolution of
-     * the ambient gas. Keep the launch scale tied to that ambient resolution. */
-    if(P[i].Type == 5) {launch_kernel = DMAX(launch_kernel, P[dummy_cell_i_to_clone].KernelRadius);}
+    if(bh_wind) {
+        /* A rank-local template can be far away. Use the sink's own physical
+         * resolution as the ceiling, even when the hydro kernel fills with
+         * ejecta or the rank has no ambient gas. */
+        const double source_scale = DMAX(launch_kernel, ForceSoftening_KernelRadius(i));
+        launch_kernel = wind_only_template ? source_scale :
+            DMAX(launch_kernel, DMIN(source_scale, P[dummy_cell_i_to_clone].KernelRadius));
+    }
 #endif
     double d_r = 0.25 * KERNEL_CORE_SIZE * launch_kernel;
     Vec3<double> template_separation = P[dummy_cell_i_to_clone].Pos - P[i].Pos;
@@ -764,7 +762,8 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     /* A single close ambient cell must not shrink the shell below the
      * resolution of the gas that supplies its initial fluid state. */
     if(bh_wind) {
-        radius_limit = DMAX(radius_limit, 0.25 * P[dummy_cell_i_to_clone].Get_Particle_Size());
+        radius_limit = wind_only_template ? d_r :
+            DMAX(radius_limit, 0.25 * P[dummy_cell_i_to_clone].Get_Particle_Size());
     }
 #endif
     d_r = DMIN(d_r, radius_limit);
@@ -978,6 +977,14 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         NeedToWakeupParticles_local = 1;
         /* this is a giant pile of variables to zero out. dont need everything here because we cloned a valid particle, but handy anyways */
         P[j].Particle_DivVel = 0; CellP[j].DtInternalEnergy = 0; CellP[j].HydroAccel = {}; P[j].GravAccel = {};
+        P[j].SwallowID = 0;
+        CellP[j].Gradients = {};
+#ifdef COSMIC_RAY_FLUID
+        CellP[j].Face_DivVel_ForAdOps = 0;
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+        CellP[j].Transport_Dt_Subcycle = 0;
+#endif
         P[j].NumNgb=cbrt(All.DesNumNgb); // this gets cube rooted at the end of the density loop, so take cbrt here
 #ifdef PMGRID
         P[j].GravPM = {};
@@ -1039,10 +1046,25 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = 0; CellP[j].Dt_Rad_E_gamma[k] = 0;
 #endif
-#if defined(RT_EVOLVE_FLUX)
-            int kdir; for(kdir=0;kdir<3;kdir++){CellP[j].Rad_Flux[k][kdir] = 0;}
+#if defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION)
+            CellP[j].Rad_Flux[k] = CellP[j].Rad_Flux_Pred[k] = {};
+#ifndef RT_COMPGRAD_EDDINGTON_TENSOR
+            CellP[j].Dt_Rad_Flux[k] = {};
+#endif
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+            for(int direction = 0; direction < N_RT_INTENSITY_BINS; direction++) {
+                CellP[j].Rad_Intensity[k][direction] = CellP[j].Rad_Intensity_Pred[k][direction] =
+                    CellP[j].Dt_Rad_Intensity[k][direction] = 0;
+            }
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
+            CellP[j].Dt_Rad_E_gamma_Work[k] = 0;
 #endif
         }
+#ifdef RT_INFRARED
+        CellP[j].Dt_Rad_E_gamma_T_weighted_IR = 0;
+#endif
 #endif
 #if defined(GALSF)
         P[j].StellarAge = All.Time; // use this attibute to save the gas cell's formation time for possible subsequent checks for special behavior on its first timestep
@@ -1086,7 +1108,20 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         
         // actually lay down position and velocities using coordinate basis
         get_wind_spawn_direction(i, j - (NumPart + num_already_spawned), mode, jy, jz, veldir, dpdir);
-        P[j].Pos = P[i].Pos + dpdir*d_r; P[j].Vel = P[i].Vel + veldir*(v_magnitude_physical*All.cf_atime); CellP[j].VelPred = P[j].Vel; // convert to code (comoving) velocity units
+        P[j].Pos = P[i].Pos + dpdir * d_r;
+        P[j].Vel = P[i].Vel + veldir * (v_magnitude_physical * All.cf_atime);
+        P[j].dp = {};
+        const auto folds = box_wrap_position_to_primary_image(P[j].Pos);
+#ifdef BOX_SHEARING
+        P[j].Vel[BOX_SHEARING_PHI_COORDINATE] +=
+            (folds.down_from_above - folds.up_from_below) * Shearing_Box_Vel_Offset;
+#else
+        (void)folds;
+#endif
+        CellP[j].VelPred = P[j].Vel;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        CellP[j].ParticleVel = P[j].Vel;
+#endif
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
         /* the clone inherited the template cell's factor, which belongs to a different position; this
            cell was assigned a timebin and Ti_begstep of its own above, so freeze its factor here at
@@ -1122,6 +1157,14 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
          * the compact_xyzh.h slot fresh-on-next-build. */
         gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);   /* its position and type are announced when it is inserted */
 #endif
+#endif
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        if(bh_wind) {
+            // Give the first drift a scale consistent with the launch shell.
+            P[j].KernelRadius = DMIN(launch_kernel, d_r / (0.25 * KERNEL_CORE_SIZE));
+            if(wind_only_template) {CellP[j].Density = 0;} // use the isolated-cell seed below
+            gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);
+        }
 #endif
         /* The density above is only a guess for the single timestep before this cell's first density
            pass, but it has to be positive and finite: a zero seed -- which is what the spawning sink

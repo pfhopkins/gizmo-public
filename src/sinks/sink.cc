@@ -355,13 +355,15 @@ void set_sink_mdot(int i, int n, double dt)
         if(r_roi > r_kernel) {ROI_resolved = 1;}
         if(ROI_resolved)
         {
-            double mgas_enc = SinkTempInfo[i].Mgas_in_Kernel + P[n].Sink_Mass_Reservoir;
-#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-            mgas_enc = SinkTempInfo[i].Mgas_available_for_riaf_inflow + P[n].Sink_Mass_Reservoir;
+            double gas_supply = SinkTempInfo[i].Mgas_in_Kernel;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            gas_supply = SinkTempInfo[i].Mgas_available_for_riaf_inflow;
 #endif
-            double omega_enc = sqrt(All.G * m_kernel / (r_kernel*r_kernel*r_kernel));
-            mdot_ROI = psi_magdisk * mgas_enc * omega_enc;
-            SinkTempInfo[i].mdot_reservoir = mdot_ROI;
+            const double omega_enc = sqrt(All.G * m_kernel / (r_kernel*r_kernel*r_kernel));
+            // Disk material can flow inward through the ROI, but it is
+            // already in the reservoir and cannot be credited as new gas.
+            mdot_ROI = psi_magdisk * (gas_supply + P[n].Sink_Mass_Reservoir) * omega_enc;
+            SinkTempInfo[i].mdot_reservoir = psi_magdisk * gas_supply * omega_enc;
         } else {
             double omega_enc = sqrt(All.G * P[n].Mass / (r_roi*r_roi*r_roi));
             double mdot_ROI_alt = psi_magdisk * P[n].Sink_Mass_Reservoir * omega_enc;
@@ -831,7 +833,7 @@ void sink_final_operations(void)
         P[n].unspawned_wind_mass += dm_wind;
         /* the same pair of calls the eligibility test in spawn_sink_wind_feedback() makes, so the two cannot
            disagree; pairing one reservoir with the other channel's cell mass would misjudge this by their ratio */
-        double n_unspawned = *active_unspawned_mass_ptr(n) / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(n)); // number of spawned gas cells that can be made from the mass in the reservoir
+        double n_unspawned = sink_spawnable_wind_mass(n) / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(n)); // number of spawned gas cells that can be made from the mass in the reservoir
         if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
 #endif
 
