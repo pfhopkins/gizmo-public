@@ -4558,15 +4558,52 @@ static Kokkos::DefaultExecutionSpace *gx_mode_d_copy_instance = NULL;
 static Kokkos::DefaultExecutionSpace *gx_mode_d_eval_instance = NULL;
 static GizmoGpuEvent gx_mode_d_eval_events[MODE_D_EVAL_EVENTS];
 static GizmoGpuEvent gx_mode_d_copy_events[MODE_D_COPY_EVENTS];
-static constexpr size_t GX_MODE_D_STAGING_ALLOC_BYTES = GX_MODE_D_STAGING_BYTES + 64;
+static size_t gx_mode_d_staging_slab_sz = 0;
+
+void gx_mode_d_staging_init_slab_bytes(void)
+{
+    if(gx_mode_d_staging_slab_sz != 0) {return;}
+    const int local_coh = gizmo_gpu_memory_is_host_coherent() ? 1 : 0;
+    int global_coh = local_coh;
+    if(NTask > 1) {
+        MPI_Allreduce(&local_coh, &global_coh, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    }
+    gx_mode_d_staging_slab_sz = global_coh
+        ? GX_MODE_D_STAGING_SLAB_BYTES_COHERENT
+        : GX_MODE_D_STAGING_SLAB_BYTES_DISCRETE;
+}
+
+size_t gx_mode_d_staging_slab_bytes(void)
+{
+    if(gx_mode_d_staging_slab_sz == 0) {
+        return gizmo_gpu_memory_is_host_coherent()
+            ? GX_MODE_D_STAGING_SLAB_BYTES_COHERENT
+            : GX_MODE_D_STAGING_SLAB_BYTES_DISCRETE;
+    }
+    return gx_mode_d_staging_slab_sz;
+}
+
+size_t gx_mode_d_staging_bytes(void)
+{
+    return gx_mode_d_staging_slab_bytes() * (size_t) GX_MODE_D_STAGING_SLABS_PER_ROLE * (size_t) GX_MODE_D_STAGING_ROLES;
+}
+
+size_t gx_mode_d_staging_max_message_bytes(void)
+{
+    return gx_mode_d_staging_slab_bytes() / 4;
+}
 
 int gx_mode_d_staging_acquire(void)
 {
     if(gx_mode_d_staging_base) {return 0;}
     if(gx_mode_d_staging_refused) {return 1;}
-    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_ALLOC_BYTES, "ngl_moded_staging");
+    const size_t slab_bytes = gx_mode_d_staging_slab_bytes();
+    const size_t total_bytes = slab_bytes * (size_t) GX_MODE_D_STAGING_SLABS_PER_ROLE * (size_t) GX_MODE_D_STAGING_ROLES;
+    const size_t alloc_bytes = total_bytes + 64;
+    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(alloc_bytes, "ngl_moded_staging");
     if(!gx_mode_d_staging_base) {return 1;}
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_ALLOC_BYTES);
+    gx_mode_d_staging_slab_sz = slab_bytes;
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) alloc_bytes);
     try {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto instances = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
@@ -4594,9 +4631,10 @@ int gx_mode_d_staging_acquire(void)
         delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
         delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
         gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL;
-        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES); return 1;
+        gx_mode_d_staging_slab_sz = 0;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) alloc_bytes); return 1;
     }
-    *(int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) = 0;
+    *(int *)(gx_mode_d_staging_base + total_bytes) = 0;
     return 0;
 }
 
@@ -4605,7 +4643,7 @@ const Kokkos::DefaultExecutionSpace &gx_mode_d_eval_space(void) {return *gx_mode
 GizmoGpuEvent &gx_mode_d_eval_event(int k) {return gx_mode_d_eval_events[k];}
 GizmoGpuEvent &gx_mode_d_copy_event(int role, int slot) {return gx_mode_d_copy_events[role * GX_MODE_D_SLOTS_PER_ROLE + slot];}
 GizmoGpuEvent &gx_mode_d_batch_fill_event(int batch) {return gx_mode_d_copy_events[GX_MODE_D_STAGING_ROLES * GX_MODE_D_SLOTS_PER_ROLE + batch];}
-int *gx_mode_d_walk_word_host(void) {return gx_mode_d_staging_base ? (int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) : NULL;}
+int *gx_mode_d_walk_word_host(void) {return gx_mode_d_staging_base ? (int *)(gx_mode_d_staging_base + gx_mode_d_staging_bytes()) : NULL;}
 
 void gx_mode_d_staging_mark_unavailable(void)
 {
@@ -4618,12 +4656,13 @@ int gx_mode_d_staging_unavailable(void) {return gx_mode_d_staging_refused;}
 char *gx_mode_d_staging_slab(int role, int which)
 {
     if(!gx_mode_d_staging_base) {return NULL;}
-    return gx_mode_d_staging_base + ((size_t) role * GX_MODE_D_STAGING_SLABS_PER_ROLE + (size_t) which) * GX_MODE_D_STAGING_SLAB_BYTES;
+    return gx_mode_d_staging_base + ((size_t) role * GX_MODE_D_STAGING_SLABS_PER_ROLE + (size_t) which) * gx_mode_d_staging_slab_bytes();
 }
 
 void gx_mode_d_staging_release(void)
 {
     if(!gx_mode_d_staging_base) {return;}
+    const size_t alloc_bytes = gx_mode_d_staging_bytes() + 64;
     Kokkos::fence("gx_mode_d_staging_release");   /* copies from or into it may still be enqueued */
     for(int k = 0; k < MODE_D_COPY_EVENTS; k++) {gx_mode_d_copy_events[k].destroy();}
     for(int k = 0; k < MODE_D_EVAL_EVENTS; k++) {gx_mode_d_eval_events[k].destroy();}
@@ -4631,7 +4670,8 @@ void gx_mode_d_staging_release(void)
     delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
     gizmo_gpu_free_pinned_host(gx_mode_d_staging_base);
     gx_mode_d_staging_base = NULL;
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES);
+    gx_mode_d_staging_slab_sz = 0;
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) alloc_bytes);
 }
 
 /* The top-leaf map (see gpu_neighbor_list.h): one device array per tree, built on first use after a build. */

@@ -3646,9 +3646,9 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->last_open_leaf = -1;
         struct let_stream_encoder enc;
         let_stream_encoder_init(&enc);
-        /* Use the same full-leaf synthesis and classification as the original split path. */
+        /* Reuse the pre-encoded compact leaf wire cache directly in streaming mode (thread-safe wait-free). */
         x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &pk->scratch, &pk->scratch_cap,
-                                &x.hdr, &x.hcap, &x.hcnt, &enc, source_ranges, /*use_compact_cache=*/false);
+                                &x.hdr, &x.hcap, &x.hcnt, &enc, source_ranges, /*use_compact_cache=*/true);
         x.payload_bytes = enc.payload_bytes;
         std::swap(x.kinds, pk->wire_kinds);
         std::swap(x.payload, pk->wire_payload);

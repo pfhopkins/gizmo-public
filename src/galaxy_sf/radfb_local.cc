@@ -1094,11 +1094,13 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
     if(global_num_src > 0) {
         int threshold = gizmo_nlr_modeb_threshold_sum_for("hii", /*spec_default=*/256);
         if(!src.empty()) {
+            const double t_hii_adapt0 = my_second();
             if(global_num_src <= threshold) {
                 hii_local_path(src, uion, stats);
             } else {
                 hii_gpu_path(src, uion, stats);
             }
+            gizmo_particle_storage_note_consumer_time(0, timediff(t_hii_adapt0, my_second()));
         }
         double loc_post[3] = {stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
         double glob_post[3] = {0.0, 0.0, 0.0};

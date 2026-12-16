@@ -757,14 +757,14 @@ struct KickTimeBinActiveCopy {
 
 int gpu_kicks_run(const int *active_list, int n_active, int mode)
 {
-#if (defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) || \
-    defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-    /* On coherent system-memory GPUs, host OpenMP over local DRAM outperforms both
-     * strided C2C in-place kicks and full-struct HBM slab copies; gas-mesh/packet CBE
-     * kicks invoke host-side moment bridges and run on host OpenMP. */
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    /* Gas-mesh/packet CBE kicks invoke host-side moment bridges and run on host OpenMP. */
     (void)active_list; (void)n_active; (void)mode;
     return 0;
 #else
+    /* On coherent host-resident storage, host OpenMP over local DRAM outperforms both
+     * strided C2C in-place kicks and full-struct HBM slab copies. */
+    if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
@@ -857,11 +857,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 #ifdef PMGRID
 int gpu_pm_kick_run(int n_part, double dt_gravkick)
 {
-#if (defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) || \
-    defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
     (void)n_part; (void)dt_gravkick;
     return 0;
 #else
+    if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_part)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}

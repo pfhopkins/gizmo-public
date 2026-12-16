@@ -1427,11 +1427,8 @@ static int gpu_offload_resolve(int site, int *origin)
         if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
     }
     const int anchor_set = All.*(rule.anchor);
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-    const int drift_host_resident = 1;
-#else
-    const int drift_host_resident = (P != NULL && !gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
-#endif
+    const int drift_host_resident = (gizmo_particle_storage_is_host_resident() ||
+                                     (P != NULL && !gizmo_particle_storage_device_reads_in_place())) ? 1 : 0;
     if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && drift_host_resident) {
         if(origin) {*origin = GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT;}
         return INT_MAX;

@@ -133,6 +133,9 @@ static void rt_source_injection_apply_grain_rdi_boundary_fixup(void)
 {
     int modified_any = 0;
     const int num_local = ghost_get_num_local();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:modified_any) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_local))
+#endif
     for (int j = 0; j < num_local; j++) {
         if (P[j].Type != 0)  continue;
         if (P[j].Mass <= 0)  continue;

@@ -1310,7 +1310,7 @@ void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& ar
 extern void transport_gradients_evaluate_gpu(
     struct particle_data *, struct gas_cell_data *,
     int, int *, int, int64_t *, int *, int64_t,
-    int, struct transport_grad_pair_weight *, int64_t, int);
+    int, struct transport_grad_pair_weight *, int64_t, int, int);
 #endif
 
 /* Recompute, for the active gas of the shared symmetric list (gizmo_sym_*, the
@@ -1339,14 +1339,14 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                          gizmo_sym_neighbor_list.neighbors,
                                          csr_pairs_now, transport_sub,
                                          grad_weights, grad_weight_pairs,
-                                         run_on_host);
-#if defined(RADTRANSFER) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE))
+                                         run_on_host, update_gas_and_ir_kappas);
+#if (defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE))
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
             const int i = gizmo_sym_active_indices[aa];
-#ifdef RADTRANSFER
+#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
             rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
@@ -1356,8 +1356,6 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
             }
 #endif
         }
-#else
-        (void)update_gas_and_ir_kappas;
 #endif
     }
     return;

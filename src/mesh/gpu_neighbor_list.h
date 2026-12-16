@@ -596,15 +596,14 @@ void gx_touched_set_release(void);
    slabs (64 MiB/rank) to protect host pinned-memory budgets. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
-#else
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;
-#endif
-static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
-static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
-static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
-static constexpr int    GX_MODE_D_SLOTS_PER_ROLE            = (int) ((GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES) / GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_COHERENT = (size_t) 32 * 1024 * 1024;
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_DISCRETE = (size_t)  8 * 1024 * 1024;
+static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE      = 2;
+static constexpr int    GX_MODE_D_SLOTS_PER_ROLE              = GX_MODE_D_STAGING_SLABS_PER_ROLE * 4;
+void   gx_mode_d_staging_init_slab_bytes(void);
+size_t gx_mode_d_staging_slab_bytes(void);
+size_t gx_mode_d_staging_bytes(void);
+size_t gx_mode_d_staging_max_message_bytes(void);
 /* 0 when this rank holds the staging (already, or allocated now); 1 when the allocation was
    refused.  The allocation alone decides: the budget is fixed and small, and a per-rank guess at
    node headroom cannot see what the other ranks already hold.  Rank-local: the caller votes on it. */

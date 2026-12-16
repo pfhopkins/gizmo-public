@@ -575,8 +575,12 @@ gravity_walk_attempt:
             gpu_ewald_walk_primary();
         }
         tend = my_second();
-        if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
-        else                {timetree2 += timediff(tstart, tend);}
+        const double dt_grav_primary_dispatch = timediff(tstart, tend);
+        if(Ewald_iter == 0) {timetree1 += dt_grav_primary_dispatch;}
+        else                {timetree2 += dt_grav_primary_dispatch;}
+        if(Ewald_iter == 0 && host_candidates == 0) {
+            gizmo_particle_storage_note_consumer_time(1, dt_grav_primary_dispatch);
+        }
         if(Ewald_iter == 0) {
             if(host_candidates == 0) {
                 /* Device walk completed all candidates or candidacy skipped every active particle;
@@ -618,7 +622,10 @@ gravity_walk_attempt:
                     gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
                 }
             }
-            tend = my_second(); timetree1 += timediff(tstart, tend);
+            tend = my_second();
+            const double dt_grav_host_walk = timediff(tstart, tend);
+            timetree1 += dt_grav_host_walk;
+            if(host_candidates > 0) {gizmo_particle_storage_note_consumer_time(0, dt_grav_host_walk);}
 
             /* ============================================================
              * CPU gravity export round-trip is RETIRED.

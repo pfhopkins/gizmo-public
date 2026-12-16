@@ -393,6 +393,24 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 static int *g_grain_drag_map_buf = NULL;
 static size_t g_grain_drag_map_cap = 0;
 
+static int *grain_drag_ensure_map_buf(size_t need)
+{
+    if(need > g_grain_drag_map_cap) {
+        Kokkos::fence();
+        if(g_grain_drag_map_buf) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
+            g_grain_drag_map_buf = NULL;
+            g_grain_drag_map_cap = 0;
+        }
+        int *nb = (int *) gizmo_gpu_alloc_shared(need * sizeof(int), NULL);
+        if(nb) {
+            g_grain_drag_map_buf = nb;
+            g_grain_drag_map_cap = need;
+        }
+    }
+    return g_grain_drag_map_buf;
+}
+
 void grain_drag_gpu_buffers_release(void)
 {
     if(g_grain_drag_map_buf) {
@@ -401,6 +419,49 @@ void grain_drag_gpu_buffers_release(void)
         g_grain_drag_map_cap = 0;
     }
 }
+
+#if defined(GRAIN_BACKREACTION)
+/* Reset receiver gas Grain_AccelTimeMin = MAX_REAL_NUMBER before grain_backrx_calc().
+ * Dispatches in-place on GPU when particle storage is device-accessible and active count
+ * crosses GPU_OFFLOAD_PARTICLE_LOOP (avoids a full HBM->CPU->HBM C2C sweep over active gas). */
+void grain_backrx_reset_gas_accel_time(const int *active_indices, int num_active)
+{
+    if(!active_indices || num_active <= 0) {return;}
+    if(!gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_active))
+    {
+        int *map_buf = grain_drag_ensure_map_buf((size_t) num_active);
+        if(map_buf) {
+            memcpy(map_buf, active_indices, (size_t) num_active * sizeof(int));
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            struct particle_data *kp = P;
+            const int *kmap = map_buf;
+            gizmo_gpu_kernel_launch("grain_backrx_reset", num_active, KOKKOS_LAMBDA(int k) {
+                const int ii = kmap[k];
+                if(kp[ii].Type != 0) {return;}
+#ifdef HYDRO_MULTIFLUID
+                if(kp[ii].FluidType != FLUID_DEFAULT) {return;}
+#endif
+                kp[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
+            });
+            gpu_particles_arena_invalidate();
+            return;
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_active))
+#endif
+    for(int k = 0; k < num_active; k++) {
+        const int ii = active_indices[k];
+        if(P[ii].Type != 0) {continue;}
+#ifdef HYDRO_MULTIFLUID
+        if(P[ii].FluidType != FLUID_DEFAULT) {continue;}
+#endif
+        P[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
+    }
+}
+#endif
 
 
 /* Dispatch function: tiny-N → OMP host path; large-N → GPU in-place or tiled staged path.
@@ -439,21 +500,7 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
     const int in_place = (P_host == P && gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
 
     if(in_place) {
-        if((size_t) num_active > g_grain_drag_map_cap) {
-            Kokkos::fence();
-            if(g_grain_drag_map_buf) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
-                g_grain_drag_map_buf = NULL;
-                g_grain_drag_map_cap = 0;
-            }
-            size_t want_cap = (size_t) num_active;
-            int *nb = (int *) gizmo_gpu_alloc_shared(want_cap * sizeof(int), NULL);
-            if(nb) {
-                g_grain_drag_map_buf = nb;
-                g_grain_drag_map_cap = want_cap;
-            }
-        }
-        if(!g_grain_drag_map_buf) {
+        if(!grain_drag_ensure_map_buf((size_t) num_active)) {
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "grain drag: could not stage index map for %d grains (%.1f MB); no drag is applied",
@@ -572,137 +619,170 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 }
 
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+KOKKOS_FUNCTION
+static void cbe_dust_gas_drag_cell(int i, struct particle_data *pp, struct gas_cell_data *cellp)
+{
+    if(pp[i].Type!=0 || !(pp[i].Mass>0) || !(cellp[i].Density>0)) return;
+#ifndef GRAIN_BACKREACTION
+    pp[i].Grain_AccelTimeMin=MAX_REAL_NUMBER;
+#endif
+    double cbe_mass=0;
+    for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) cbe_mass+=DMAX(cellp[i].CBE_basis_moments[b][0],0.0);
+    if(!(cbe_mass>0)) return;
+    const double dt=get_particle_timestep_in_physical(i,pp);
+    if(!(dt>0)) return;
+    double gas_velocity[3]={pp[i].Vel[0],pp[i].Vel[1],pp[i].Vel[2]};
+    double B_com[3]={0,0,0};
+#ifdef MAGNETIC
+    Vec3<double> B=cellp[i].Bfield();
+    for(int k=0;k<3;k++) B_com[k]=B[k];
+#endif
+    double da_diff[3]={0,0,0};
+    double rho_phys=cellp[i].Density*All.cf_a3inv;
+    double sound_speed=cellp[i].effective_soundspeed();
+    double temperature=cellp[i].temperature();
+#ifdef GRAIN_EVOLUTION
+    double dust_p_before[3]={0,0,0},dust_trT_before=0;
+    for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) {
+        dust_p_before[k]+=cbe_basis_p_r(cellp[i].CBE_basis_moments[b],k);
+        dust_trT_before+=cbe_basis_T_r(cellp[i].CBE_basis_moments[b],k,k);
+    }
+    double slip2=dust_trT_before/cbe_mass;
+    for(int k=0;k<NUMDIMS;k++) {
+        const double mean=dust_p_before[k]/cbe_mass;
+        slip2-=mean*mean;
+        const double dv=mean-gas_velocity[k]; slip2+=dv*dv;
+    }
+    GrainLocalEvolState evol={};
+    evol.dust_mass=cbe_mass; evol.grain_size=(pp[i].Grain_Size>0)?pp[i].Grain_Size:All.Grain_Size_Min;
+    evol.rho_gas_phys=rho_phys; evol.gas_temperature=temperature;
+    evol.v_slip_rms_phys=sqrt(DMAX(0.0,slip2))/All.cf_atime;
+    evol.cell_volume_code=pp[i].Mass/cellp[i].Density;
+    for(int s=0;s<GRAIN_NUM_SPECIES;s++) evol.composition[s]=pp[i].Composition[s];
+#if (GRAIN_EVOLUTION & (32|64))
+    for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) evol.volatile_fraction[kv]=cellp[i].VolatileSpecies[kv];
+#endif
+    grain_evolution_local_step_state(evol,dt,true);
+    const double gas_mass_old=pp[i].Mass;
+    double dust_mass_delta=evol.dust_mass-cbe_mass;
+    const double gas_mass_new=gas_mass_old-dust_mass_delta;
+    if(!(gas_mass_new>0)) {
+        dust_mass_delta=0;
+        evol.dust_mass=cbe_mass;
+        evol.grain_size=(pp[i].Grain_Size>0)?pp[i].Grain_Size:All.Grain_Size_Min;
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) evol.composition[s]=pp[i].Composition[s];
+    }
+    double condensed=0;
+    bool phase_changed=dust_mass_delta!=0;
+#if (GRAIN_EVOLUTION & (32|64))
+    if(gas_mass_new>0) for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) {
+        condensed+=DMAX(0.0,evol.dust_mass_delta[kv]);
+        phase_changed|=evol.dust_mass_delta[kv]!=0;
+    }
+#endif
+    if(phase_changed) {
+        const double retained=DMAX(0.0,1+(dust_mass_delta-condensed)/cbe_mass);
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
+            cbe_dust_transfer_mass(cellp[i].CBE_basis_moments[b],retained,condensed/cbe_mass,gas_velocity);
+        double dust_p_after[3]={0,0,0},dust_trT_after=0;
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) {
+            dust_p_after[k]+=cbe_basis_p_r(cellp[i].CBE_basis_moments[b],k);
+            dust_trT_after+=cbe_basis_T_r(cellp[i].CBE_basis_moments[b],k,k);
+        }
+        if(gas_mass_new>0) {
+            double gas_velocity_old[3]={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+            double gas_energy=gas_mass_old*cellp[i].InternalEnergy;
+            for(int k=0;k<NUMDIMS;k++) gas_energy+=0.5*gas_mass_old*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
+            gas_energy-=0.5*(dust_trT_after-dust_trT_before)/(All.cf_atime*All.cf_atime);
+#if (GRAIN_EVOLUTION & (32|64))
+            gas_energy+=evol.gas_energy_delta;
+            for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++)
+                cellp[i].VolatileSpecies[kv]=(MyFloat)DMAX(0.0,(gas_mass_old*cellp[i].VolatileSpecies[kv]-evol.dust_mass_delta[kv])/gas_mass_new);
+#endif
+            for(int k=0;k<NUMDIMS;k++) gas_velocity[k]=(gas_mass_old*gas_velocity[k]-(dust_p_after[k]-dust_p_before[k]))/gas_mass_new;
+            double kinetic=0; for(int k=0;k<NUMDIMS;k++) kinetic+=0.5*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
+            pp[i].Mass=cellp[i].Mass=gas_mass_new;
+            pp[i].Vel={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+            cellp[i].VelPred={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            cellp[i].MassTrue-=dust_mass_delta;
+#endif
+            for(int k=0;k<NUMDIMS;k++)
+                pp[i].dp[k]+=gas_mass_new*gas_velocity[k]-gas_mass_old*gas_velocity_old[k];
+            cellp[i].Density*=gas_mass_new/gas_mass_old;
+            cellp[i].InternalEnergy=cellp[i].InternalEnergyPred=DMAX(0.0,gas_energy/gas_mass_new-kinetic);
+            rho_phys=cellp[i].Density*All.cf_a3inv;
+            sound_speed=cellp[i].effective_soundspeed();
+            temperature=cellp[i].temperature();
+        }
+    }
+    pp[i].Grain_Size=(MyFloat)evol.grain_size;
+    for(int s=0;s<GRAIN_NUM_SPECIES;s++) {pp[i].Composition[s]=(MyFloat)evol.composition[s]; cellp[i].CBE_DustSpeciesMass[s]=evol.dust_mass*evol.composition[s];}
+    cellp[i].CBE_GrainNumber=evol.dust_mass/(evol.grain_size*evol.grain_size*evol.grain_size);
+    cbe_mass=evol.dust_mass;
+#endif
+    double impulse[3],heating=0,accel_time=pp[i].Grain_AccelTimeMin;
+#ifdef GRAIN_BACKREACTION
+    const int couple_gas=1;
+#else
+    const int couple_gas=0;
+#endif
+    cbe_dust_drag_lorentz_basis_update(cellp[i].CBE_basis_moments,gas_velocity,
+        rho_phys,sound_speed,temperature,-1,B_com,da_diff,
+        (pp[i].Grain_Size>0)?pp[i].Grain_Size:All.Grain_Size_Min,dt,
+        pp[i].Mass,couple_gas,impulse,&heating,&accel_time);
+    pp[i].Grain_AccelTimeMin=DMIN(pp[i].Grain_AccelTimeMin,accel_time);
+#ifdef GRAIN_BACKREACTION
+    for(int k=0;k<3;k++) {
+        const double dv=gas_velocity[k]-pp[i].Vel[k];
+        pp[i].Vel[k]=gas_velocity[k];
+        cellp[i].VelPred[k]+=dv;
+        pp[i].dp[k]+=impulse[k];
+    }
+    if(heating!=0 && isfinite(heating)) {
+        const double du=heating/pp[i].Mass;
+        cellp[i].InternalEnergy+=du;
+        cellp[i].InternalEnergyPred+=du;
+    }
+#endif
+    cbe_sync_gas_pred_to_conserved(cellp[i]);
+}
+
 void cbe_dust_gas_drag(void)
 {
-    for(int i : ActiveParticleList) {
-        if(P[i].Type!=0 || !(P[i].Mass>0) || !(CellP[i].Density>0)) continue;
-#ifndef GRAIN_BACKREACTION
-        P[i].Grain_AccelTimeMin=MAX_REAL_NUMBER;
+    const int n_act = (int) ActiveParticleList.size();
+    if(n_act <= 0) {return;}
+    const int *act_ptr = ActiveParticleList.data();
+    if(!gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
+    {
+        int *map_buf = grain_drag_ensure_map_buf((size_t) n_act);
+        if(map_buf) {
+            memcpy(map_buf, act_ptr, (size_t) n_act * sizeof(int));
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kmap = map_buf;
+            gizmo_gpu_kernel_launch("cbe_dust_gas_drag", n_act, KOKKOS_LAMBDA(int k) {
+                cbe_dust_gas_drag_cell(kmap[k], kp, kc);
+            });
+#if defined(GRAIN_EVOLUTION) || (defined(GRAIN_BACKREACTION) && defined(COMPUTE_JERK_IN_GRAVTREE))
+            host_walk_shadow_update_indices(act_ptr, n_act);
 #endif
-        double cbe_mass=0;
-        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) cbe_mass+=DMAX(CellP[i].CBE_basis_moments[b][0],0.0);
-        if(!(cbe_mass>0)) continue;
-        const double dt=get_particle_timestep_in_physical(i,P);
-        if(!(dt>0)) continue;
-        double gas_velocity[3]={P[i].Vel[0],P[i].Vel[1],P[i].Vel[2]};
-        double B_com[3]={0,0,0};
-#ifdef MAGNETIC
-        Vec3<double> B=CellP[i].Bfield();
-        for(int k=0;k<3;k++) B_com[k]=B[k];
-#endif
-        double da_diff[3]={0,0,0};
-        double rho_phys=CellP[i].Density*All.cf_a3inv;
-        double sound_speed=CellP[i].effective_soundspeed();
-        double temperature=CellP[i].temperature();
-#ifdef GRAIN_EVOLUTION
-        double dust_p_before[3]={0,0,0},dust_trT_before=0;
-        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) {
-            dust_p_before[k]+=cbe_basis_p_r(CellP[i].CBE_basis_moments[b],k);
-            dust_trT_before+=cbe_basis_T_r(CellP[i].CBE_basis_moments[b],k,k);
+            gpu_particles_arena_invalidate();
+            return;
         }
-        double slip2=dust_trT_before/cbe_mass;
-        for(int k=0;k<NUMDIMS;k++) {
-            const double mean=dust_p_before[k]/cbe_mass;
-            slip2-=mean*mean;
-            const double dv=mean-gas_velocity[k]; slip2+=dv*dv;
-        }
-        GrainLocalEvolState evol={};
-        evol.dust_mass=cbe_mass; evol.grain_size=(P[i].Grain_Size>0)?P[i].Grain_Size:All.Grain_Size_Min;
-        evol.rho_gas_phys=rho_phys; evol.gas_temperature=temperature;
-        evol.v_slip_rms_phys=sqrt(DMAX(0.0,slip2))/All.cf_atime;
-        evol.cell_volume_code=P[i].Mass/CellP[i].Density;
-        for(int s=0;s<GRAIN_NUM_SPECIES;s++) evol.composition[s]=P[i].Composition[s];
-#if (GRAIN_EVOLUTION & (32|64))
-        for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) evol.volatile_fraction[kv]=CellP[i].VolatileSpecies[kv];
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act))
 #endif
-        grain_evolution_local_step_state(evol,dt,true);
-        const double gas_mass_old=P[i].Mass;
-        double dust_mass_delta=evol.dust_mass-cbe_mass;
-        const double gas_mass_new=gas_mass_old-dust_mass_delta;
-        if(!(gas_mass_new>0)) {
-            dust_mass_delta=0;
-            evol.dust_mass=cbe_mass;
-            evol.grain_size=(P[i].Grain_Size>0)?P[i].Grain_Size:All.Grain_Size_Min;
-            for(int s=0;s<GRAIN_NUM_SPECIES;s++) evol.composition[s]=P[i].Composition[s];
-        }
-        double condensed=0;
-        bool phase_changed=dust_mass_delta!=0;
-#if (GRAIN_EVOLUTION & (32|64))
-        if(gas_mass_new>0) for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) {
-            condensed+=DMAX(0.0,evol.dust_mass_delta[kv]);
-            phase_changed|=evol.dust_mass_delta[kv]!=0;
-        }
+    for(int k = 0; k < n_act; k++) {
+        const int i = act_ptr[k];
+        cbe_dust_gas_drag_cell(i, P, CellP);
+#if defined(GRAIN_EVOLUTION) || (defined(GRAIN_BACKREACTION) && defined(COMPUTE_JERK_IN_GRAVTREE))
+        if(P[i].Type == 0) {host_walk_shadow_update_particle(i);}
 #endif
-        if(phase_changed) {
-            const double retained=DMAX(0.0,1+(dust_mass_delta-condensed)/cbe_mass);
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
-                cbe_dust_transfer_mass(CellP[i].CBE_basis_moments[b],retained,condensed/cbe_mass,gas_velocity);
-            double dust_p_after[3]={0,0,0},dust_trT_after=0;
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) {
-                dust_p_after[k]+=cbe_basis_p_r(CellP[i].CBE_basis_moments[b],k);
-                dust_trT_after+=cbe_basis_T_r(CellP[i].CBE_basis_moments[b],k,k);
-            }
-            if(gas_mass_new>0) {
-                double gas_velocity_old[3]={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
-                double gas_energy=gas_mass_old*CellP[i].InternalEnergy;
-                for(int k=0;k<NUMDIMS;k++) gas_energy+=0.5*gas_mass_old*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
-                gas_energy-=0.5*(dust_trT_after-dust_trT_before)/(All.cf_atime*All.cf_atime);
-#if (GRAIN_EVOLUTION & (32|64))
-                gas_energy+=evol.gas_energy_delta;
-                for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++)
-                    CellP[i].VolatileSpecies[kv]=(MyFloat)DMAX(0.0,(gas_mass_old*CellP[i].VolatileSpecies[kv]-evol.dust_mass_delta[kv])/gas_mass_new);
-#endif
-                for(int k=0;k<NUMDIMS;k++) gas_velocity[k]=(gas_mass_old*gas_velocity[k]-(dust_p_after[k]-dust_p_before[k]))/gas_mass_new;
-                double kinetic=0; for(int k=0;k<NUMDIMS;k++) kinetic+=0.5*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
-                P[i].Mass=CellP[i].Mass=gas_mass_new;
-                P[i].Vel={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
-                host_walk_shadow_update_particle(i);
-                CellP[i].VelPred={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                CellP[i].MassTrue-=dust_mass_delta;
-#endif
-                for(int k=0;k<NUMDIMS;k++)
-                    P[i].dp[k]+=gas_mass_new*gas_velocity[k]-gas_mass_old*gas_velocity_old[k];
-                CellP[i].Density*=gas_mass_new/gas_mass_old;
-                CellP[i].InternalEnergy=CellP[i].InternalEnergyPred=DMAX(0.0,gas_energy/gas_mass_new-kinetic);
-                rho_phys=CellP[i].Density*All.cf_a3inv;
-                sound_speed=CellP[i].effective_soundspeed();
-                temperature=CellP[i].temperature();
-            }
-        }
-        P[i].Grain_Size=(MyFloat)evol.grain_size;
-        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {P[i].Composition[s]=(MyFloat)evol.composition[s]; CellP[i].CBE_DustSpeciesMass[s]=evol.dust_mass*evol.composition[s];}
-        CellP[i].CBE_GrainNumber=evol.dust_mass/(evol.grain_size*evol.grain_size*evol.grain_size);
-        cbe_mass=evol.dust_mass;
-#endif
-        double impulse[3],heating=0,accel_time=P[i].Grain_AccelTimeMin;
-#ifdef GRAIN_BACKREACTION
-        const int couple_gas=1;
-#else
-        const int couple_gas=0;
-#endif
-        cbe_dust_drag_lorentz_basis_update(CellP[i].CBE_basis_moments,gas_velocity,
-            rho_phys,sound_speed,temperature,-1,B_com,da_diff,
-            (P[i].Grain_Size>0)?P[i].Grain_Size:All.Grain_Size_Min,dt,
-            P[i].Mass,couple_gas,impulse,&heating,&accel_time);
-        P[i].Grain_AccelTimeMin=DMIN(P[i].Grain_AccelTimeMin,accel_time);
-#ifdef GRAIN_BACKREACTION
-        for(int k=0;k<3;k++) {
-            const double dv=gas_velocity[k]-P[i].Vel[k];
-            P[i].Vel[k]=gas_velocity[k];
-            CellP[i].VelPred[k]+=dv;
-            P[i].dp[k]+=impulse[k];
-        }
-#ifdef COMPUTE_JERK_IN_GRAVTREE
-        host_walk_shadow_update_particle(i);
-#endif
-        if(heating!=0 && isfinite(heating)) {
-            const double du=heating/P[i].Mass;
-            CellP[i].InternalEnergy+=du;
-            CellP[i].InternalEnergyPred+=du;
-        }
-#endif
-        cbe_sync_gas_pred_to_conserved(CellP[i]);
     }
 }
 #endif
@@ -714,6 +794,9 @@ void cbe_dust_gas_drag(void)
 
 void grain_drag_gpu_buffers_release(void) {}
 void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, int *, int) {}
+#if defined(GRAIN_BACKREACTION)
+void grain_backrx_reset_gas_accel_time(const int *, int) {}
+#endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
 void cbe_dust_gas_drag(void) {}
 #endif

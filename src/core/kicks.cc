@@ -43,11 +43,14 @@ void do_first_halfstep_kick(void)
         apply_long_range_kick(tstart, tend);
     }
 #endif
+    const double t_kick_adapt0 = my_second();
+    int kick_ran_gpu = 0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 0))
+    if(gpu_kicks_run(NULL, NumPart, 0)) {kick_ran_gpu = 1;}
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
+    if(gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0)) {kick_ran_gpu = 1;}
 #endif
+    if(!kick_ran_gpu)
     {
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -77,6 +80,7 @@ void do_first_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick_ran_gpu, timediff(t_kick_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         int n = (int)ActiveParticleList.size();
@@ -141,11 +145,14 @@ void do_second_halfstep_kick(void)
         apply_long_range_kick(tstart, tend);
     }
 #endif
+    const double t_kick2_adapt0 = my_second();
+    int kick2_ran_gpu = 0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 1))
+    if(gpu_kicks_run(NULL, NumPart, 1)) {kick2_ran_gpu = 1;}
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
+    if(gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1)) {kick2_ran_gpu = 1;}
 #endif
+    if(!kick2_ran_gpu)
     {
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -175,6 +182,7 @@ void do_second_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick2_ran_gpu, timediff(t_kick2_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Resync predicted CBE state to conserved AFTER the gravity half-kick. The
      * CBE kick (above, before gravity) reset pred=conserved in the pre-gravity
