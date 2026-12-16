@@ -337,7 +337,7 @@ extern FILE *FdSfr;        /*!< file handle for star formation log-file. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 extern FILE *FdMomWinds;    /*!< file handle for local photon-momentum subgrid model log-file */
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
 extern FILE *FdHIIHeating;    /*!< file handle for local HII model log-file */
 #endif
 #ifdef GALSF_FB_MECHANICAL
@@ -783,6 +783,9 @@ enum iofields
   IO_DAMAGE_POROSITY_ACTVCRACKS,  /* Grady-Kipp active-crack radius */
   IO_DAMAGE_POROSITY_FLAWSPERMASS, /* tensile flaws per unit mass of the element's body */
   IO_FLUIDTYPE,
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+  IO_PHOTOIONIZED,                /* gas: 1 if ionised by a single star at the last solve */
+#endif
 #ifdef GALSF_RESOLVEDISM
   IO_SINGLE_STAR_DRAWN_MASS,      /* single stars: drawn IMF mass [Msun] */
   IO_SINGLE_STAR_BIRTH_Z,         /* single stars: total metallicity at birth */

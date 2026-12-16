@@ -51,6 +51,8 @@ struct global_data_all_processes
 #endif
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
   double PhotoionMaxSearchRadius; /*!< largest search radius of a source [physical kpc, not code length]; default 0.05 */
+  double PhotoionMaxTimestep;     /*!< largest timestep of a cell ionised by a single star [yr]; default 0: no limit */
+  integertime Ti_Photoion;        /*!< integer time of the last solve: only cells with a later PhotoionizedUntil are ionised */
 #endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
   long long TotN_gas;		/*!<  total gas particle number (global value) */
@@ -518,7 +520,7 @@ struct global_data_all_processes
     double CosmicRay_SNeFraction;
 #endif
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     double HIIRegion_fLum_Coupled;
 #endif
 

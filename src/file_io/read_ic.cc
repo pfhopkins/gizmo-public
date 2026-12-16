@@ -1755,6 +1755,9 @@ int read_file(char *fname, int readTask, int lastTask)
 
 
             if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+            if(blocknr == IO_PHOTOIONIZED) {continue;} /* output only: the first solve marks the cells */
+#endif
 #ifdef GALSF_RESOLVEDISM
             if(All.ICFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES

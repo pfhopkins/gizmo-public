@@ -795,7 +795,7 @@ void calculate_non_standard_physics(void)
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
-    photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* fronts of the single stars active on this step */
+    photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* marks the cells ionised by single stars until the next step */
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE

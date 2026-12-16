@@ -369,6 +369,9 @@ extern struct gas_cell_data
     MyDouble DM_Rho;                  /*!< kernel-weighted DM mass density at gas cell (physical) */
 #endif
     
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    integertime PhotoionizedUntil;    /*!< ionised by a single star while this is above the time of the last solve (All.Ti_Photoion) */
+#endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     MyFloat DelayTimeHII;             /*!< flag indicating particle is ionized by nearby star */
 #endif

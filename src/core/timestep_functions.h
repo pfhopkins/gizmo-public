@@ -2260,6 +2260,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
         } // closes if(pp[p].Type == 0) [gas particle check] //
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* the solve of this step precedes the assignment, so its marks are above Ti_Current */
+    if(pp[p].Type == 0 && All.PhotoionMaxTimestep > 0) {if(cell[p].PhotoionizedUntil > All.Ti_Current) {dt = DMIN(dt, All.PhotoionMaxTimestep / UNIT_TIME_IN_YR);}}
+#endif
+
 
 #if defined(DM_SIDM)
     /* Reduce time-step if this particle got interaction probabilities > 0.2 during the last time-step */

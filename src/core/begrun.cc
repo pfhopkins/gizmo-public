@@ -561,8 +561,11 @@ void begrun(void)
 #if defined(GALSF) && defined(GALSF_FB_FIRE_RT_LOCALRP)
         All.RP_Local_Momentum_Renormalization = all.RP_Local_Momentum_Renormalization;
 #endif
-#if defined(GALSF) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#if defined(GALSF) && (defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
         All.HIIRegion_fLum_Coupled = all.HIIRegion_fLum_Coupled;
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        All.PhotoionMaxSearchRadius = all.PhotoionMaxSearchRadius; All.PhotoionMaxTimestep = all.PhotoionMaxTimestep;
 #endif
 #ifdef RT_LEBRON
         All.PhotonMomentum_Coupled_Fraction = all.PhotonMomentum_Coupled_Fraction;
@@ -1214,6 +1217,16 @@ void open_outputfiles(void)
         fprintf(FdMomWinds,"%s   (7) Total momentum actually coupled to gas [code units] \n",prefix_char);
         fprintf(FdMomWinds,"%s   (8) Average velocity of the discretized kicks assigned to gas cells from photon momentum \n",prefix_char);
         fprintf(FdMomWinds,"%s   (9) Mean infrared multiple-scattering boost PER COUPLED CELL: for each cell, the infrared kick it was offered against the bare single-scattering momentum per unit mass, averaged over cells and weighted by the momentum each one received. This is a per-cell mean and not the total boost to the coupled momentum in column (7); the momentum weighting pulls it toward the cells nearest the source, so it runs well above the median cell \n",prefix_char);
+    }
+#endif
+
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "HIIheating.txt");
+    if(!(FdHIIHeating = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
+    else if(RestartFlag == 0) {
+        fprintf(FdHIIHeating,"%s Cells ionised by single stars, per direction [GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION], one row per step with sources. Columns represent: \n",prefix_char);
+        fprintf(FdHIIHeating,"%s   (1) time [code] (2) ionising stars (3) their photon rate [1/s] (4) ionised cells (5) their mass [Msun] (6) their mass-weighted distance from their star [physical kpc] \n",prefix_char);
+        fprintf(FdHIIHeating,"%s   (7) recombination rate of the ionised cells / photon rate (8, 9) smallest and largest such ratio of a single star (10) search passes \n",prefix_char);
     }
 #endif
 
@@ -2037,7 +2050,7 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 #endif
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
         strcpy(tag[nt], "HIIRegion_fLum_Coupled");
         addr[nt] = &All.HIIRegion_fLum_Coupled;
         id[nt++] = REAL;
@@ -2304,6 +2317,9 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
         strcpy(tag[nt], "PhotoionMaxSearchRadius");
         addr[nt] = &All.PhotoionMaxSearchRadius;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "PhotoionMaxTimestep");
+        addr[nt] = &All.PhotoionMaxTimestep;
         id[nt++] = REAL;
 #endif
 
@@ -3515,8 +3531,9 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
                 if(strcmp("PhotoionMaxSearchRadius",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s not set in parameter file: defaulting to %g physical kpc \n",tag[i],All.PhotoionMaxSearchRadius); continue;}
+                if(strcmp("PhotoionMaxTimestep",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to %g yr (no limit) \n",tag[i],All.PhotoionMaxTimestep); continue;}
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
                 if(strcmp("HIIRegion_fLum_Coupled",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.HIIRegion_fLum_Coupled); continue;}
 #endif
 #ifdef RT_LEBRON
@@ -4135,6 +4152,10 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       All.Timebase_interval *= 2.0;
       ti_end /= 2;
       All.Ti_Current /= 2;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+      All.Ti_Photoion /= 2;
+      for(i = 0; i < N_gas; i++) {CellP[i].PhotoionizedUntil = CellP[i].PhotoionizedUntil / 2 + (CellP[i].PhotoionizedUntil & 1);} /* rounded up: a valid mark stays valid */
+#endif
 #ifdef PMGRID
       All.PM_Ti_begstep /= 2;
       All.PM_Ti_endstep /= 2;

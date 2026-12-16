@@ -2,7 +2,8 @@
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 /* galaxy_sf/photoion_per_direction.h -- Spec of the per-direction Stromgren fronts of single stars (GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION).
  * Each source splits Q over 12 HEALPix pixels (NSIDE 1); per pixel the front is where the cells' recombination bills, summed outward,
- * use up Q/12. histogram: per pixel and radial bin, the summed bills (integer units, so independent of order, threads and ranks). */
+ * use up Q/12. histogram: per pixel and radial bin, the summed bills (integer units, so independent of order, threads and ranks).
+ * mark: the cells inside the fronts of a finished source are ionised until the next solve; later sources see them at no cost. */
 #ifndef PHOTOION_PER_DIRECTION_H
 #define PHOTOION_PER_DIRECTION_H
 #include <Kokkos_Core.hpp>
@@ -14,12 +15,13 @@
 #define PI_NBIN 64
 #define PI_BIN_UNIT 1099511627776.0           /* 2^40 histogram units per pixel budget */
 #define PI_BIN_MAX  4611686018427387904LL     /* 2^62: saturation of a bin */
-struct PiSourceIn {Vec3<double> Pos; double R, S_pix;};              /* position, search radius (comoving), Q/12 [1/s] */
-struct PiCallScalars {NlrCommonScalars common; double bill_fac;};    /* bill [1/s] = bill_fac * rho_code * m_code */
+struct PiSourceIn {Vec3<double> Pos; double R, S_pix, mark[PI_NPIX];}; /* position, search radius (comoving), Q/12 [1/s], marking fronts */
+struct PiCallScalars {NlrCommonScalars common; double bill_fac; integertime ti;}; /* bill [1/s] = bill_fac * rho_code * m_code; time of this solve */
 struct PiActiveState {Vec3<double> pos; double h_search; PiSourceIn src;};
 struct PiDeviceContext : NeighborLoopDeviceContextBase {const PiSourceIn *per_active_local;};
 struct PiNeighborData {struct particle_data *neighbor_particle; struct gas_cell_data *neighbor_cell; int j;};
-struct PiHistOut {long long cost[PI_NPIX * PI_NBIN];};
+struct PiHistOut {long long cost[PI_NPIX * PI_NBIN]; double rmin[PI_NPIX * PI_NBIN];}; /* summed bills and innermost cell of each bin */
+struct PiLedgerOut {double bill, n, m, mr;};                         /* cells a source marked: recombinations [1/s], number, mass, mass x radius [code] */
 
 /* HEALPix NSIDE 1 ring pixel of direction (x, y, z) (Gorski et al. 2005) */
 KOKKOS_INLINE_FUNCTION
@@ -68,18 +70,19 @@ struct PiHistSpec {
     static constexpr WritePattern  write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind sidx_cache_kind = SidxCacheKind::GasOnly;
     static constexpr bool needs_live_neighbours = true; /* only to be evaluated where the cell lives (its current density); the kernel changes no state */
+    static constexpr ModeAPairAssignment mode_a_pair_assignment = ModeAPairAssignment::RowSerial; /* live neighbours: never runs in Mode A; a compiled team reduction would hold 4 accumulators in CUDA's 48 kB of static shared memory */
     static constexpr bool uses_ghost_writeback = false, uses_ghost_write_detector = false;
     using CallScalars = PiCallScalars; using ActiveData = PiActiveState; using NeighborData = PiNeighborData; using DeviceContext = PiDeviceContext;
     using AccumData = PiHistOut; using ScatterData = NoScatter; using IdentityFields = NoIdentity; using IterControl = NotIterative;
-    struct Aux {const PiSourceIn *host_src; PiHistOut *out;};
+    struct Aux {const PiSourceIn *host_src; PiHistOut *out; PiLedgerOut *ledger;};
     static bool        is_active(int i);
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
     static void cleanup_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
     static void apply_active_writeback(const neighbor_loop_args& args, int active_slot, int i, const AccumData& accum);
-    KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData& a) {for(int k = 0; k < PI_NPIX * PI_NBIN; k++) {a.cost[k] = 0;}}
-    KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData& l, const AccumData& p) {for(int k = 0; k < PI_NPIX * PI_NBIN; k++) {l.cost[k] = pi_sat_add(l.cost[k], p.cost[k]);}}
+    KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData& a) {for(int k = 0; k < PI_NPIX * PI_NBIN; k++) {a.cost[k] = 0; a.rmin[k] = MAX_REAL_NUMBER;}}
+    KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData& l, const AccumData& p) {for(int k = 0; k < PI_NPIX * PI_NBIN; k++) {l.cost[k] = pi_sat_add(l.cost[k], p.cost[k]); if(p.rmin[k] < l.rmin[k]) {l.rmin[k] = p.rmin[k];}}}
     KOKKOS_INLINE_FUNCTION
     static ActiveData load_active(const DeviceContext& dctx, int active_slot, int i, double h_search, const CallScalars&) {
         ActiveData a{};
@@ -99,10 +102,31 @@ struct PiHistSpec {
     static void pair_kernel(const ActiveData& a, const NeighborData& nb, AccumData& out, NoScatter&, const CallScalars& cs) {
         double r, bill; int pix;
         if(!pi_cell(a.src, *nb.neighbor_particle, nb.neighbor_cell, cs, &r, &pix, &bill)) {return;}
+        if(nb.neighbor_cell->PhotoionizedUntil > cs.ti) {return;} /* marked in this solve by a source before this one */
         double u = bill / a.src.S_pix * PI_BIN_UNIT;
         long long iu = (u >= (double)PI_BIN_MAX) ? PI_BIN_MAX : (long long)llround(u);
         int b = (int)(r * PI_NBIN / a.src.R); if(b >= PI_NBIN) {b = PI_NBIN - 1;}
-        out.cost[pix * PI_NBIN + b] = pi_sat_add(out.cost[pix * PI_NBIN + b], iu);
+        b += pix * PI_NBIN;
+        out.cost[b] = pi_sat_add(out.cost[b], iu); if(r < out.rmin[b]) {out.rmin[b] = r;}
+    }
+};
+static_assert(nlr_mode_a_pair_policy<PiHistSpec>() == ModeAPairAssignment::RowSerial || 4 * sizeof(PiHistOut) + 16 <= 49152, "CUDA team reduction: 4 accumulators and 16 bytes must fit into 48 kB");
+struct PiMarkSpec : PiHistSpec {
+    static constexpr const char *loop_name = "photoion_per_direction_mark";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* writes the mark by an integer maximum */
+    static constexpr bool keeps_neighbour_mass_positive = true; /* its only neighbour write is the mark */
+    using AccumData = PiLedgerOut;
+    static void apply_active_writeback(const neighbor_loop_args& args, int active_slot, int i, const AccumData& accum);
+    KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData& a) {a.bill = a.n = a.m = a.mr = 0;}
+    KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData& l, const AccumData& p) {l.bill += p.bill; l.n += p.n; l.m += p.m; l.mr += p.mr;}
+    KOKKOS_INLINE_FUNCTION
+    static void pair_kernel(const ActiveData& a, const NeighborData& nb, AccumData& out, NoScatter&, const CallScalars& cs) {
+        double r, bill; int pix;
+        if(!pi_cell(a.src, *nb.neighbor_particle, nb.neighbor_cell, cs, &r, &pix, &bill)) {return;}
+        if(r > a.src.mark[pix]) {return;}
+        if(Kokkos::atomic_fetch_max(&nb.neighbor_cell->PhotoionizedUntil, cs.ti + 1) > cs.ti) {return;} /* another source's cell */
+        const double m = (double)nb.neighbor_particle->Mass;
+        out.bill += bill; out.n += 1; out.m += m; out.mr += m * r;
     }
 };
 #endif /* GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION */

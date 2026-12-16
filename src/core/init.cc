@@ -872,6 +872,9 @@ void init(void)
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
         CellP[i].DelayTimeHII = 0;
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        CellP[i].PhotoionizedUntil = 0; /* not read back: the next solve marks */
+#endif
 #ifdef GALSF_FB_TURNOFF_COOLING
         CellP[i].DelayTimeCoolingSNe = 0;
 #endif

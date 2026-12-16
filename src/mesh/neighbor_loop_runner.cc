@@ -12018,8 +12018,9 @@ template void run_neighbor_loop<DynDiffSpec>(const neighbor_loop_args&);
 #ifdef DM_FUZZY
 template void run_neighbor_loop<DMGradSpec>(const neighbor_loop_args&);
 #endif
-#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* one-way star -> gas, pure i-side reduce */
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* one-way star -> gas: i-side reduce; the second also marks the cells */
 template void run_neighbor_loop<PiHistSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<PiMarkSpec>(const neighbor_loop_args&);
 #endif
 
 /* grain_physics: GrainBackrxSpec + GrainRTGasSpec + GrainRTGrainSpec.
