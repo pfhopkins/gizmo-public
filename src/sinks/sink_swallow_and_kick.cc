@@ -1185,25 +1185,20 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 
         /* condition number, smoothing length, and density */
-        CellP[j].ConditionNumber *= 100.0; /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
-#ifndef SINGLE_STAR_SINK_DYNAMICS
-        if(bh_wind) {
-            /* Transport can see a newborn before its first density pass.
-             * Select the kernel-gradient face until it has its own matrix. */
-            CellP[j].NV_T = {};
-            CellP[j].NV_T_face_weights = {};
-            CellP[j].FaceClosureError = 0;
-            CellP[j].ConditionNumber = 2. * DMAX(1.e6, CONDITION_NUMBER_DANGER);
+        /* Transport can see spawned gas before its first density pass.
+         * Select the kernel-gradient face until it has its own matrix. */
+        CellP[j].NV_T = {};
+        CellP[j].NV_T_face_weights = {};
+        CellP[j].FaceClosureError = 0;
+        CellP[j].ConditionNumber = 2. * DMAX(1.e6, CONDITION_NUMBER_DANGER);
 #ifdef KERNEL_CRK_FACES
-            for(auto& correction : CellP[j].Tensor_CRK_Face_Corrections) {correction = 0;}
+        for(auto& correction : CellP[j].Tensor_CRK_Face_Corrections) {correction = 0;}
 #endif
 #ifdef MAGNETIC
-            CellP[j].Face_Area = {};
+        CellP[j].Face_Area = {};
 #ifdef MHD_CONSTRAINED_GRADIENT
-            CellP[j].FlagForConstrainedGradients = 0;
+        CellP[j].FlagForConstrainedGradients = 0;
 #endif
-#endif
-        }
 #endif
         CellP[j].recent_refinement_flag = 1; /* tag the newly-created cell as recently-refined for all purposes */
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
@@ -1305,7 +1300,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         if(bh_wind) {
             // The first drift precedes the newborn's first hydro signal estimate.
             const double signal = DMAX(CellP[j].effective_soundspeed(), CellP[j].fast_MHD_wavespeed());
-            CellP[j].MaxSignalVel = 2. * DMAX(v_magnitude_physical, signal);
+            CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, 2. * DMAX(v_magnitude_physical, signal));
         }
 #endif
 #ifdef CHIMES
