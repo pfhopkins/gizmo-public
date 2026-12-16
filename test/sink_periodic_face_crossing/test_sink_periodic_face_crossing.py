@@ -2,7 +2,7 @@
 
 A periodic box is translation invariant, so the collapse must not care where the faces are. The same drifting
 shu1977 collapse is run twice, once placed so that the sink crosses the x = BoxSize face at t = 0.008 and once
-moved by half a box length so that nothing reaches a face, and the two sink masses are compared.
+moved by half a box length so that nothing reaches a face, and the mass collapsed onto the sink is compared.
 """
 import os
 import shutil
@@ -18,18 +18,30 @@ from gizmo.test import build_gizmo_for_test, default_mpi_ranks, default_omp_thre
 TEST_NAME = "sink_periodic_face_crossing"
 TEST_DIR = Path(__file__).parent
 T_CROSS = 0.008  # when the sink of the "cross" run reaches the face (make_sink_periodic_face_crossing_ics.py)
-# Final sink mass, cross / shift. Before the crossing the two runs differ by up to 1.1% at a snapshot (cells are
-# accreted whole, at different steps); a run whose tree misplaces the sink after the crossing ends 5 to 7% low.
+# The compared quantity is the sink mass plus the gas mass within ENCLOSED_RADII sink radii (Sink_Radius) of the sink.
+# The sink mass alone is bimodal: round-off decides whether a disk forms around the sink and holds back 5 to 7% of its
+# mass (README). The enclosed mass counts the disk either way: cross / shift within 0.25% over 30 healthy run pairs,
+# 5 to 20% low when the sink's tree state is inconsistent across the wrap.
+ENCLOSED_RADII = 30
 MAX_MASS_DIFFERENCE = 0.025
 
 
 def sink_history(output_dir):
-    """Time, number of sinks and total sink mass at each snapshot."""
+    """Time, number of sinks, total sink mass and enclosed mass (sink + gas within ENCLOSED_RADII sink radii of the
+    sink, periodic distances) at each snapshot."""
     rows = []
     for snap in sorted(glob(f"{output_dir}/snapshot_*.hdf5")):
         with h5py.File(snap, "r") as F:
-            m = F["PartType5/Masses"][:] if "PartType5" in F else np.zeros(0)
-            rows.append((float(F["Header"].attrs["Time"]), len(m), float(m.sum())))
+            if "PartType5" not in F:
+                rows.append((float(F["Header"].attrs["Time"]), 0, 0.0, 0.0))
+                continue
+            box = F["Header"].attrs["BoxSize"]
+            m_sink = F["PartType5/Masses"][:]
+            x_sink, r_sink = F["PartType5/Coordinates"][0], F["PartType5/Sink_Radius"][0]
+            x, m = F["PartType0/Coordinates"][:], F["PartType0/Masses"][:]
+            t = float(F["Header"].attrs["Time"])
+        d = np.linalg.norm((x - x_sink + box / 2) % box - box / 2, axis=1)
+        rows.append((t, len(m_sink), float(m_sink.sum()), float(m_sink.sum() + m[d < ENCLOSED_RADII * r_sink].sum())))
     return np.array(rows)
 
 
@@ -58,10 +70,12 @@ def test_sink_periodic_face_crossing():
         assert h[-1, 1] == 1, f"{name} run ended with {int(h[-1, 1])} sinks, expected 1"
 
     both = (cross[:, 2] > 0) & (shift[:, 2] > 0)
-    ratio = cross[both, 2] / shift[both, 2]
-    for t, r in zip(cross[both, 0], ratio):
-        print(f"t = {t:.3f}{' (after the crossing)' if t > T_CROSS else ''}: sink mass cross / shift = {r:.4f}")
+    ratio_sink, ratio = cross[both, 2] / shift[both, 2], cross[both, 3] / shift[both, 3]
+    for t, rs, r in zip(cross[both, 0], ratio_sink, ratio):
+        print(f"t = {t:.3f}{' (after the crossing)' if t > T_CROSS else ''}: cross / shift enclosed mass = {r:.4f}, "
+              f"sink mass = {rs:.4f} (not checked)")
     assert abs(ratio[-1] - 1) < MAX_MASS_DIFFERENCE, (
-        f"the sink that crossed the face ended with {ratio[-1]:.4f} of the mass of the one that did not "
-        f"({cross[-1, 2]:.5f} vs {shift[-1, 2]:.5f} Msun); a periodic box must not depend on where its faces are"
+        f"the sink that crossed the face ended with {ratio[-1]:.4f} of the enclosed mass (sink + gas within "
+        f"{ENCLOSED_RADII} sink radii) of the one that did not ({cross[-1, 3]:.5f} vs {shift[-1, 3]:.5f} Msun); "
+        "a periodic box must not depend on where its faces are"
     )

@@ -167,7 +167,7 @@ def test_shu1977_capture_rank_invariance():
 
     A domain decomposition, hence a fresh tree, is forced on every step (TreeDomainUpdateFrequency 0), so the two runs
     differ by round-off only until chaos amplifies it, which takes far longer than the stretch compared here (sink
-    formation at t = 4.9e-4 and the first two dozen captures). A capture made at one rank count and not at the other is
+    formation at t = 7.5e-4 and the first ~140 captures). A capture made at one rank count and not at the other is
     then a decision that went differently, not noise. Pure MPI, as in production."""
     import subprocess
     import time
@@ -175,7 +175,7 @@ def test_shu1977_capture_rank_invariance():
 
     test_name = "shu1977"
     test_dir = os.path.dirname(os.path.abspath(__file__))
-    t_snap, k_end = 1.4e-4, 4          # compare up to t = 5.6e-4
+    t_snap, k_end = 1.4e-4, 10         # compare up to t = 1.4e-3
     build_gizmo_for_test(test_name, 0, ("OUTPUT_SINK_ACCRETION_HIST",))
     cwd = os.getcwd()
     os.chdir(test_dir)
