@@ -46,6 +46,11 @@ T_HII_ION_MIN = 0.9
 T_WARM_REC = 5000.0
 WARM_REC_MIN = 0.9
 
+# Median dust temperature of the neutral gas must stay below this. That dust sits near radiative equilibrium with the
+# background and the star's attenuated light (tens of K), well below both the ~310 K gas and the gas floor MinGasTemp
+# (500 K), which does not apply to dust. Builds without RT_INFRARED write no dust temperature and skip the check.
+T_DUST_NEUTRAL_MAX = 100.0
+
 # Size, ionized mass and radial momentum of the HII region at TimeMax, measured with the STARFORGE HII-front defaults
 # (case-B interpolation, front line masking, H2 photoionization, no per-kick optical-depth cap) and the Mach-5 ambient
 # (MinGasTemp 500). Repeat runs agree bit for bit; 4 and 48 ranks x 2 threads agree to 0.03% (HII_region) and 0.2%
@@ -213,6 +218,20 @@ def assert_warm_recombination(profiles):
     assert share >= WARM_REC_MIN, \
         f"only {share:.1%} of the recombinations are in gas above {T_WARM_REC:.0f} K (need {WARM_REC_MIN:.0%})"
     return share
+
+
+def assert_neutral_dust_temperature(snap_file):
+    with h5py.File(snap_file, "r") as F:
+        g = F["PartType0"]
+        if "Dust_Temperature" not in g:
+            return None
+        neutral = g["HII"][:] < 0.05
+        Td = np.median(g["Dust_Temperature"][:][neutral])
+        T_gas = np.median(g["Temperature"][:][neutral])
+    print(f"neutral gas: median dust temperature {Td:.4g} K, median gas temperature {T_gas:.4g} K")
+    assert Td < T_DUST_NEUTRAL_MAX, \
+        f"median dust temperature of the neutral gas {Td:.4g} K (gas {T_gas:.4g} K), need < {T_DUST_NEUTRAL_MAX:g} K"
+    return Td
 
 
 def hii_region_size_mass_momentum(snap_file):
@@ -424,8 +443,8 @@ def make_ifront_evolution_plot(all_evo, test_dir):
 # Build + run + check driver
 # --------------------------------------------------------------------------------------
 def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_config_flags=()):
-    """Build+run one variant, validate the final snapshot, compute profiles, assert the
-    HII-region temperature and warm recombination, and emit the per-snapshot T(r) plot plus the I-front-position-
+    """Build+run one variant, validate the final snapshot, compute profiles, assert the neutral gas's dust temperature,
+    the HII-region temperature and warm recombination, and emit the per-snapshot T(r) plot plus the I-front-position-
     vs-time plot for this variant. Returns (profiles, label, ifront_evolution), where
     ifront_evolution is the (times, radii) tuple from compute_ifront_evolution."""
     prepare_inputs(test_dir, test_name)
@@ -434,6 +453,7 @@ def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_confi
     assert_final_time(final_snap, test_name)
     with h5py.File(final_snap, "r") as F:
         assert "PartType5" in F, "Star particle missing from final snapshot"
+    assert_neutral_dust_temperature(final_snap)
 
     profiles = compute_profiles(final_snap)
     assert_hii_temperature(profiles, test_name)
