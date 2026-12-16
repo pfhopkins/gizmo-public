@@ -863,6 +863,7 @@ endif
 JACO_GENERATED = cooling/jaco_eos.cc cooling/microphysics_func_jac.cc cooling/microphysics_func_jac.h cooling/jaco_interp.h
 EOSCOOL_OBJS += cooling/jaco.o cooling/jaco_eos.o cooling/microphysics_func_jac.o
 endif
+JACO_STAMP = cooling/.jaco_codegen_stamp
 
 ## combine all the objects above
 OBJS  = $(CORE_OBJS) $(SYSTEM_OBJS) $(GRAVITY_OBJS) $(HYDRO_OBJS) \
@@ -891,9 +892,15 @@ INCL    += 	declarations/allvars.h \
 ifeq (JACO,$(findstring JACO,$(CONFIGVARS)))
 INCL += cooling/microphysics_func_jac.h cooling/jaco_interp.h
 JACO_PYTHON ?= python3
-$(JACO_GENERATED): $(CONFIG)
+## the codegen runs on every make, so that a change to jaco or to its model reaches the build; it rewrites only the
+## files whose contents change, so an unchanged model recompiles nothing. The stamp runs it once under make -j.
+$(JACO_STAMP): FORCE
 	$(JACO_PYTHON) -m jaco.codegen.gizmo.gizmo $(JACO_MODEL) --language c --ext .cc --output-dir cooling
+	touch $@
+$(JACO_GENERATED): $(JACO_STAMP) ;
 endif
+FORCE:
+.PHONY: FORCE
 
 
 ## now we add special cases dependent on compiler flags. normally we would
@@ -986,6 +993,6 @@ compile_time_info.cc: $(CONFIG) declarations/precompiler_logic.h Template_Config
 
 clean:
 	rm -f $(OBJS) $(FOBJS) $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h
-	rm -f cooling/jaco_eos.cc cooling/microphysics_func_jac.cc cooling/microphysics_func_jac.h cooling/jaco_interp.h
+	rm -f cooling/jaco_eos.cc cooling/microphysics_func_jac.cc cooling/microphysics_func_jac.h cooling/jaco_interp.h $(JACO_STAMP)
 
 
