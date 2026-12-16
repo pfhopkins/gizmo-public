@@ -17,6 +17,11 @@ Terms
 SUNDIALS/CVODE
   No file of this directory is derived from it. Code ported from CVODE carries the BSD 3-clause notice of SUNDIALS in its own file.
 
+Data behind the tables (chem_tables_data.h, generated from the Fortran, and three files that a run will read)
+  H2 cooling: Le Bourlot et al. 1999, MNRAS 305, 802. Shielding of CO: Visser et al. 2009. CO photodissociation: Heays et al. 2017.
+  Metal cooling in collisional ionization equilibrium (wss_z_collis.txt): Wiersma, Schaye & Smith 2009.
+  CO cooling, H2 line opacity, attenuation of the heating radiation, heat from H2 formation: as in SGChem.
+
 Papers to cite
   Networks 5 and 17: Glover & Clark 2012, MNRAS 421, 116 (the network); Nelson & Langer 1997, ApJ 482, 796 (its CO chemistry);
   Glover & Mac Low 2007, ApJS 169, 239 (its hydrogen chemistry); Clark et al. 2019, MNRAS 486, 4622 (the cooling).

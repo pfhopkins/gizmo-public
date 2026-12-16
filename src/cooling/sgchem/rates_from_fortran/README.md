@@ -28,8 +28,8 @@ rate coefficients). The comment above a function gives its Fortran lines and the
 networks and stops if they differ. Where the Fortran offers several fits, `OPTIONS` in the script names the one used; a value without
 a fit stops the script.
 
-Not generated: `cl1`, `cl2`, `cl3` and `cl6`, which the Fortran interpolates from data tables. They come with the code that builds
-the tables.
+Not generated: `cl1`, `cl2` and `cl3`, which the Fortran interpolates from data tables; `../chem_tables_build.cc` builds them (next section).
+`cl6`, the metal-free atomic cooling, is left out: with `WSS_CIE_COOL` the cooling function overwrites its term.
 
 `--all --out DIR` writes all 349 coefficients that the Fortran computes from formulas whatever the options are, with every option.
 Missing there are also `cl52`, `cl59`, `cl60` and `cl61`, because another option of `cl6` sets them to zero. Option 6 of `iflag_3bh2a`
@@ -38,6 +38,22 @@ gives NaN there for `ch1` and what follows from it, because the Fortran has no d
 Assumption: the Fortran is read with `WSS_CIE_COOL` defined, the setting in which metal cooling at high temperature comes from
 the tables of Wiersma, Schaye & Smith (2009). Then the He I and He II excitation and bremsstrahlung coefficients `cl59` to `cl63`
 keep their own values. Without it the Fortran sets them to zero, because its metal-free cooling table (`cl6`) contains them.
+
+## The numbers behind the tables
+
+`extract_tables.py` writes `../chem_tables_data.h`: the points through which the cooling tables of H2 and CO are splined, the ionization of helium, the
+attenuation and shielding curves and the photochemical rates. It is used like `extract_rates.py` (`DIR`, `DIR --check`) and reads
+`mol_data.h`, `coolinmo.F`, `isrf.h`, `h2heat.h`, `shield_data_visser.h` and `photoinit_ism.F`. `test/sgchem_tables` compares the finished tables.
+
+Left out, because networks 5 and 17 never read them: cooling by H2O (both set its abundance to zero), the H2 energy of `eh2-table.txt`
+and the older fit of the adiabatic index, the attenuation curve of the other field option, the older CO shielding curves.
+
+Kept as in the Fortran: the spline takes its slopes as if the points were equally spaced, which the temperatures of CO are not. It passes
+through every point, but its slope jumps where the spacing changes.
+
+Other values than in the copy first received: CO photodissociation 1.411e-10 s^-1 (Heays et al. 2017) instead of 1.235e-10; the CO shielding
+grid of Visser et al. 2009 instead of two curves; temperature and adiabatic index as functions of the energy for 21 instead of 5 H2
+abundances (`energy-table-x.txt`). The points of the H2 and CO cooling, the attenuation curve and the H2 heating share are unchanged.
 
 ## Changes against the Fortran as first received
 
@@ -77,7 +93,7 @@ New, with no counterpart in the first copy:
 Same rate, other unit: ch7 per unit dust-to-gas ratio, cr1, cr2, cr6, cr10, cr11 per unit ionization rate; the
 right-hand sides multiply with the value of the cell. Other changes in the 16 files concern coefficients that networks 5 and 17 do not
 read (networks 15 and 16), the sizes of the tables, names and the stop routine. The photochemical rates of Si and CO, changed
-then too, are not part of these files; they come with the photochemistry.
+then too, are not coefficients of these files: CO is named above, Si is not read.
 
 Open points of the new values:
 - ch9: at 300 K the new fit is 3.5 times the old one. The comment in the Fortran still names Barlow 1984 for it.

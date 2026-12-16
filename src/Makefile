@@ -1417,8 +1417,8 @@ endif
 
 # SGChem chemistry: no external library
 ifneq (,$(filter SGCHEM,$(CONFIGVARS)))
-OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/rates_gen.o
-INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h cooling/sgchem/rates_gen.h cooling/sgchem/rates_registry.inc
+OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/rates_gen.o cooling/sgchem/chem_tables_build.o
+INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h cooling/sgchem/rates_gen.h cooling/sgchem/rates_registry.inc cooling/sgchem/chem_tables.h cooling/sgchem/chem_tables_data.h cooling/sgchem/chem_spline.h
 endif
 
 comma := ,
