@@ -23,8 +23,9 @@
  * before including this header (no include guards on those files). */
 
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+template<typename Particle>
 KOKKOS_INLINE_FUNCTION
-static bool sink_own_wind_is_outward(const particle_data& gas, MyIDType sink_id, MyIDType wind_id,
+static bool sink_own_wind_is_outward(const Particle& gas, MyIDType sink_id, MyIDType wind_id,
                                      const Vec3<double>& separation, const Vec3<double>& relative_velocity)
 {
     return gas.ID == wind_id && gas.ID_generation == sink_id && dot(separation, relative_velocity) >= 0;

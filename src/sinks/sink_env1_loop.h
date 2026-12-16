@@ -357,6 +357,9 @@ struct SinkEnv1Spec {
         MyDouble Mass;
         MyFloat KernelRadius;
         int Type;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        MyIDType ID, ID_generation;
+#endif
         struct Gas {
             MyDouble InternalEnergy;
 #ifdef SINK_OUTPUT_MOREINFO
@@ -508,6 +511,10 @@ struct SinkEnv1Spec {
         entry.Mass = pj.Mass;
         entry.KernelRadius = pj.KernelRadius;
         entry.Type = pj.Type;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        entry.ID = pj.ID;
+        entry.ID_generation = pj.ID_generation;
+#endif
         entry.has_gas = ctx.CellP && pj.Type == 0;
         if(entry.has_gas) {
             entry.gas.InternalEnergy = ctx.CellP[j].InternalEnergy;
