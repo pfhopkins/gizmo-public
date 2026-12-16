@@ -166,7 +166,11 @@ void set_sink_mdot(int i, int n, double dt)
 
 #ifdef SINK_GRAVACCRETION
     /* calculate mdot: gravitational instability accretion rate from Hopkins & Quataert 2011 */
-    if(SinkTempInfo[i].Mgas_in_Kernel > 0)
+    double gas_mass_for_inflow = SinkTempInfo[i].Mgas_in_Kernel;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    gas_mass_for_inflow = SinkTempInfo[i].Mgas_available_for_riaf_inflow;
+#endif
+    if(gas_mass_for_inflow > 0)
     {
         sink_mass = P[n].Sink_Mass;
 #ifdef SINK_ALPHADISK_ACCRETION
@@ -185,7 +189,7 @@ void set_sink_mdot(int i, int n, double dt)
         /* DAA: Jalt_in_Kernel is now the TOTAL angular momentum (need to subtract Jgas here) */
         m_tmp_for_accrate = SinkTempInfo[i].Malt_in_Kernel;
         double j_tmp_for_accrate = (SinkTempInfo[i].Jalt_in_Kernel - SinkTempInfo[i].Jgas_in_Kernel).norm(); /* jx,y,z, is independent of 'a_scale' b/c ~ m*r*v, vphys=v/a, rphys=r*a */
-        fgas_for_accrate = SinkTempInfo[i].Mgas_in_Kernel / m_tmp_for_accrate;
+        fgas_for_accrate = gas_mass_for_inflow / m_tmp_for_accrate;
 
         fac = m_tmp_for_accrate * rmax_for_accrate * sqrt(All.G*(m_tmp_for_accrate+sink_mass)/rmax_for_accrate); /* All.G is G in code (physical) units */
 
@@ -193,7 +197,7 @@ void set_sink_mdot(int i, int n, double dt)
         if(f_disk_for_accrate>1) {f_disk_for_accrate=1;}
         mdisk_for_accrate = m_tmp_for_accrate * f_disk_for_accrate;
 #endif  // if(SINK_GRAVACCRETION == 1)
-        if(mdisk_for_accrate>0) {fgas_for_accrate=SinkTempInfo[i].Mgas_in_Kernel/mdisk_for_accrate;} else {fgas_for_accrate=0;}
+        if(mdisk_for_accrate>0) {fgas_for_accrate=gas_mass_for_inflow/mdisk_for_accrate;} else {fgas_for_accrate=0;}
 
         if((sink_mass <=0)||(fgas_for_accrate<=0)||(m_tmp_for_accrate<=0))
         {
@@ -336,8 +340,7 @@ void set_sink_mdot(int i, int n, double dt)
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL)
         /* subgrid model for convective vs disk regimes, with accretion rates from the high-res simulations */
         double psi_magdisk = 0.1;
-        double r_kernel = P[n].KernelRadius * All.cf_atime;
-        if(r_kernel < ForceSoftening_KernelRadius(n)) {r_kernel = ForceSoftening_KernelRadius(n);}
+        const double r_kernel = DMAX(P[n].KernelRadius, ForceSoftening_KernelRadius(n)) * All.cf_atime;
         double m_sink = P[n].Sink_Mass;
         double m_kernel = SinkTempInfo[i].Malt_in_Kernel + P[n].Mass;
         double m_kernel_nonBH = m_kernel - m_sink;
@@ -353,6 +356,9 @@ void set_sink_mdot(int i, int n, double dt)
         if(ROI_resolved)
         {
             double mgas_enc = SinkTempInfo[i].Mgas_in_Kernel + P[n].Sink_Mass_Reservoir;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            mgas_enc = SinkTempInfo[i].Mgas_available_for_riaf_inflow + P[n].Sink_Mass_Reservoir;
+#endif
             double omega_enc = sqrt(All.G * m_kernel / (r_kernel*r_kernel*r_kernel));
             mdot_ROI = psi_magdisk * mgas_enc * omega_enc;
             SinkTempInfo[i].mdot_reservoir = mdot_ROI;

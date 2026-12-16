@@ -61,6 +61,9 @@ struct SinkEnv1CallScalars {
     NlrCommonScalars common;            /* cf_atime, cf_a2inv, cf_a3inv, G, ... */
     double           sink_radius_grav;  /* SinkParticle_GravityKernelRadius */
     int              owner_task;        /* rank owning the actives this call builds; see load_active */
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyIDType         spawned_wind_cell_id;
+#endif
 };
 
 /* Active-particle state passed into the pair body. Trivially copyable for
@@ -182,6 +185,13 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
 #endif
         accum.Mgas_in_Kernel += wt;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        /* Keep the full environment for gravity and feedback. The RIAF
+         * supply estimate uses the same outflow eligibility as the feed. */
+        if(!sink_own_wind_is_outward(neighbor_particle, active.id, scalars.spawned_wind_cell_id, dP, dv)) {
+            accum.Mgas_available_for_riaf_inflow += wt;
+        }
+#endif
         if(neighbor_cell) { accum.Sink_SurroudingGasInternalEnergy += wt * neighbor_cell->InternalEnergy; }
         Vec3<double> J_gas = cross(dP, dv);
         for(int kv = 0; kv < 3; kv++) accum.Jgas_in_Kernel[kv] += wt * J_gas[kv];
@@ -585,6 +595,9 @@ struct SinkEnv1Spec {
 
         ACCUM_ADD(Sink_SurroudingGasInternalEnergy)
         ACCUM_ADD(Mgas_in_Kernel)
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        ACCUM_ADD(Mgas_available_for_riaf_inflow)
+#endif
         ACCUM_ADD(Mstar_in_Kernel)
         ACCUM_ADD(Malt_in_Kernel)
         ACCUM_ADD_VEC3(Jgas_in_Kernel)

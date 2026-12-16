@@ -22,6 +22,15 @@
 /* Note: caller must have already included kernel.h, particle_data.h, and allvars.h
  * before including this header (no include guards on those files). */
 
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+KOKKOS_INLINE_FUNCTION
+static bool sink_own_wind_is_outward(const particle_data& gas, MyIDType sink_id, MyIDType wind_id,
+                                     const Vec3<double>& separation, const Vec3<double>& relative_velocity)
+{
+    return gas.ID == wind_id && gas.ID_generation == sink_id && dot(separation, relative_velocity) >= 0;
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION
 static double sink_vesc_gpu(const struct particle_data& kp_j,
                             const struct gas_cell_data *kc_j,

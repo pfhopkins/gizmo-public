@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -331,8 +332,15 @@ void spawn_sink_wind_feedback(void)
                 double r2 = MAX_REAL_NUMBER;
                 const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
                 const int ng = N_gas;
+                MyIDType excluded_template_id = 0;
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+                /* A BH launch must not clone an earlier wind cell. Using the
+                 * nearest ejecta places a new shell inside the previous one
+                 * and seeds its fluid state from the resulting pileup. */
+                if(P[i].Type == 5) {excluded_template_id = All.SpawnedWindCellID;}
+#endif
                 int gpu_best_j = -1;
-                if(gizmo_gpu_find_nearest_gas(px, py, pz, ng, &gpu_best_j))
+                if(gizmo_gpu_find_nearest_gas(px, py, pz, ng, excluded_template_id, &gpu_best_j))
                 {
                     dummy_gas_tag = gpu_best_j;
                 }
@@ -351,10 +359,12 @@ void spawn_sink_wind_feedback(void)
 #pragma omp for schedule(static)
                         for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
                         {
-                            if(P[j].Type == 0 && P[j].Mass > 0 && CellP[j].Density > 0 && CellP[j].recent_refinement_flag == 0)
+                            if(P[j].Type == 0 && P[j].Mass > 0 && CellP[j].Density > 0 && CellP[j].recent_refinement_flag == 0 &&
+                               (excluded_template_id == 0 || P[j].ID != excluded_template_id))
                             {
-                                const double dx = P[j].Pos[0] - px, dy = P[j].Pos[1] - py, dz = P[j].Pos[2] - pz;
-                                const double dx2 = dx * dx + dy * dy + dz * dz;
+                                Vec3<double> separation{P[j].Pos[0] - px, P[j].Pos[1] - py, P[j].Pos[2] - pz};
+                                nearest_xyz(separation, -1);
+                                const double dx2 = separation.norm_sq();
                                 if(dx2 < best_r2) {best_r2 = dx2; best_j = j;}
                             }
                         }
@@ -375,9 +385,12 @@ void spawn_sink_wind_feedback(void)
                     {
                         if(P[j].Type==0)
                         {
-                            if((P[j].Mass>0) && (CellP[j].Density>0) && (CellP[j].recent_refinement_flag==0))
+                            if((P[j].Mass>0) && (CellP[j].Density>0) && (CellP[j].recent_refinement_flag==0) &&
+                               (excluded_template_id == 0 || P[j].ID != excluded_template_id))
                             {
-                                double dx2=(P[j].Pos[0]-px)*(P[j].Pos[0]-px) + (P[j].Pos[1]-py)*(P[j].Pos[1]-py) + (P[j].Pos[2]-pz)*(P[j].Pos[2]-pz);
+                                Vec3<double> separation{P[j].Pos[0] - px, P[j].Pos[1] - py, P[j].Pos[2] - pz};
+                                nearest_xyz(separation, -1);
+                                const double dx2 = separation.norm_sq();
                                 if(dx2 < r2) {r2=dx2; dummy_gas_tag=j;}
                             }
                         }
@@ -620,6 +633,17 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if(ghost_require_no_live_pool_for_layout_change("sink_spawn_particle_wind_shell")) {return 0;}
     double *unspawned_mass_ptr = active_unspawned_mass_ptr(i); // whichever reservoir currently holds the discrete-spawn channel for this particle
     double total_mass_in_winds = *unspawned_mass_ptr;
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    const bool bh_wind = P[i].Type == 5;
+    if(bh_wind) {
+        // The disk and BH are not part of the mass available to spawn.
+        double held_mass = P[i].Sink_Mass;
+#ifdef SINK_ALPHADISK_ACCRETION
+        held_mass += P[i].Sink_Mass_Reservoir;
+#endif
+        total_mass_in_winds = DMIN(total_mass_in_winds, DMAX(0., P[i].Mass - held_mass));
+    }
+#endif
     bool spawning_snia = false;
     bool distribute_ssp_balance = false;
     double ssp_ejecta_age = 0;
@@ -640,7 +664,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     }
 #endif
 
-    int n_particles_split   = (int) floor( total_mass_in_winds / target_mass_for_wind_spawning(i) ); /* if we set SINK_WIND_SPAWN we presumably wanted to do this in an exactly-conservative manner, which means we want to have an even number here. */
+    const double requested_wind_cells = floor(total_mass_in_winds / target_mass_for_wind_spawning(i));
+    int n_particles_split = (requested_wind_cells >= 1)
+        ? (int) DMIN(requested_wind_cells, (double)std::numeric_limits<int>::max()) : 0;
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     if(P[i].Type == 4) {
         if(distribute_ssp_balance) {n_particles_split = 2 * (int)ceil(total_mass_in_winds / (2. * target_mass_for_wind_spawning(i)));}
@@ -675,7 +701,10 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #endif
     if((((int)SINK_WIND_SPAWN) % 2) == 0) {if(( n_particles_split % 2 ) != 0) {n_particles_split -= 1;}} /* n_particles_split was not even. we'll wait to spawn this last particle, to keep an even number, rather than do it right now and break momentum conservation */	
-    if( (n_particles_split == 0) || (n_particles_split < 1) ) {return 0;}
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    if(bh_wind) {n_particles_split -= n_particles_split % 2;}
+#endif
+    if(n_particles_split < 1) {return 0;}
     int n0max = DMAX(20 , (int)(3.*(SINK_WIND_SPAWN)+0.1));
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
     n0max = DMAX(6 , (int)(3.*(SINK_WIND_SPAWN)+0.1)); // more conservative to spread over more timesteps to avoid nasty overlaps //
@@ -723,9 +752,25 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         fflush(stdout); endrun(8888);
         return 0;   /* no space left: honor the no-split contract (return 0) instead of spawning past MaxPart */
     }
-    double d_r = 0.25 * KERNEL_CORE_SIZE*P[i].KernelRadius; // needs to be epsilon*KernelRadius where epsilon<<1, to maintain stability //
-    double r2 = (P[dummy_cell_i_to_clone].Pos - P[i].Pos).norm_sq();
-    d_r = DMIN(d_r, 0.5*sqrt(r2));
+    double launch_kernel = P[i].KernelRadius;
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    /* The sink kernel can be filled with wind well inside the resolution of
+     * the ambient gas. Keep the launch scale tied to that ambient resolution. */
+    if(P[i].Type == 5) {launch_kernel = DMAX(launch_kernel, P[dummy_cell_i_to_clone].KernelRadius);}
+#endif
+    double d_r = 0.25 * KERNEL_CORE_SIZE * launch_kernel;
+    Vec3<double> template_separation = P[dummy_cell_i_to_clone].Pos - P[i].Pos;
+    nearest_xyz(template_separation, -1);
+    const double r2 = template_separation.norm_sq();
+    double radius_limit = 0.5 * sqrt(r2);
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    /* A single close ambient cell must not shrink the shell below the
+     * resolution of the gas that supplies its initial fluid state. */
+    if(bh_wind) {
+        radius_limit = DMAX(radius_limit, 0.25 * P[dummy_cell_i_to_clone].Get_Particle_Size());
+    }
+#endif
+    d_r = DMIN(d_r, radius_limit);
 #ifndef SELFGRAVITY_OFF
     d_r = DMAX(d_r , 2.0*EPSILON_FOR_TREERND_SUBNODE_SPLITTING * All.ForceSoftening[0]);
 #endif
@@ -898,6 +943,17 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
                     mode=0; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass; v_magnitude_physical=v_magnitude_physical_default; /* isotropic slow wind */
                 }
             }
+        }
+#endif
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        /* The mixed wind/jet draw changes the per-cell mass. Debit a whole
+         * antipodal pair or leave its mass in the bank for a later launch. */
+        if(bh_wind && (j - (NumPart + num_already_spawned)) % 2 == 0) {
+            if(2. * mass_of_new_particle > total_mass_in_winds) {
+                n_particles_split = j - (NumPart + num_already_spawned);
+                break;
+            }
+            total_mass_in_winds -= 2. * mass_of_new_particle;
         }
 #endif
         v_magnitude_physical_prev = v_magnitude_physical; mode_prev = mode; mass_of_new_particle_prev=mass_of_new_particle;
@@ -1122,6 +1178,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         CellP[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; CellP[j].Gamma = GAMMA_DEFAULT; /* the ionized ideal gas assumed when the energy above was set from a desired temperature */
         CellP[j].Temperature = CellP[j].gas_temperature_from_u(CellP[j].InternalEnergy);
         set_eos_pressure(j, P, CellP); /* the clone carries the template's cached pressure: recompute it for this cell's own energy and density */
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+        if(bh_wind) {
+            // The first drift precedes the newborn's first hydro signal estimate.
+            const double launch_signal = 2. * DMAX(v_magnitude_physical, CellP[j].effective_soundspeed());
+            CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, launch_signal);
+        }
+#endif
 #ifdef CHIMES
         /* the new cell's own CHIMES state, as a split makes one: the clone's solver settings, arrays of its own (never the clone's), and
            abundances for new material in the state every cell of the run starts in (InitIonState), with this cell's elements; its next

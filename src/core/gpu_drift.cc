@@ -1187,7 +1187,7 @@ struct NearestGasMinReducer {
     KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
 };
 
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out)
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType excluded_id, int *best_j_out)
 {
 #ifdef SINK_WIND_SPAWN
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
@@ -1202,9 +1202,11 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *
     try {
         Kokkos::parallel_reduce("gpu_find_nearest_gas", Kokkos::RangePolicy<>(exec, 0, n_gas),
                                 KOKKOS_LAMBDA(const int j, NearestGasMinLoc &best) {
-            if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0) {
-                const double dx = kp[j].Pos[0] - px, dy = kp[j].Pos[1] - py, dz = kp[j].Pos[2] - pz;
-                const double dx2 = dx * dx + dy * dy + dz * dz;
+            if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0 &&
+               (excluded_id == 0 || kp[j].ID != excluded_id)) {
+                Vec3<double> separation{kp[j].Pos[0] - px, kp[j].Pos[1] - py, kp[j].Pos[2] - pz};
+                nearest_xyz(separation, -1);
+                const double dx2 = separation.norm_sq();
                 if(best.idx < 0 || dx2 < best.r2 || (dx2 == best.r2 && j < best.idx)) {
                     best.r2 = dx2;
                     best.idx = j;
@@ -1223,7 +1225,7 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *
     *best_j_out = res.idx;
     return 1;
 #else
-    (void)px; (void)py; (void)pz; (void)n_gas; (void)best_j_out;
+    (void)px; (void)py; (void)pz; (void)n_gas; (void)excluded_id; (void)best_j_out;
     return 0;
 #endif
 }

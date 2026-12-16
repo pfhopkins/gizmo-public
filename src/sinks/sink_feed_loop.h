@@ -71,6 +71,9 @@ struct SinkFeedCallScalars {
                                                  (zero otherwise) — pair-body readers are
                                                  themselves under matching #ifdefs, so the
                                                  fallback zero is never observed */
+#if defined(SINK_WIND_SPAWN) && defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyIDType         spawned_wind_cell_id;
+#endif
     uint64_t         rng_ti;             /* (uint64_t)All.Ti_Current, the event time of the draws */
 };
 
@@ -436,7 +439,14 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
         if(u < 1) { kernel_main(u, hinv3, hinv * hinv3, &wk, &dwk, -1); }
 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
-        if(SwallowID_j < local.claim_token) {
+        bool outward_own_wind = false;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        /* Stochastic disk supply represents inflow. Outward-moving wind
+         * from this sink cannot serve as new supply. Winds that fall back
+         * toward the sink remain eligible for the ordinary capture draw. */
+        outward_own_wind = sink_own_wind_is_outward(neighbor_particle, local.ID, scalars.spawned_wind_cell_id, dpos, dvel);
+#endif
+        if(SwallowID_j < local.claim_token && !outward_own_wind) {
             double dm_toacc = (double)local.Sink_AccretionDeficit
                               - out.mass_markedswallow_scratch;
             double f_accreted = 1.;
