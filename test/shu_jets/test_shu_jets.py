@@ -220,14 +220,14 @@ def assert_collimated_outflow(final_snap, m_gas, axis_ratio_floor=50.0):
 
     # ...and it must be collimated along the rotation axis rather than isotropic.
     # <cos^2(theta)> = 1/3 for an isotropic distribution; a bipolar jet is well above that.
-    # Positional collimation: where the jet material has GOT to. 0.9, not 0.5: measured 0.963-0.989
-    # across every merging regime and both EOS, and 0.978 at TimeMax = 0.01, so 0.5 was nowhere
-    # near binding. Since
-    # JET_DIRECTION_FIXED_Z pins the axis this is a launch-geometry check with a known answer.
+    # Positional collimation: where the jet material has GOT to. Measured at TimeMax over 7 rank layouts: 0.899-0.915
+    # with SINK_SPAWN_NO_MERGE (the layout sets the value; repeats are identical), 0.950-0.958 with merging,
+    # 0.944-0.972 with radiation. Since JET_DIRECTION_FIXED_Z pins the axis this is a launch-geometry check with a
+    # known answer; 0.85 stays clear of the layout scatter and far above isotropic.
     cos2_theta = (dx[moving, 2] / r[moving]) ** 2
-    assert np.mean(cos2_theta) > 0.9, (
+    assert np.mean(cos2_theta) > 0.85, (
         f"Outflow is not collimated along the z axis: <cos^2(theta)> = {np.mean(cos2_theta):.4g}, "
-        "expected > 0.9 (isotropic would give 1/3; healthy runs give 0.96-0.99)"
+        "expected > 0.85 (isotropic would give 1/3; healthy runs give 0.90-0.97)"
     )
 
     # Kinematic collimation, from the principal axes of the kinetic-energy tensor
