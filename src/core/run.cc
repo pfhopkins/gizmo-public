@@ -407,6 +407,12 @@ void run(void)
            global, so folding this in here rather than testing it below costs nothing and keeps one
            flag, reduced once, as the single statement of whether a tree is wanted this step. */
         if(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) {TreeReconstructFlag_local = 1;}
+        /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
+           can discard the tree (group finding on a snapshot does), and the reduce below overwrites
+           the flag with that older copy, which would leave the reuse branch updating a tree that is
+           no longer there. */
+        if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
+        MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
 #ifdef MHD_MODIFIED_GRADIENT
         /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
          * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
@@ -415,10 +421,10 @@ void run(void)
          * those bands are stale for the drifted inactive gas, dropping cross-task faces
          * asymmetrically (ENDRUN 8801). Request a tree rebuild whenever active gas reaches
          * ActiveFractionForMGSweep so gizmo_full_drift_to() and force_treebuild() bring every gas
-         * cell and node band current before hydro runs. The outer guard is rank-uniform and skips
-         * the collective on steps that either already rebuild or cannot reach the MG threshold. */
-        if(All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
-           !(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) &&
+         * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
+         * Allreduce so every input in the outer guard is rank-uniform and steps that already
+         * rebuild (or cannot reach the MG threshold) skip the extra collective. */
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
            (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
         {
             long long active_gas_loc = 0, active_gas_glob = 0;
@@ -427,16 +433,10 @@ void run(void)
             else {active_gas_glob = active_gas_loc;}
             if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
             {
-                TreeReconstructFlag_local = 1;
+                TreeReconstructFlag = 1;
             }
         }
 #endif
-        /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
-           can discard the tree (group finding on a snapshot does), and the reduce below overwrites
-           the flag with that older copy, which would leave the reuse branch updating a tree that is
-           no longer there. */
-        if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
-        MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
         /* A particle drifted outside the domain extent needs the full decomposition, which re-measures it.
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
