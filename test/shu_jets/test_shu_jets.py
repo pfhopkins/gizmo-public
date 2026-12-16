@@ -381,6 +381,45 @@ def test_shu_jets(num_mpi_ranks, num_omp_threads, eos_flags, merge_flags):
     plot_angmom_vs_mass(extra_config_flags)
 
 
+MHD_RAD_JETS = JETS + RAD + ("MAGNETIC",)
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(),))
+@pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
+def test_shu_jets_mhd_from_zero_field(num_mpi_ranks, num_omp_threads):
+    """MHD with jets, started with B = 0: the magnetic energy must stay negligible.
+
+    The ICs carry no field, so the only seed is the floor field spawned jet cells are born with, and nothing in this
+    problem can amplify it by orders of magnitude within a few kyr. Spawned cells are launched supersonically, so their
+    faces with the envelope are mostly vacuum-trapped (no fluxes). A face-normal field kept on those faces is then the
+    only coupling across them, and it did amplify the field: E_mag/E_th of the gas rose from ~1e-11 to 3e-7 at t = 2e-3
+    and 1e-5 by 2.25e-3, against ~1e-11 throughout with B_n = 0 on faces touching a spawned cell (3 ranks; jets start at
+    t = 1.25e-3). Radiative feedback is on so the sink forms early (t ~ 5e-4)."""
+    generate_ics()
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags=MHD_RAD_JETS,
+                       param_overrides={"TimeMax": 3e-3, "TimeBetSnapshot": 2.5e-4})
+    final_snap = get_final_snapshot(TEST_NAME, MHD_RAD_JETS)
+    assert_final_time(final_snap, TEST_NAME)
+    units = parse_params(str(TEST_DIR / f"{TEST_NAME}.params"))
+    l_cm, m_g, v_cms = (float(units[k]) for k in ("UnitLength_in_cm", "UnitMass_in_g", "UnitVelocity_in_cm_per_s"))
+    b_gauss = float(units.get("UnitMagneticField_in_gauss", 1.0))
+    ratios = []
+    for snap in sorted(glob(f"{variant_output_dir(TEST_NAME, MHD_RAD_JETS)}/snapshot_*.hdf5")):
+        with h5py.File(snap, "r") as f:
+            g = f["PartType0"]
+            m = g["Masses"][:].astype(float)
+            vol_cm3 = m / g["Density"][:].astype(float) * l_cm**3
+            e_mag = np.sum(np.sum((g["MagneticField"][:].astype(float) * b_gauss) ** 2, axis=1) / (8 * np.pi) * vol_cm3)
+            e_th = np.sum(m * g["InternalEnergy"][:].astype(float)) * m_g * v_cms**2
+            n_spawned = int(np.sum(g["ParticleIDs"][:] >= 1913298393))  # SpawnedWindCellID and SpawnedWindCellID + 1
+            ratios.append((float(f["Header"].attrs["Time"]), e_mag / e_th, n_spawned))
+    assert ratios[-1][2] > 0, "no jet cells were spawned, so the faces this test is about were never exercised"
+    t_worst, worst, _ = max(ratios, key=lambda r: r[1])
+    assert worst < 1e-8, (
+        f"an unmagnetized run magnetized itself: gas E_mag/E_th reached {worst:.3g} at t = {t_worst:.4g} "
+        f"(by snapshot: {', '.join(f'{t:.4g}: {r:.2g}' for t, r, _ in ratios)})")
+
+
 def _final_energetics(merge_flags):
     """Total gas energy, outward momentum and sink mass from a variant's last snapshot.
 
