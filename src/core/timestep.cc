@@ -531,7 +531,11 @@ void find_timesteps(void)
      * after its full active-particle timestep loop has drained. No MPI
      * inside get_timestep() — ranks complete that loop at different
      * cumulative counts so any per-particle collective would deadlock. */
+#ifdef KETJU_REGULARIZATION
+    ketju_find_regions(); /* does this collective, with a flag of its own in it */
+#else
     gizmo_collect_controlled_stop();
+#endif
 
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
 }

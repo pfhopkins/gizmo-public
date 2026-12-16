@@ -85,6 +85,16 @@ void gizmo_collect_controlled_stop(void)
     ControlledStop_GlobalCode = global;
 }
 
+#ifdef KETJU_REGULARIZATION
+int gizmo_collect_controlled_stop_and_max(int value)
+{
+    int local[2] = {ControlledStop_LocalCode, value}, global[2] = {0, 0};
+    MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = global[0];
+    return global[1];
+}
+#endif
+
 int         gizmo_controlled_stop_code(void)         { return ControlledStop_GlobalCode; }
 const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_LocalCode != 0) ? ControlledStop_LocalDiag : NULL; }
 

@@ -217,8 +217,9 @@
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Pure-Tree Options for Direct N-body of small-N groups (recommended for hard binaries, etc)
 #GRAVITY_ACCURATE_FEWBODY_INTEGRATION # enables a suite: GRAVITY_HYBRID_OPENING_CRIT, TIDAL_TIMESTEP_CRITERION, to more accurately follow few-body point-like dynamics in the tree. currently compatible only with pure-tree gravity.
-#KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). Covers the build, the start-up check, the parameters, the particle fields and the interface to the integrator: no particle of a run is integrated with it. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
+#KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). Covers the build, the start-up check, the parameters, the particle fields, the interface to the integrator and the search for the groups of stars it is meant for: no particle of a run is integrated with it. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
 #TEST_KETJU_MSTAR_PAIR          # TESTING ONLY: integrate the two particles with IDs 1 and 2 with MSTAR from TimeBegin to TimeMax at start-up and print the result (test/ketju_binary); the run itself is not changed. Requires KETJU_REGULARIZATION.
+#TEST_KETJU_REGION_LOG          # TESTING ONLY: print the stars every search for regions considers and the regions it finds (test/ketju_regions). Requires KETJU_REGULARIZATION.
 ## ----------------------------------------------------------------------------------------------------
 # -------------------------------------- arbitrary time-dependent dark energy equations-of-state, expansion histories, or gravitational constants
 #GR_TABULATED_COSMOLOGY         # enable reading tabulated cosmological/gravitational parameters (top-level switch)

@@ -1794,6 +1794,9 @@ void run(void);
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
 void        gizmo_collect_controlled_stop(void);
+#ifdef KETJU_REGULARIZATION
+int         gizmo_collect_controlled_stop_and_max(int value);   /* the same collective; returns the largest value over the ranks */
+#endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
