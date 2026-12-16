@@ -22,7 +22,7 @@ ketju-path:
 else ifeq ($(filter clean,$(MAKECMDGOALS)),)
 $(if $(KETJU_OK),,$(error KETJU_REGULARIZATION: no MSTAR install (include/mstar/mstar.hpp, include/ketju_integrator/ketju_integrator.h, lib/libmstar.a) at KETJU_PATH=$(KETJU_PATH); run scripts/get_ketju.sh))
 endif
-OBJS += gravity/ketju/ketju_mstar_kokkos.o gravity/ketju/ketju_params.o
+OBJS += gravity/ketju/ketju_mstar_kokkos.o gravity/ketju/ketju_params.o gravity/ketju/ketju_coupling.o
 INCL += gravity/ketju/ketju_mstar_kokkos.h gravity/ketju/ketju_precompiler_logic.h gravity/ketju/ketju_proto.h \
         gravity/ketju/ketju_global_fields.h gravity/ketju/ketju_particle_fields.h
 CFLAGS += -I$(KETJU_PATH)/include

@@ -5049,6 +5049,9 @@ void gizmo_kokkos_finalize(void)
     host_walk_shadow_release();
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
+#ifdef KETJU_REGULARIZATION
+    kj_mstar_release_device_state();
+#endif
     density_hbm_gas_mirror_release();
     gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();

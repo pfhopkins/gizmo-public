@@ -20,9 +20,6 @@
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../galaxy_sf/single_star_imf.h"
 #endif
-#ifdef KETJU_REGULARIZATION
-#include "../gravity/ketju/ketju_mstar_kokkos.h"
-#endif
 
 
 /*! \file begrun.c
@@ -338,6 +335,10 @@ void begrun(void)
     {
       init();			/* ... read in initial model */
       if(gizmo_poll_controlled_stop()) return; /* initial conditions refused while being set up (e.g. a CompositionType naming no material) */
+#ifdef TEST_KETJU_MSTAR_PAIR
+      ketju_test_mstar_pair();
+      if(gizmo_poll_controlled_stop()) return;
+#endif
     }
   else
     {
