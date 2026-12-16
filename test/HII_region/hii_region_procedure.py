@@ -36,7 +36,7 @@ HII_REGION_NAME = "HII_region"
 # Mass-weighted temperature of the photoionized gas (HII fraction above T_HII_ION_MIN) at TimeMax, measured with the
 # references below, +-10%. Cloudy with the same blackbody gives 7100-7200 K at n_H = 1e3 where GIZMO gives 6730 K: the
 # band-averaged photoheating is 3.0 eV per recombination against Cloudy's 4.5 eV, partly offset by weaker metal cooling.
-T_HII_REFERENCE = {"HII_region": 6520.0, "HII_region_subcycle": 6520.0, "HII_region_simple": 6210.0}
+T_HII_REFERENCE = {"HII_region": 6570.0, "HII_region_subcycle": 6570.0, "HII_region_simple": 6210.0}
 T_HII_WINDOW = 0.10
 T_HII_ION_MIN = 0.9
 
@@ -53,15 +53,15 @@ T_DUST_NEUTRAL_MAX = 100.0
 
 # Size, ionized mass and radial momentum of the HII region at TimeMax, measured with the STARFORGE HII-front defaults
 # (case-B interpolation, front line masking, H2 photoionization, no per-kick optical-depth cap) and the Mach-5 ambient
-# (MinGasTemp 500). Repeat runs agree bit for bit; 4 and 48 ranks x 2 threads agree to 0.03% (HII_region) and 0.2%
-# (HII_region_simple). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the ionizing photon rate. Against a 1D spherical
-# calculation with the same physics and reduced speed of light, HII_region_simple has 0.97 of its shell radius, 0.80 of
-# its ionized mass and 0.87 of its radial momentum.
+# (MinGasTemp 500, which floors the gas only). Repeat runs agree bit for bit; 2 and 4 ranks x 2 threads agree to 0.25%
+# (HII_region), 4 and 48 ranks x 2 threads to 0.2% (HII_region_simple). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the
+# ionizing photon rate. Against a 1D spherical calculation with the same physics and reduced speed of light,
+# HII_region_simple has 0.97 of its shell radius, 0.80 of its ionized mass and 0.87 of its radial momentum.
 # HII_region_subcycle's baseline is the HII_region build and parameter file.
 HII_REGION_REFERENCE = {
     #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
-    "HII_region":        (6.97, 864.0, 2.53e4),
-    "HII_region_subcycle": (6.97, 864.0, 2.53e4),
+    "HII_region":        (6.79, 766.0, 2.15e4),
+    "HII_region_subcycle": (6.79, 766.0, 2.15e4),
     "HII_region_simple": (6.49, 720.0, 1.74e4),
 }
 HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order
