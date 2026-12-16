@@ -1166,7 +1166,7 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
 {(void)active_list; (void)n_active; if(cands_out) {*cands_out = NULL;} if(n_cands_out) {*n_cands_out = 0;} return 0;}
 #endif
 
-#ifdef SINK_WIND_SPAWN
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
 struct NearestGasMinReducer {
     using reducer = NearestGasMinReducer;
     using value_type = SinkWindTemplate;
@@ -1184,9 +1184,9 @@ struct NearestGasMinReducer {
 };
 #endif
 
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType excluded_id, int *best_j_out)
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out)
 {
-#ifdef SINK_WIND_SPAWN
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
@@ -1203,7 +1203,7 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDT
             if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0) {
                 Vec3<double> separation{kp[j].Pos[0] - px, kp[j].Pos[1] - py, kp[j].Pos[2] - pz};
                 nearest_xyz(separation, -1);
-                const SinkWindTemplate candidate{separation.norm_sq(), j, excluded_id != 0 && kp[j].ID == excluded_id};
+                const SinkWindTemplate candidate{separation.norm_sq(), j, wind_template_id != 0 && kp[j].ID == wind_template_id};
                 if(candidate.better_than(best)) {best = candidate;}
             }
         }, NearestGasMinReducer(res));
@@ -1219,7 +1219,7 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDT
     *best_j_out = res.index;
     return 1;
 #else
-    (void)px; (void)py; (void)pz; (void)n_gas; (void)excluded_id; (void)best_j_out;
+    (void)px; (void)py; (void)pz; (void)n_gas; (void)wind_template_id; (void)best_j_out;
     return 0;
 #endif
 }

@@ -363,7 +363,9 @@ void set_sink_mdot(int i, int n, double dt)
             // Disk material can flow inward through the ROI, but it is
             // already in the reservoir and cannot be credited as new gas.
             mdot_ROI = psi_magdisk * (gas_supply + P[n].Sink_Mass_Reservoir) * omega_enc;
+#ifndef SINK_GRAVCAPTURE_GAS
             SinkTempInfo[i].mdot_reservoir = psi_magdisk * gas_supply * omega_enc;
+#endif
         } else {
             double omega_enc = sqrt(All.G * P[n].Mass / (r_roi*r_roi*r_roi));
             double mdot_ROI_alt = psi_magdisk * P[n].Sink_Mass_Reservoir * omega_enc;

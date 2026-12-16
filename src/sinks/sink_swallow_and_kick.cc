@@ -1039,9 +1039,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #if defined(SINK_THERMALFEEDBACK)
         CellP[j].Injected_Sink_Energy = 0;
 #endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+        CellP[j].Rad_Accel = {};
+#endif
 #ifdef RADTRANSFER
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
+            CellP[j].Rad_Je[k] = 0;
             CellP[j].Rad_E_gamma[k] = 0;
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = 0; CellP[j].Dt_Rad_E_gamma[k] = 0;
@@ -1113,8 +1117,12 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         P[j].dp = {};
         const auto folds = box_wrap_position_to_primary_image(P[j].Pos);
 #ifdef BOX_SHEARING
-        P[j].Vel[BOX_SHEARING_PHI_COORDINATE] +=
-            (folds.down_from_above - folds.up_from_below) * Shearing_Box_Vel_Offset;
+        for(int fold = 0; fold < folds.up_from_below; fold++) {
+            P[j].Vel[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;
+        }
+        for(int fold = 0; fold < folds.down_from_above; fold++) {
+            P[j].Vel[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;
+        }
 #else
         (void)folds;
 #endif
@@ -1162,6 +1170,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         if(bh_wind) {
             // Give the first drift a scale consistent with the launch shell.
             P[j].KernelRadius = DMIN(launch_kernel, d_r / (0.25 * KERNEL_CORE_SIZE));
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+            P[j].AGS_KernelRadius = P[j].KernelRadius;
+#endif
             if(wind_only_template) {CellP[j].Density = 0;} // use the isolated-cell seed below
             gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);
         }
