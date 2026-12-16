@@ -1,0 +1,23 @@
+Origin and terms of cooling/sgchem
+
+What it is
+  A rewrite in C++ of the SGChem networks 5 and 17, with their common rates, photochemistry and cooling. The rate coefficients are
+  generated from the Fortran, with the changes listed in the recipe (rates_from_fortran/README.md, which comes with the rate
+  coefficients). The Fortran itself is not distributed with GIZMO.
+
+Credits
+  Network 17: Simon Glover and Ulrich Steinwandel.
+  Network 5 and the common rates, photochemistry and cooling: Simon Glover. Paul Clark tested and debugged many versions of SGChem.
+  A few naming conventions and one or two cooling coefficients go back to earlier routines by G. Suttner, M. D. Smith and G. Pavlovski.
+
+Terms
+  The C++ files of this directory: Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026, GNU General Public License, version 3.
+  Simon Glover agreed in December 2026 to the C++ version of SGChem being public under this licence.
+
+SUNDIALS/CVODE
+  No file of this directory is derived from it. Code ported from CVODE carries the BSD 3-clause notice of SUNDIALS in its own file.
+
+Papers to cite
+  Networks 5 and 17: Glover & Clark 2012, MNRAS 421, 116 (the network); Nelson & Langer 1997, ApJ 482, 796 (its CO chemistry);
+  Glover & Mac Low 2007, ApJS 169, 239 (its hydrogen chemistry); Clark et al. 2019, MNRAS 486, 4622 (the cooling).
+  Network 17 in addition: Clark et al. 2011, ApJ 727, 110 (the primordial chemistry).

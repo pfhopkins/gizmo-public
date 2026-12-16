@@ -2016,7 +2016,7 @@
 #define NUM_STARFORGE_FEEDBACK_TRACERS 0
 #endif
 
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* SGCHEM takes its gas-phase C, O and Si from these slots, without the cooling tables */
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 10
 #else
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 0
@@ -2504,4 +2504,40 @@
 
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_precompiler_logic.h"
+#endif
+
+/* SGChem chemistry (cooling/sgchem). Late in this file, after every block that switches on one of the modules it checks. */
+#ifdef SGCHEM
+#if !defined(COOLING) || !defined(METALS)
+#error "SGCHEM requires COOLING and METALS"
+#endif
+#if !defined(CHEMISTRYNETWORK) || ((CHEMISTRYNETWORK+0 != 5) && (CHEMISTRYNETWORK+0 != 17))
+#error "SGCHEM requires CHEMISTRYNETWORK=5 (H2, H+, CO) or CHEMISTRYNETWORK=17 (adds He+, He++, D+, HD)"
+#endif
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+#error "SGCHEM, CHIMES and COOL_GRACKLE are alternative chemistry networks: choose one"
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+#error "SGCHEM: COOL_MOLECFRAC=6 integrates its own H2 fraction; the network follows H2 itself"
+#endif
+/* not implemented yet (pfhopkins/gizmo#69): each check goes with the change that couples the module to the network */
+#if defined(RADTRANSFER) || defined(RT_USE_TREECOL_FOR_NH) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_ISRF_BACKGROUND)
+#error "SGCHEM: photochemistry from a transported radiation field, stellar or background far-UV light, tree columns or HII regions is not implemented yet"
+#endif
+#if defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+#error "SGCHEM: ionization by an evolved cosmic-ray fluid or COSMIC_RAY_SUBGRID_LEBRON is not implemented yet"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "SGCHEM: dust and depletion from GALSF_ISMDUSTCHEM_MODEL are not implemented yet"
+#endif
+#if defined(TWO_TEMPERATURE_PLASMA) || defined(EOS_SUBSTELLAR_ISM)
+#error "SGCHEM: the network solves for one gas temperature with its own equation of state; TWO_TEMPERATURE_PLASMA and EOS_SUBSTELLAR_ISM are not implemented yet"
+#endif
+#if (CHEMISTRYNETWORK+0 == 17)
+#define SGCHEM_NUM_TRACKED_SPECIES 7
+#else
+#define SGCHEM_NUM_TRACKED_SPECIES 3
+#endif
+#elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
+#error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
 #endif

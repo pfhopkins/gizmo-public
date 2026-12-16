@@ -1415,6 +1415,12 @@ OBJS    += cooling/chimes/chimes.o cooling/chimes/chimes_cooling.o cooling/chime
 INCL    += cooling/chimes/chimes_interpol.h cooling/chimes/chimes_proto.h cooling/chimes/chimes_vars.h 
 endif
 
+# SGChem chemistry: no external library
+ifneq (,$(filter SGCHEM,$(CONFIGVARS)))
+OBJS    += cooling/sgchem/sgchem.o
+INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h
+endif
+
 comma := ,
 # Grackle (>= 3), built with Grackle's CMake build, which installs a grackle.pc file: pkg-config then gives the compile and link
 #   flags, including the Fortran/HDF5 dependencies of a static libgrackle.a. grackle.pc is looked up as

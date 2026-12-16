@@ -84,6 +84,7 @@
         + [Built-In Cooling & Thermochemistry Physics](#config-fluids-cooling-builtin)
         + [Grackle Thermochemistry Libraries](#config-fluids-cooling-grackle)
         + [CHIMES Thermochemistry Libraries](#config-fluids-cooling-chimes)        
+        + [SGChem Thermochemistry](#config-fluids-cooling-sgchem)
     + [Radiation Hydrodynamics](#config-rhd)
         + [Radiation Transport Methods](#config-rhd-methods)
         + [Numerical Solvers & Optimization](#config-rhd-numerical)
@@ -2549,7 +2550,24 @@ The CHIMES modules in this code have many additional options, only some of the m
 **CHIMES\_INITIALISE\_IN\_EQM**: By default the initial ion and molecule abundances are read from the ICs (or snapshot). With this enabled they are not read. Instead, at startup (any restart flag except 1), each gas cell's chemistry is evolved at fixed temperature for ten intervals of $\sim(1/n_{\rm H})$ Myr each (capped at 1 Gyr per interval), bringing the abundances close to chemical equilibrium. Stellar fluxes from the gravity tree are not yet available at that point, so the equilibrium includes only the UV background.
 
 
+<a name="config-fluids-cooling-sgchem"></a>
+### _SGChem Thermochemistry (in development)_
 
+```bash
+##-----------------------------------------------------------------------------------------------------
+#SGCHEM                         # top-level switch
+#CHEMISTRYNETWORK=5             # network: 5 (H2, H+, CO) or 17 (also He+, He++, D+, HD)
+#SGCHEM_PRIMORDIAL_HELIUM       # primordial helium abundance
+##-----------------------------------------------------------------------------------------------------
+```
+
+A non-equilibrium network for molecular hydrogen, ionized hydrogen and CO and for the cooling of interstellar gas: a rewrite in C++ of the SGChem networks 5 and 17. Network 17 was written by Simon Glover and Ulrich Steinwandel; network 5 and the common rates, photochemistry and cooling by Simon Glover; Paul Clark tested and debugged many versions of SGChem. Please cite Glover & Clark 2012 (MNRAS 421, 116), Nelson & Langer 1997 (ApJ 482, 796), Glover & Mac Low 2007 (ApJS 169, 239) and Clark et al. 2019 (MNRAS 486, 4622), and for network 17 also Clark et al. 2011 (ApJ 727, 110). The rate coefficients are generated from the Fortran, with the changes listed in the recipe (`src/cooling/sgchem/rates_from_fortran/README.md`, with the rate coefficients); the Fortran is not distributed with GIZMO. It needs no external library. **The module is in development: so far only library layers exist that nothing calls, and with `SGCHEM` set the gas still cools with the default network; the log says so at start-up.** The origin of the networks, their terms and the papers to cite are in `src/cooling/sgchem/NOTICE`.
+
+**SGCHEM**: Top-level switch. Requires `COOLING`, `METALS` and `CHEMISTRYNETWORK`. It carries the 10 element slots of `COOL_METAL_LINES_BY_SPECIES`, filled from the same solar abundances and `InitMetallicity`, without its cooling tables; the helium of a cell comes from its slot. The combinations that are not implemented yet stop the compilation with a message.
+
+**CHEMISTRYNETWORK**: The network. 5 follows H2, H+ and CO; 17 also follows He+, He++, D+ and HD.
+
+**SGCHEM\_PRIMORDIAL\_HELIUM**: Uses 0.079 helium nuclei per hydrogen nucleus (primordial gas, helium mass fraction 0.24) instead of 0.1 (mass fraction 0.286).
 
 
 <a name="config-rhd"></a>

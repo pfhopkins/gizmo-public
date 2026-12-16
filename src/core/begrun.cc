@@ -168,6 +168,9 @@ void begrun(void)
 
 #ifdef COOLING
   InitCool();
+#ifdef SGCHEM
+  if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
+#endif
 #endif
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
   InitCool_dm();
