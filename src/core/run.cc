@@ -290,6 +290,8 @@ void run(void)
             break;
         }
 
+        gizmo_particle_storage_adaptive_step((long long)All.NumCurrentTiStep);
+
         find_timesteps();		/* find-timesteps */
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()

@@ -100,6 +100,15 @@ static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value
 #define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
 #endif
 
+/* Fuse rt_update_kappas_for_cell() directly into transport_gradients_evaluate_gpu()
+ * whenever every opacity branch is device-callable (eliminates a full-array host C2C
+ * sweep on every RADTRANSFER transport sub-step). */
+#if defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH) && defined(RADTRANSFER) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(COOL_GRACKLE) && !defined(CHIMES) && \
+    !(defined(RT_INFRARED) && defined(COOLING) && !defined(RT_CHEM_PHOTOION))
+#define TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU 1
+#endif
+
 /* Frozen 24-byte pair gradient weight vector (-wk_for_grad * dp) cached on
  * sub-step 0 for the prefix of CSR pairs active on later sub-steps (s > 0).
  * Zero vector {0,0,0} is the sentinel for skipped / out-of-kernel (r >= h_i) pairs. */

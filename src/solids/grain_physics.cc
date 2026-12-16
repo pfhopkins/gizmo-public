@@ -32,6 +32,9 @@
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
 
 extern void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, int *, int);
+#if defined(GRAIN_BACKREACTION)
+extern void grain_backrx_reset_gas_accel_time(const int *, int);
+#endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
 extern void cbe_dust_gas_drag(void);
 #endif
@@ -113,21 +116,7 @@ void apply_grain_dragforce(void)
      * defeat the receiver min-update (GrainBackrxSpec::load_active would see MAX_REAL_NUMBER).
      * Restrict the reset to receiver-fluid gas, i.e. FLUID_DEFAULT under multifluid,
      * all Type=0 under non-multifluid GRAIN_FLUID. */
-    {
-        const size_t n_act_all = ActiveParticleList.size();
-        const int *act_ptr = ActiveParticleList.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_all))
-#endif
-        for(size_t k = 0; k < n_act_all; k++) {
-            const int ii = act_ptr[k];
-            if(P[ii].Type != 0) continue;
-#ifdef HYDRO_MULTIFLUID
-            if(P[ii].FluidType != FLUID_DEFAULT) continue;
-#endif
-            P[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
-        }
-    }
+    grain_backrx_reset_gas_accel_time(ActiveParticleList.data(), (int) ActiveParticleList.size());
     grain_backrx_calc(); /* assign the back-reaction force among neighbors [runner port] */
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)

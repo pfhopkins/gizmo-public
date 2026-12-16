@@ -5554,7 +5554,7 @@ static long long mode_d_worst_envelopes_per_active(void)
 }
 
 /* Every message a Mode D call posts is one staging message at most, so MPI's int byte count always holds it. */
-static_assert(GX_MODE_D_STAGING_MAX_MESSAGE_BYTES <= (size_t) INT_MAX,
+static_assert(GX_MODE_D_STAGING_SLAB_BYTES_COHERENT / 4 <= (size_t) INT_MAX,
               "a Mode D staging message must fit one MPI byte count");
 
 /* The round arena: what one round holds per envelope or per record, carved out of one allocation for a capacity of
@@ -6223,9 +6223,9 @@ static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_
 {
     *plan = ModeDWorkspacePlan{};
     if(NTask <= 1) {return 0;}
-    /* Payloads move through the staging in messages of at most GX_MODE_D_STAGING_MAX_MESSAGE_BYTES, a header
+    /* Payloads move through the staging in messages of at most gx_mode_d_staging_max_message_bytes(), a header
      * and whole records: one record must fit in one. */
-    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
+    const size_t room = gx_mode_d_staging_max_message_bytes() - sizeof(ModeDSegmentHeader);
     if(query_bytes > room || reply_bytes > room) {*why = "one query or reply record is larger than a staging message"; return 1;}
     const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
     const long long chunk_bytes = (long long) comm_chunk_bytes();
@@ -6289,7 +6289,7 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
     if(ok) {
         char *base[ModeDSegmentStream::ROLES];
         for(int r = 0; r < ModeDSegmentStream::ROLES; r++) {base[r] = gx_mode_d_staging_slab(r, 0);}
-        lease->stream.attach(base, GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
+        lease->stream.attach(base, gx_mode_d_staging_max_message_bytes());
     }
     return ok ? 0 : 1;
 }
@@ -6298,7 +6298,7 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
 static_assert((int) GX_MODE_D_QUERIES_OUT == (int) ModeDSegmentStream::QUERIES_OUT && (int) GX_MODE_D_QUERIES_IN == (int) ModeDSegmentStream::QUERIES_IN &&
               (int) GX_MODE_D_REPLIES_OUT == (int) ModeDSegmentStream::REPLIES_OUT && (int) GX_MODE_D_REPLIES_IN == (int) ModeDSegmentStream::REPLIES_IN,
               "the staging roles and the stream's roles are one numbering");
-static_assert((size_t) ModeDSegmentStream::SLOTS * GX_MODE_D_STAGING_MAX_MESSAGE_BYTES == GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES,
+static_assert((int) ModeDSegmentStream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
               "a role's slabs are exactly its slots, contiguous");
 
 /* The collective verdict on a Mode D call.  A rank that cannot hold the call's storage (or the device would not
@@ -6318,6 +6318,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
                                    bool iterates_on_device, size_t scratch_bytes, int num_subgroups, int host_ok)
 {
     if(gx_mode_d_staging_unavailable()) {return ModeDAdmission::StorageRefused;}
+    gx_mode_d_staging_init_slab_bytes();
     const char *why = nullptr;
     int tree_ok = 1, staging_ok = 1, map_granted = 1, map_wellformed = 1;
 #if defined(CRAY_MPICH_VERSION)
@@ -6390,7 +6391,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
             printf("%s: task %d declines a device-resident call: %s (%.1f MB device, %.1f MB pinned staging); "
                    "a call declined this way %s on every rank\n",
                    caller, ThisTask, why, (lease->plan.device_bytes > 0 ? lease->plan.device_bytes : 0) / (1024.0 * 1024.0),
-                   (double) GX_MODE_D_STAGING_BYTES / (1024.0 * 1024.0),
+                   (double) gx_mode_d_staging_bytes() / (1024.0 * 1024.0),
                    all[1] ? "goes to Mode B (or keeps its usual path if Mode B is switched off)"
                           : "keeps the path it had before Mode D (another task could not describe its tree)");
             fflush(stdout);
@@ -6604,6 +6605,14 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
           plan.path == NeighborLoopPlan::Path::ModeB_Remote) &&
          !(nlr_spec_mode_b_device_eval_supported_v<Spec> && nlr_spec_writes_neighbour_motion_v<Spec>)) ? 0 : 1;
     NlrMotionTargetScope<Spec> motion_target_scope(motion_needs_device_fence);
+    struct NlrAdaptiveTimerGuard {
+        double t0;
+        int on_device;
+        ~NlrAdaptiveTimerGuard() { gizmo_particle_storage_note_consumer_time(on_device, timediff(t0, my_second())); }
+    };
+    const int nlr_on_device = (plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl ||
+                               plan.path == NeighborLoopPlan::Path::ModeD_DeviceFused) ? 1 : 0;
+    NlrAdaptiveTimerGuard adaptive_timer_guard{my_second(), nlr_on_device};
 
     /* ---- Hard-corridor counter snapshot (always-on, every build) ---- */
     /* Mode B paths must NOT enter move_particles, ghost_exchange_impl, or
@@ -10447,7 +10456,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
     /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
     auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
     const size_t per_slot = sizeof(AccumData) + sizeof(double) + sizeof(IterScratch);
-    int seg_slots = (int) ((GX_MODE_D_STAGING_SLAB_BYTES - 3 * 64) / per_slot);
+    int seg_slots = (int) ((gx_mode_d_staging_slab_bytes() - 3 * 64) / per_slot);
     if(seg_slots > n_all) {seg_slots = n_all;}
     const size_t off_radius = up64((size_t) seg_slots * sizeof(AccumData));
     const size_t off_scratch = off_radius + up64((size_t) seg_slots * sizeof(double));
@@ -11019,6 +11028,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if (global_active_sum == 0) {
         return;
     }
+    struct NlrIterAdaptiveTimerGuard {
+        double t0;
+        int on_device;
+        ~NlrIterAdaptiveTimerGuard() { gizmo_particle_storage_note_consumer_time(on_device, timediff(t0, my_second())); }
+    };
+    const int nlr_iter_on_device = (path == DispatchPath::ModeA_GPU_NGL ||
+                                    path == DispatchPath::ModeD_DeviceFused) ? 1 : 0;
+    NlrIterAdaptiveTimerGuard adaptive_timer_guard{my_second(), nlr_iter_on_device};
 
 
     /* ===== CallScalars captured ONCE for whole call ===== */

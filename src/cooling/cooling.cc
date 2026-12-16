@@ -1211,6 +1211,7 @@ void cooling_parent_routine(void)
     }
 #endif
 
+    const double t_cool_adapt0 = my_second();
     int cool_ran_on_gpu = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
@@ -1999,6 +2000,7 @@ void cooling_parent_routine(void)
 #endif
     }
   } /* end CPU/GPU path selection */
+  gizmo_particle_storage_note_consumer_time(cool_ran_on_gpu ? 1 : 0, timediff(t_cool_adapt0, my_second()));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
     if(!cool_map_on_device) {host_walk_shadow_update_indices(cool_indices.data(), N_active);}
 #endif
@@ -5074,6 +5076,8 @@ void gizmo_kokkos_finalize(void)
 #endif
     extern void grain_drag_gpu_buffers_release(void);
     grain_drag_gpu_buffers_release();
+    extern void cbe_collisions_gpu_buffers_release(void);
+    cbe_collisions_gpu_buffers_release();
     extern void rt_chem_gpu_buffers_release(void);
     rt_chem_gpu_buffers_release();
 #ifdef GALSF_FB_MECHANICAL

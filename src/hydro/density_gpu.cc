@@ -37,6 +37,10 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
+#include "../eos/eos_functions.h"
+#ifdef RADTRANSFER
+#include "../radiation/rt_functions.h"
+#endif
 #include "../declarations/multifluid_helpers.h"
 #include "../mesh/neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
@@ -843,7 +847,7 @@ void hydro_substep_dev_cache_mark_cpu_kicked(int n_rows_kicked, int n_rows_prepa
 }
 
 #ifdef TRANSPORT_SUBCYCLE
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(KOKKOS_ENABLE_CUDA)
 /* Grow-only device-HBM read mirror of P[] and CellP[] for non-cached transport substeps
  * on coherent unified-memory GPUs (e.g., COSMIC_RAY_FLUID or TRANSPORT_SUBCYCLE_COOLING
  * where HYDRO_PAIR_SUBSTEP_CACHED_GEOM is off). Mirrors P once per macro-step and active
@@ -932,7 +936,7 @@ extern "C" void tsub_hbm_mirror_mark_dirty(int index)
 
 extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count)
 {
-    if(!indices || count <= 0) {return;}
+    if(!g_tsub_hbm_c_valid || !indices || count <= 0) {return;}
     for(int n = 0; n < count; n++) {tsub_hbm_mirror_mark_dirty(indices[n]);}
 }
 
@@ -995,6 +999,9 @@ static bool tsub_hbm_prepare_read_mirror(
         g_tsub_hbm_num_local != num_local || g_tsub_hbm_n_ghost != n_ghost ||
         g_tsub_hbm_mirror_slots != mirror_slots;
     if(identity_changed) {tsub_hbm_mirror_invalidate();}
+    /* Hold in-use across every allocation below (caller owns TsubHbmInUseGuard) so an
+     * allocation-retry pool trim can never evict the mirror while it is being refreshed. */
+    g_tsub_hbm_in_use = 1;
     const size_t bytes_p = mirror_slots * sizeof(struct particle_data);
     const size_t bytes_c = mirror_slots * sizeof(struct gas_cell_data);
     const size_t need_bytes = bytes_p + bytes_c;
@@ -1072,11 +1079,15 @@ static bool tsub_hbm_prepare_read_mirror(
                                  (size_t)n_local_gas * sizeof(struct gas_cell_data));
         } else {
         if(dirty_n > g_tsub_hbm_dirty_dev_cap) {
-            if(g_tsub_hbm_dirty_dev) {gizmo_gpu_free_device(g_tsub_hbm_dirty_dev);}
-            g_tsub_hbm_dirty_dev = (int *)gizmo_gpu_alloc_device(dirty_n * sizeof(int), "tsub_hbm_dirty");
-            g_tsub_hbm_dirty_dev_cap = g_tsub_hbm_dirty_dev ? dirty_n : 0;
+            int *old_dirty = g_tsub_hbm_dirty_dev;
+            g_tsub_hbm_dirty_dev = nullptr;
+            g_tsub_hbm_dirty_dev_cap = 0;
+            if(old_dirty) {gizmo_gpu_free_device(old_dirty);}
+            int *new_dirty = (int *)gizmo_gpu_alloc_device(dirty_n * sizeof(int), "tsub_hbm_dirty");
+            if(!new_dirty) {tsub_hbm_mirror_invalidate(); return false;}
+            g_tsub_hbm_dirty_dev = new_dirty;
+            g_tsub_hbm_dirty_dev_cap = dirty_n;
         }
-        if(!g_tsub_hbm_dirty_dev) {tsub_hbm_mirror_invalidate(); return false;}
         try {
             using DInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             using HInt = Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -1134,6 +1145,10 @@ static bool tsub_hbm_prepare_read_mirror(
     *kc_out = g_tsub_hbm_c;
     return true;
 }
+#else
+extern "C" void tsub_hbm_mirror_invalidate(void) {}
+extern "C" void tsub_hbm_mirror_mark_dirty(int) {}
+extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *, int) {}
 #endif
 #endif
 
@@ -1160,7 +1175,7 @@ void hydro_substep_dev_cache_release(void)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     hydro_substep_cells_release(did_fence);
 #endif
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     tsub_hbm_mirror_invalidate();
 #endif
     (void)did_fence;
@@ -1296,7 +1311,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
     have_pool = have_pool || (g_substep_dev_geom_cells != nullptr)
                           || (!g_substep_first_wakeup_live && hydro_substep_first_has_wakeup_dev_pool());
 #endif
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     const bool have_idle_tsub_hbm = (g_tsub_hbm_in_use == 0 && (g_tsub_hbm_p != nullptr || g_tsub_hbm_c != nullptr));
 #else
     const bool have_idle_tsub_hbm = false;
@@ -1311,7 +1326,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
             rc_drop = hydro_substep_drop_idle_pool_checked("hydro_substep_dev_pool_trim_if_idle");
         }
     }
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     if(have_idle_tsub_hbm) {
         if(!rc_drop) {
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
@@ -1325,7 +1340,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
 #endif
     return rc_drop;
 #else
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     const bool have_idle_tsub_hbm = (g_tsub_hbm_in_use == 0 && (g_tsub_hbm_p != nullptr || g_tsub_hbm_c != nullptr));
 #else
     const bool have_idle_tsub_hbm = false;
@@ -1367,7 +1382,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
         return 0;
     }
     if(have_idle_csr) {hydro_substep_dev_csr_free_unfenced();}
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     if(have_idle_tsub_hbm) {tsub_hbm_free_unfenced();}
 #endif
     return 1;
@@ -1386,13 +1401,13 @@ void hydro_substep_host_cache_release(void)
 #endif
     hydro_substep_dev_cache_release();
     if(hydro_substep_dev_csr_has_storage()
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
        || g_tsub_hbm_p || g_tsub_hbm_c
 #endif
        ) {
         hydro_substep_release_fence_checked(g_substep_dev_cache_release_lbl, "hydro_substep_host_cache_release");
         hydro_substep_dev_csr_free_unfenced();
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
         tsub_hbm_free_unfenced();
 #endif
     }
@@ -6229,7 +6244,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         const int ismdc_n = n_ismdc;
 #endif
 
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
         TsubHbmInUseGuard tsub_hbm_guard{&g_tsub_hbm_in_use};
         if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {
             const int full_act_n = use_dev_csr ? g_substep_dev_csr_rows : num_active;
@@ -6712,7 +6727,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         } else {
             gizmo_gpu_kernel_launch("hydro_kernel", num_active, hydro_body);
         }
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
         g_tsub_hbm_in_use = 0;
 #endif
         }
@@ -6762,6 +6777,24 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 }
 
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+#ifdef TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU
+KOKKOS_INLINE_FUNCTION
+static void transport_grad_rt_update_kappas_sync(int cell_idx, int update_gas_and_ir_kappas,
+                                                 struct particle_data *kp,
+                                                 struct gas_cell_data *kc,
+                                                 struct gas_cell_data *kc_write)
+{
+    rt_update_kappas_for_cell(cell_idx, update_gas_and_ir_kappas, kp, kc);
+    if(kc != kc_write) {
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {kc_write[cell_idx].Rad_Kappa[kf] = kc[cell_idx].Rad_Kappa[kf];}
+#ifdef RT_INFRARED
+        kc_write[cell_idx].Dust_Temperature      = kc[cell_idx].Dust_Temperature;
+        kc_write[cell_idx].Radiation_Temperature = kc[cell_idx].Radiation_Temperature;
+#endif
+    }
+}
+#endif
+
 /* Direct fused Kokkos kernel for transported-fields-only gradient refresh
  * (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS when neither slope-limiter extrema nor
  * in-loop Eddington-tensor differencing is active). Replaces Mode-A ActiveData /
@@ -6773,8 +6806,9 @@ void transport_gradients_evaluate_gpu(
     int num_total, int *active_indices_host, int num_active,
     int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
     int transport_sub, struct transport_grad_pair_weight *grad_weights, int64_t grad_weight_pairs,
-    int run_on_host)
+    int run_on_host, int update_gas_and_ir_kappas)
 {
+    (void)update_gas_and_ir_kappas;
     if(num_active <= 0) {return;}
     const bool exec_on_host = (run_on_host != 0 && gizmo_gpu_default_space_is_host() == 0);
     struct particle_data *P_gpu = P_host;
@@ -6839,10 +6873,12 @@ void transport_gradients_evaluate_gpu(
         struct gas_cell_data *kc = CellP_gpu;
         struct gas_cell_data *kc_write = CellP_gpu;
         const int ksub = transport_sub;
+        const int k_update_ir_kappas = update_gas_and_ir_kappas;
+        (void)k_update_ir_kappas;
         struct transport_grad_pair_weight *kweights = grad_weights;
         const int64_t kweight_pairs = grad_weight_pairs;
 
-#if defined(TRANSPORT_SUBCYCLE) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY == 1)
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
         TsubHbmInUseGuard tsub_hbm_guard{&g_tsub_hbm_in_use};
         {
             const int full_act_n = use_dev_csr ? g_substep_dev_csr_rows : num_active;
@@ -6868,6 +6904,9 @@ void transport_gradients_evaluate_gpu(
 #endif
 #ifdef RT_COMPGRAD_EDDINGTON_TENSOR
                 for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc_write[i].Gradients.Rad_E_gamma_ET[k] = {};}
+#endif
+#ifdef TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU
+                transport_grad_rt_update_kappas_sync(i, k_update_ir_kappas, kp, kc, kc_write);
 #endif
                 if(ksub == 0 && kweights != nullptr) {
                     for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++) {
@@ -7001,6 +7040,9 @@ void transport_gradients_evaluate_gpu(
                 if(sph_gradients_flag_i) {gv *= sph_fac;} else {gv = kc[i].NV_T.matvec(gv);}
                 kc_write[i].Gradients.Rad_E_gamma_ET[k] = kc[i].ET[k].matvec(gv);
             }
+#endif
+#ifdef TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU
+            transport_grad_rt_update_kappas_sync(i, k_update_ir_kappas, kp, kc, kc_write);
 #endif
             (void)sph_fac;
         };

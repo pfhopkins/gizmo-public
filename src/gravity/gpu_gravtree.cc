@@ -601,6 +601,12 @@ static int g_grav_local_heavy_on_gpu  = 0;
 static int g_grav_solo_comm_checked   = 0;
 static int g_grav_solo_comm_enabled   = 0;
 
+extern "C" void gpu_gravtree_reset_solo_comm_cache(void)
+{
+    g_grav_solo_comm_checked = 0;
+    g_grav_solo_comm_enabled = 0;
+}
+
 /* Collective on GizmoGpuComm (every rank enters gpu_gravtree_walk_primary when Ewald_iter==0):
  * count sibling ranks sharing this physical GPU that have >= 256 filtered gravity candidates.
  * On first call, check collectively (MPI_LAND) whether every rank on this GPU is coherent and

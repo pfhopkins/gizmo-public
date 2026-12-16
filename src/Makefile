@@ -802,11 +802,12 @@ endif
 ifeq (,$(findstring GPU_NUCLEAR_IN_PLACE_BATCH_CELLS,$(CONFIGVARS)))
 OPT     += -DGPU_NUCLEAR_IN_PLACE_BATCH_CELLS=1048576
 endif
-## the GPU reads pageable memory in place here (address translation services over the coherent link): the particle records in Grace memory with a host preferred-location hint run a
-## 36M-cell zoom 9-13% faster per step than CUDA managed storage (measured, repeated); a Config that sets the token keeps its own value.
-## TEMPORARY host placement: goes when the host loops reading the particle records run on the device (priced together with device storage)
+## default to coherent managed particle storage (=0) with runtime-adaptive host/device placement on Grace-Blackwell:
+## GPU-dominated workloads keep full HBM3e bandwidth while host-dominated multi-rank tiny-N steps switch dynamically
+## to Grace LPDDR5X inside one single binary; explicit GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1 or
+## GPU_PARTICLE_STORAGE_PLACEMENT overrides in Config.sh remain honoured.
 ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
-OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
+OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=0
 endif
 ## the tree build's bookkeeping passes and the import install on the device, the tree's node arrays device-preferred: fire2ics 8x18
 ## on 4 nodes 1.3-6.6% faster than the same tree code with host passes and host-preferred node arrays (measured, three jobs); a
@@ -1202,7 +1203,7 @@ HYDRO_OBJS = 	hydro/hydro_toplevel.o \
 ## Must NOT also appear in OBJS/EOSCOOL_OBJS or the pattern rule will create duplicate symbols.
 ## eos/eos.o is here because it contains yhelium/Get_Gas_Mean_Molecular_Weight_mu/
 ## Get_Gas_Molecular_Mass_Fraction which are called from device cooling functions.
-GPU_OBJS = mesh/mode_b_local_walker.o core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
+GPU_OBJS = mesh/mode_b_local_walker.o core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o sidm/cbe_collisions.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
 ## Nuclear network files are added to GPU_OBJS below (conditional on NUCLEAR_NETWORK)
 EOSCOOL_OBJS =  \
 				cooling/grackle.o \
@@ -1279,7 +1280,6 @@ FOF_OBJS =	structure/fof.o \
 			structure/twopoint.o
 
 MISC_OBJS = sidm/cbe_integrator.o \
-			sidm/cbe_collisions.o \
 			sidm/dm_fuzzy.o \
 			sidm/sidm_core.o
 
@@ -1528,6 +1528,8 @@ sidm/dm_fuzzy_loop.o: sidm/dm_fuzzy_loop.cc $(INCL) $(CONFIG) compile_time_info.
 sidm/cbe_integrator_gpu.o: sidm/cbe_integrator_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 sidm/cbe_integrator_gradients.o: sidm/cbe_integrator_gradients.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+sidm/cbe_collisions.o: sidm/cbe_collisions.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_source_injection_loop.o: radiation/rt_source_injection_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

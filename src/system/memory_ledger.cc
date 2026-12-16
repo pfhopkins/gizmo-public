@@ -365,8 +365,10 @@ long long gizmo_cgroup_headroom_bytes(void)
     return min_free;
 }
 
-int gizmo_node_physical_headroom_ok(long long node_bytes)
+static int gizmo_node_physical_headroom_ok_frac(long long node_bytes, double max_fraction)
 {
+    if(node_bytes <= 0) {return 1;}
+    if(!(max_fraction > 0.0) || max_fraction > 1.0) {return 0;}
     long long avail_kb = 0, commit_headroom_kb = 0;
     int ok = report_node_memory_headroom(&avail_kb, &commit_headroom_kb);
     if(ok) {
@@ -380,19 +382,29 @@ int gizmo_node_physical_headroom_ok(long long node_bytes)
         const long long cg_bytes = gizmo_cgroup_headroom_bytes();
         if(cg_bytes == -2) {ok = 0;}   /* cgroup controller present but unreadable/truncated -> decline safely */
         else if(cg_bytes >= 0 && cg_bytes < headroom_bytes) {headroom_bytes = cg_bytes;}
-        ok = ok && (headroom_bytes > 0) && (4 * node_bytes <= headroom_bytes);
+        ok = ok && (headroom_bytes > 0) && ((double) node_bytes <= max_fraction * (double) headroom_bytes);
     }
     return ok;
 }
 
-int gizmo_node_headroom_admits(long long bytes_this_rank)
+int gizmo_node_physical_headroom_ok(long long node_bytes)
+{
+    return gizmo_node_physical_headroom_ok_frac(node_bytes, 0.25);
+}
+
+int gizmo_node_headroom_admits_frac(long long bytes_this_rank, double max_fraction)
 {
     long long node_bytes = 0;
     MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
-    int ok = gizmo_node_physical_headroom_ok(node_bytes);
+    int ok = gizmo_node_physical_headroom_ok_frac(node_bytes, max_fraction);
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     return all_ok;
+}
+
+int gizmo_node_headroom_admits(long long bytes_this_rank)
+{
+    return gizmo_node_headroom_admits_frac(bytes_this_rank, 0.25);
 }
 
 /* Whether bytes fit within fraction of this rank's device's free memory: 1 when they do, or when that
