@@ -188,7 +188,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         /* Keep the full environment for gravity and feedback. The RIAF
          * supply estimate uses the same outflow eligibility as the feed. */
-        if(!sink_own_wind_is_outward(neighbor_particle, active.id, scalars.spawned_wind_cell_id, dP, dv)) {
+        const bool eligible_for_inflow = !sink_own_wind_is_outward(neighbor_particle, active.id, scalars.spawned_wind_cell_id, dP, dv);
+        if(eligible_for_inflow) {
             accum.Mgas_available_for_riaf_inflow += wt;
             const double q = dP.norm() * hinv;
             if(q < 1.) {
@@ -228,7 +229,11 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
 #endif
 #if (SINK_GRAVACCRETION == 8)
-        if(neighbor_cell) {
+        if(neighbor_cell
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+           && eligible_for_inflow
+#endif
+        ) {
             double u_h = dP.norm() / h_i;
             double wk_h = 0, dwk_h = 0;
             if(u_h < 1) { kernel_main(u_h, hinv3, hinv3 * hinv, &wk_h, &dwk_h, -1); }
