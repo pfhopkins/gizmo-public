@@ -596,6 +596,35 @@ static long long gravity_walk_estimate_work(const int *idx, int n_active, unsign
     return est_total;
 }
 
+static int g_grav_active_ranks_on_gpu = 0;
+static int g_grav_local_heavy_on_gpu  = 0;
+static int g_grav_solo_comm_checked   = 0;
+static int g_grav_solo_comm_enabled   = 0;
+
+/* Collective on GizmoGpuComm (every rank enters gpu_gravtree_walk_primary when Ewald_iter==0):
+ * count sibling ranks sharing this physical GPU that have >= 256 filtered gravity candidates.
+ * On first call, check collectively (MPI_LAND) whether every rank on this GPU is coherent and
+ * device-resident; system-memory and discrete-GPU ranks then pay zero per-step collective cost. */
+static void gpu_gravtree_sync_active_ranks_on_gpu(int num_active_cands)
+{
+    int active_on_gpu = 0;
+    const int local_heavy = (num_active_cands >= 256) ? 1 : 0;
+    if(GizmoGpuComm != MPI_COMM_NULL && GizmoRanksPerGpu > 1) {
+        if(!g_grav_solo_comm_checked) {
+            int local_ok = (gizmo_gpu_memory_is_host_coherent() && gizmo_particle_storage_is_device_resident()) ? 1 : 0;
+            int all_ok = 0;
+            MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, GizmoGpuComm);
+            g_grav_solo_comm_enabled = all_ok;
+            g_grav_solo_comm_checked = 1;
+        }
+        if(g_grav_solo_comm_enabled) {
+            MPI_Allreduce(&local_heavy, &active_on_gpu, 1, MPI_INT, MPI_SUM, GizmoGpuComm);
+        }
+    }
+    g_grav_active_ranks_on_gpu = active_on_gpu;
+    g_grav_local_heavy_on_gpu  = local_heavy;
+}
+
 extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_active)
 {
     if(!gravity_last_ninter_is_enabled() || !idx || n_active <= 0) {return 0;}
@@ -604,23 +633,34 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
         /* On coherent CPU+GPU machines (Grace-Hopper/Blackwell), tiny-N cooperative GPU
          * walks (< 64 actives) pay full-tree device node-drift + low-occupancy walk overhead
          * and run much slower than host OpenMP threads; keep MIN_ACTIVE=64 and high single_cap
-         * for both system-memory and HBM modes. Under multi-rank/GPU sharing (rpg > 1), use
-         * 768x (~12.6M interactions/rank) ONLY when rank-local n_active >= 8192 (full GPU
-         * occupancy): small/mid-N bins (< 8192 actives/rank, e.g. firebig 3^8..3^10) stay on
-         * host OpenMP at 1800x without GPU oversubscription, while heavy aged-tree bins with
-         * >= 8192 actives/rank (e.g. fire2ics 3^12, firebig 3^11..3^12) offload cleanly to GPU. */
+         * for both system-memory and HBM modes. A lone heavy rank sharing a GPU uses a
+         * lower rank work cap once it has at least 256 candidates (while light sibling ranks
+         * keep min_active=64). With several heavy ranks sharing a GPU, use 768x (~12.6M
+         * interactions/rank) at n_active >= 8192 (full GPU occupancy): small/mid-N bins
+         * (< 8192 actives/rank, e.g. firebig 3^8..3^10) stay on host OpenMP at 1800x without
+         * GPU oversubscription, while heavy aged-tree bins with >= 8192 actives/rank
+         * (e.g. fire2ics 3^12, firebig 3^11..3^12) offload cleanly to GPU. */
         const long long rpg = (GizmoRanksPerGpu > 1) ? (long long) GizmoRanksPerGpu : 1LL;
-        const long long rank_mult = (gizmo_particle_storage_is_device_resident() && rpg == 1LL)
-            ? 256LL
-            : ((rpg > 1LL && n_active >= 8192) ? 768LL : 1800LL);
+        const bool dev_res = (gizmo_particle_storage_is_device_resident() != 0);
+        const bool solo_gpu_step = (rpg > 1LL && dev_res &&
+                                    g_grav_active_ranks_on_gpu == 1 && g_grav_local_heavy_on_gpu != 0);
+        long long rank_mult;
+        int min_active = 64;
+        if(rpg == 1LL) {
+            rank_mult = dev_res ? 256LL : 1800LL;
+        } else if(solo_gpu_step) {
+            rank_mult = 256LL;
+            min_active = 256;
+        } else {
+            rank_mult = (n_active >= 8192) ? 768LL : 1800LL;
+        }
         static constexpr long long GRAV_HOST_WALK_SINGLE_MULT = 1024LL;
-        static constexpr int       GRAV_HOST_WALK_MIN_ACTIVE  = 64;
         const long long rank_work_cap = per_part_cap * rank_mult;
         const long long single_cap    = per_part_cap * GRAV_HOST_WALK_SINGLE_MULT;
         unsigned int max_known = 0u;
         const long long est_total = gravity_walk_estimate_work(idx, n_active, &max_known);
         return ((long long) max_known >= single_cap ||
-                (n_active >= GRAV_HOST_WALK_MIN_ACTIVE && est_total >= rank_work_cap)) ? 1 : 0;
+                (n_active >= min_active && est_total >= rank_work_cap)) ? 1 : 0;
     }
     /* Discrete-GPU rank-local work cap: 576 * GravityHostWalkMaxWork (~9.4M interactions at
      * default 16384), plus 4x recorded single-element straggler override. */
@@ -634,8 +674,8 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
 }
 
 /* Compact device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf().
- * Built only on GPU backends for large or heavy walks (num_active > 256 &&
- * (num_active * 64 >= NumPart || estimated_work >= 4 * NumPart)) so small-N
+ * Built only on GPU backends for large or heavy walks (num_active >= 4096 &&
+ * (num_active * 64 >= NumPart || estimated_work >= 16 * NumPart)) so small-N
  * low-work steps stay strictly O(N_active). Populated via the SSOT
  * gpu_grav_particle_source_at() and gpu_force_softening_kernel_radius() helpers
  * in double precision for 0-ULP parity. */
@@ -3455,7 +3495,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
     if(host_candidates_left) {*host_candidates_left = (num_active_total > 0) ? num_active_total : 0;}
     if(Ewald_iter > 0) {return 0;}
-    if(num_active_total <= 0) {return 0;}
+    if(num_active_total <= 0) {gpu_gravtree_sync_active_ranks_on_gpu(0); return 0;}
 
     /* The CPU walk (forcetree.cc) drifts a particle or a node whose Ti_current is stale at the
      * moment it opens it. This walk drifts nothing: the targets are the active set, drifted here
@@ -3693,6 +3733,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         }
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
+    gpu_gravtree_sync_active_ranks_on_gpu(num_active);
     if(num_active <= 0) {g_grav_host_cand_pos.clear(); myfree(idx_host); return 0;}
 
     /* Few enough candidates (and below GravityHostWalkMaxWork heavy-straggler override)
@@ -3862,21 +3903,22 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      *          helper on-device at each local particle-open, so the cost scales with the
      *          active set rather than NumPart.
      * Selected by the active-count threshold below; the result is identical either way. */
+    const bool dev_res = (gizmo_particle_storage_is_device_resident() != 0);
+    const int leaf_pack_min_active = dev_res ? 4096 : 257;
+    const long long leaf_pack_work_mult = dev_res ? 16LL : 4LL;
     const bool want_leaf_pack =
-        (gizmo_gpu_default_space_is_host() == 0 && num_active > 256 && NumPart > 0 &&
+        (gizmo_gpu_default_space_is_host() == 0 && num_active >= leaf_pack_min_active && NumPart > 0 &&
          (((long long) num_active * 64LL >= (long long) NumPart) ||
-          (grav_est_total_ia >= 4LL * (long long) NumPart)));
+          (grav_est_total_ia >= leaf_pack_work_mult * (long long) NumPart)));
 
     bool use_lazy_source = false;
 #if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
-    /* Use lazy on tiny active sets (<= 256) or low-work walks where O(NumPart) prefill
-     * does not amortize. When want_leaf_pack is true (large active fraction or heavy
-     * collapsed-core interaction work >= 4 * NumPart), eager persistent HBM source arrays
-     * avoid billions of per-leaf NVLink-C2C stellar/sink luminosity evaluations. */
+    /* Use lazy below the leaf-pack active-count floor or on sparse, low-work walks
+     * where O(NumPart) prefill does not amortize. On larger walks, eager source arrays
+     * avoid repeated per-leaf stellar/sink luminosity evaluations. */
     {
-        const long   GRAVTREE_SOURCE_LAZY_CAP  = 256;
         const double GRAVTREE_SOURCE_LAZY_FRAC = 0.01;
-        use_lazy_source = ((long)num_active <= GRAVTREE_SOURCE_LAZY_CAP) ||
+        use_lazy_source = (num_active < leaf_pack_min_active) ||
                           (!want_leaf_pack && ((double)num_active < GRAVTREE_SOURCE_LAZY_FRAC * (double)NumPart));
     }
 #endif

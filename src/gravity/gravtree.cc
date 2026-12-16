@@ -85,8 +85,17 @@ static int GravWalkPacketCap = 1, GravWalkBatchCap = GRAVITY_PRIMARY_LOOP_BATCH_
 static size_t GravWalkThreadBytes = 0, GravWalkBatchBytes = 0;
 static void gravity_walk_workspace_allocate(int host_candidates)
 {
-    GravWalkPacketCap = (host_candidates < TREE_QUERY_PACKET_SIZE) ? host_candidates : TREE_QUERY_PACKET_SIZE;
-    GravWalkBatchCap = (GravWalkPacketCap > GRAVITY_PRIMARY_LOOP_BATCH_SIZE) ? GravWalkPacketCap : GRAVITY_PRIMARY_LOOP_BATCH_SIZE;
+    const int nthr = (maxThreads > 1) ? maxThreads : 1;
+    const long long twice_nthr = 2LL * nthr;
+    const int packet_max = TREE_QUERY_PACKET_SIZE;
+    int batch_min = GRAVITY_PRIMARY_LOOP_BATCH_SIZE;
+    GravWalkPacketCap = std::max(0, std::min(host_candidates, packet_max));
+    if(host_candidates > 0 && nthr > 1 && host_candidates < twice_nthr * packet_max) {
+        const int packet_cap = (host_candidates + twice_nthr - 1) / twice_nthr;
+        GravWalkPacketCap = std::min(GravWalkPacketCap, packet_cap);
+        if(host_candidates < twice_nthr * batch_min) {batch_min = 1;}
+    }
+    GravWalkBatchCap = std::max(1, std::max(GravWalkPacketCap, batch_min));
     GravWalkBatchBytes = ((3 * GravWalkBatchCap * sizeof(int)) + 63) & ~((size_t) 63);   /* indices, list positions, interaction counts */
     GravWalkThreadBytes = GravWalkBatchBytes + ((GravWalkPacketCap > 0) ? force_treewalk_workspace_bytes_per_thread(GravWalkPacketCap) : 0);
     GravWalkWorkspace = (char *) mymalloc("GravWalkWorkspace", (size_t) maxThreads * GravWalkThreadBytes);
@@ -560,8 +569,11 @@ gravity_walk_attempt:
          * walk that actually happened on both accelerated and host-only builds. */
         tstart = my_second();
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
-        if(Ewald_iter == 0) {gpu_gravtree_walk_primary(&host_candidates);}
-        else                {gpu_ewald_walk_primary();}
+        if(Ewald_iter == 0) {
+            gpu_gravtree_walk_primary(&host_candidates);
+        } else {
+            gpu_ewald_walk_primary();
+        }
         tend = my_second();
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
@@ -1246,6 +1258,7 @@ void *gravity_primary_loop(void *p)
     int *batch = (int *) thread_ws, *batch_pos = batch + GravWalkBatchCap, *ninter = batch + 2 * GravWalkBatchCap;
     void *walk_ws = thread_ws + GravWalkBatchBytes;   /* present only when packet_cap > 0, i.e. when the primary walk has host candidates */
     const int packet_cap = GravWalkPacketCap;
+    double local_cost = 0;
     /* what a completed walk hands to the rest of the step: the interaction count is work for the
      * next domain decomposition (gravity_record_walk_work, which the device walk records through
      * too); each thread writes only its own targets, so no synchronization is needed beyond the
@@ -1254,10 +1267,7 @@ void *gravity_primary_loop(void *p)
     {
         gravity_record_walk_work(target, n_interactions);
         gravity_last_ninter_record(target, n_interactions);
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-        Costtotal += n_interactions;
+        local_cost += n_interactions;
         ProcessedFlag[target] = 1;
     };
     while(1)
@@ -1331,6 +1341,12 @@ void *gravity_primary_loop(void *p)
         }
         if(buffer_full) {break;}
     } // while loop
+    if(local_cost > 0) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+        Costtotal += local_cost;
+    }
     return NULL;
 }
 

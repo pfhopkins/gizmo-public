@@ -387,6 +387,7 @@ struct MechFBSpec {
      * rank-local value put there would NOT travel with the query and the two
      * ranks would compute different physics for the same pair; such a field
      * belongs in ActiveData, which does travel. */
+    KOKKOS_INLINE_FUNCTION
     static void bind_active_to_eval_context(const DeviceContext& eval_ctx,
                                              ActiveData& active) {
         active.LocalGasMechFBInfoTemp = eval_ctx.LocalGasMechFBInfoTemp;

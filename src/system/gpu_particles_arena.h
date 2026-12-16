@@ -155,6 +155,8 @@ int  transport_substep_kick_pool_trim_if_idle(void);
 int  transport_substep_geom_pool_trim_if_idle(void);
 int  gpu_let_install_ring_trim_if_idle(void);
 int  gpu_pm_pool_trim_if_idle(void);
+int  gpu_hmax_gather_trim_if_idle(void);
+int  density_gpu_pools_trim_if_idle(void);
 int  gx_device_receiver_trim_if_idle(void);
 int  ghost_device_staging_trim_if_idle(void);
 

@@ -1180,6 +1180,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         }
     };
     long long bad_host = 0;
+    const long long none = (long long) nblocks;
     try
     {
         /* Reuse persistent ring slot 0 for synchronous device installs <= 64 MiB to eliminate
@@ -1224,17 +1225,18 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
             free_dev_bufs_unfenced();
             return -3; /* fail_staged already requested a controlled stop */
         }
+        const Kokkos::DefaultExecutionSpace exec;
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
-        Kokkos::deep_copy(bto, bfrom);
-        const long long none = (long long) nblocks;
+        Kokkos::deep_copy(exec, bto, bfrom);
         Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad_v(bad_dev);
-        Kokkos::deep_copy(bad_v, none);
+        Kokkos::View<const long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad_init(&none);
+        Kokkos::deep_copy(exec, bad_v, bad_init);
         if(stage_rid)
         {
             Kokkos::View<size_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> odev(rid_off_dev, (size_t) nblocks);
             Kokkos::View<const size_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ohost(rid_off_host.data(), (size_t) nblocks);
-            Kokkos::deep_copy(odev, ohost);
+            Kokkos::deep_copy(exec, odev, ohost);
         }
         struct NODE    *No = Nodes;
         struct extNODE *Ex = Extnodes;
@@ -1256,7 +1258,8 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         const unsigned char *buf = buf_dev;
         const struct let_install_block *blk = blk_dev;
         long long *bad = bad_dev;
-        Kokkos::parallel_for("let_install_blocks", Kokkos::TeamPolicy<>(nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+        using InstallPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+        Kokkos::parallel_for("let_install_blocks", InstallPolicy(exec, nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const InstallPolicy::member_type &team) {
             const struct let_install_block b = blk[team.league_rank()];
             const size_t r_base = rid_off_d ? rid_off_d[team.league_rank()] : (size_t) 0;
             const unsigned char *kinds = buf + b.kinds_off;
@@ -1295,21 +1298,22 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
             });
             if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
         });
-        Kokkos::fence();
+        exec.fence("let_install_blocks");
         if(gizmo_gpu_check_last_error("let_install_blocks", nblocks) != 0)
         {
             free_dev_bufs_unfenced();
             return -3;
         }
         {
-            Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
-            Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
-            Kokkos::deep_copy(h, d); bad_host = h();
+            Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h(&bad_host);
+            Kokkos::deep_copy(exec, h, bad_v);
+            exec.fence("let_install_readback");
             if(stage_rid && bad_host >= (long long) nblocks)
             {
                 Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(rid_stage_host.data(), rid_total_nodes);
                 Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
-                Kokkos::deep_copy(rhost, rdev);
+                Kokkos::deep_copy(exec, rhost, rdev);
+                exec.fence("let_install_rid_readback");
                 for(int b = 0; b < nblocks; b++)
                 {
                     const int cnt = blocks_host[b].j1 - blocks_host[b].j0;

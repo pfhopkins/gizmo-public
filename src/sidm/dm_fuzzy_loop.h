@@ -109,6 +109,10 @@ struct DMGradSpec {
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::None;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
+    /* apply_active_writeback (and its device twin) writes only P[i]'s own
+     * AGS_Gradients{,2}_* fields from i's own accumulator and reads only the
+     * read-only Aux pass index. */
+    static constexpr bool          writeback_writes_only_own_particle = true;
 
     /* Pure-read pair kernel (no j-writes) → order-independent up to FP
      * summation. */
@@ -138,6 +142,51 @@ struct DMGradSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
+
+    /* Mode A device-direct writeback (neighbor_loop_runner.h
+     * nlr_spec_has_device_writeback): enabled only when the canonical P is
+     * device-readable in place (coherent sysmem, HBM3e, device-preferred
+     * storage) on a GPU backend; scatters d_accums straight into P_canon with
+     * the same scatter_accum body as the host hook, then fences. */
+    static bool        device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void        apply_active_writeback_device(const neighbor_loop_args& args,
+                                                     const int *d_active_chunk,
+                                                     int chunk_offset,
+                                                     int chunk_count,
+                                                     const AccumData *d_accums,
+                                                     struct particle_data *P_canon,
+                                                     struct gas_cell_data *CellP_canon);
+
+    /* scatter_accum — the ONE writeback body shared by apply_active_writeback
+     * (host) and apply_active_writeback_device (Kokkos), gated on the external
+     * gradient-pass index. The toplevel pre-zeroes the target fields per pass,
+     * so += matches legacy out2particle_DMGrad ASSIGN_ADD_PRESET semantics. */
+    KOKKOS_INLINE_FUNCTION
+    static void scatter_accum(struct particle_data& Pi, const AccumData& accum, int pass)
+    {
+        if (pass <= 0) {
+            for (int k = 0; k < 3; k++)
+                Pi.AGS_Gradients_Density[k] += (MyFloat)accum.grad_rho[k];
+#if (DM_FUZZY > 0)
+            for (int k = 0; k < 3; k++) {
+                Pi.AGS_Gradients_Psi_Re[k] += (MyFloat)accum.grad_psi_re[k];
+                Pi.AGS_Gradients_Psi_Im[k] += (MyFloat)accum.grad_psi_im[k];
+            }
+#endif
+        } else {
+            for (int k = 0; k < 3; k++)
+                for (int k2 = 0; k2 < 3; k2++)
+                    Pi.AGS_Gradients2_Density[k2][k] += (MyFloat)accum.grad2_rho[k2][k];
+#if (DM_FUZZY > 0)
+            for (int k = 0; k < 3; k++)
+                for (int k2 = 0; k2 < 3; k2++) {
+                    Pi.AGS_Gradients2_Psi_Re[k2][k] += (MyFloat)accum.grad2_psi_re[k2][k];
+                    Pi.AGS_Gradients2_Psi_Im[k2][k] += (MyFloat)accum.grad2_psi_im[k2][k];
+                }
+#endif
+        }
+    }
+
     KOKKOS_INLINE_FUNCTION
     static void merge_accum(AccumData& local, const AccumData& peer)
     {

@@ -28,6 +28,7 @@
    the run, so anything that needs node-scoped grouping (node count, per-node memory
    aggregation) uses the same single communicator rather than re-splitting. */
 MPI_Comm GizmoNodeComm       = MPI_COMM_NULL;
+MPI_Comm GizmoGpuComm        = MPI_COMM_NULL;
 MPI_Comm GizmoNodeLeaderComm = MPI_COMM_NULL;
 MPI_Comm GizmoNodeLaneComm   = MPI_COMM_NULL; /* cross-node communicator linking identical intra-node rank lanes across uniform nodes */
 int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
@@ -107,7 +108,7 @@ int gizmo_mpi_gpu_direct_enabled(void)
     return GizmoMpiGpuDirectEnabled;
 }
 
-/** Count how many MPI ranks on this node share this rank's physical GPU/GCD.
+/** Group the MPI ranks sharing each physical GPU/GCD on this node.
     Must be called collectively AFTER both gizmo_node_comm_init() and
     gizmo_kokkos_initialize() so each rank is already bound to its device.
     Sets GizmoRanksPerGpu = -1 when node topology could not be determined
@@ -115,6 +116,7 @@ int gizmo_mpi_gpu_direct_enabled(void)
     callers to decline automatic discrete-HIP DEVICE placement. */
 void gizmo_init_gpu_topology(void)
 {
+    if(GizmoGpuComm != MPI_COMM_NULL) {return;}
     GizmoRanksPerGpu = 1;
     if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1) {return;}
     char my_bus[32];
@@ -132,14 +134,17 @@ void gizmo_init_gpu_topology(void)
     }
     MPI_Allgather(my_bus, (int)sizeof(my_bus), MPI_CHAR,
                   all_bus, (int)sizeof(my_bus), MPI_CHAR, GizmoNodeComm);
-    int count = 0;
+    int count = 0, first_r = MPI_UNDEFINED;
     for(int r = 0; r < GizmoRanksThisNode; r++) {
         if(strncmp(my_bus, all_bus + (size_t)r * sizeof(my_bus), sizeof(my_bus)) == 0) {
+            if(count == 0) {first_r = r;}
             count++;
         }
     }
     GizmoRanksPerGpu = (count > 1) ? count : 1;
     free(all_bus);
+    MPI_Comm_split(GizmoNodeComm, first_r, GizmoNodeRankOfTask, &GizmoGpuComm);
+    if(GizmoGpuComm != MPI_COMM_NULL) {gizmo_mpi_set_failfast_errhandler(GizmoGpuComm);}
 }
 
 template <typename T>

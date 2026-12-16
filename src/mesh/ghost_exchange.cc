@@ -1990,10 +1990,12 @@ static void gx_walk_export_discover(
     if(!probe_stopped) {
         const long long query_floor = (n_local_queries > 65536LL) ? (long long) n_local_queries : 65536LL;
         const bool high_fanout = envelope_count > 4LL * query_floor;
-        if(can_retry_with_srm &&
-           (!env_range_ok || env_bytes > (1024LL << 20) ||
-            (env_bytes > (256LL << 20) && high_fanout))) {
-            /* Cap both transport size and disproportionate >256 MiB fan-out without false-tripping small exchanges. */
+        if(can_retry_with_srm && !env_range_ok) {
+            probe_stopped = 2;
+        } else if(can_retry_with_srm && probe_budget >= 0.0 &&
+                  (env_bytes > (1024LL << 20) || (env_bytes > (256LL << 20) && high_fanout))) {
+            /* Cap speculative envelope floods while the cold probe is armed (budget == 0.0 on
+             * Step 0 keeps the volume guard armed while the time probe stays off). */
             probe_stopped = 2;
         }
     }

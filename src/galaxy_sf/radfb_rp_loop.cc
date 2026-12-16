@@ -617,6 +617,9 @@ void radiation_pressure_winds_consolidated(void)
         {
             const int num_active_global_in = (int)ActiveParticleList.size();
             const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active_global_in);
+            int shadow_n = 0;
+            const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+            const int comoving_on = HostAll->ComovingIntegrationOn;
             if (use_omp) {
 #ifdef _OPENMP
                 const int nthr = omp_get_max_threads();
@@ -642,7 +645,8 @@ void radiation_pressure_winds_consolidated(void)
 #endif
                     for (int a = 0; a < num_active_global_in; a++) {
                         const int i = ActiveParticleList[a];
-                        if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                        const int tp = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
+                        if (!is_galsf_stellar_candidate_type(tp, comoving_on)) {continue;}
                         loc_checked += 1.0;
                         RadFBRPLocalIn loc;
                         double radius_out;
@@ -673,7 +677,8 @@ void radiation_pressure_winds_consolidated(void)
                 host_locals.reserve(num_active_global_in);
                 for (int a = 0; a < num_active_global_in; a++) {
                     const int i = ActiveParticleList[a];
-                    if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                    const int tp = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
+                    if (!is_galsf_stellar_candidate_type(tp, comoving_on)) {continue;}
                     radfb_rp_log_n_checked += 1.0;
                     RadFBRPLocalIn loc;
                     double radius_out;

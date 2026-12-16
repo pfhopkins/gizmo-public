@@ -340,6 +340,12 @@ struct DensityIterScratch {
     /* Converged NV_T inverse + ConditionNumber + FaceClosureError handoff to finalize
      * (populated only when P[i].Type==0, conditioned==1, stop_code==0, and new_h == h). */
     DensityNvtCache nvt_cache;
+    /* Static per-active particle metadata cached on first after_iter call so iter >= 1
+     * avoids redundant C2C reads of P[i].Type / feedback flags / AGS active bit. */
+    int           cached_type;
+    unsigned char cached_meta_valid;
+    unsigned char cached_ags_active;
+    unsigned char cached_fb_event;
 };
 
 /* ============================================================================
@@ -788,8 +794,26 @@ struct DensitySpec {
             DrkernNgbFactor_eff = 0;
             Particle_DivVel_eff = 0;
         }
+        /* Cache immutable per-active metadata once on the first iteration so subsequent
+         * Newton-Raphson iterations avoid repeated C2C reads of P[i].Type / flags. */
+        if (!scratch.cached_meta_valid) {
+            scratch.cached_type = (int)P[i].Type;
     #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
-        if (ags_density_isactive_P(i, P) && (P[i].Type > 0)) {
+            scratch.cached_ags_active = (ags_density_isactive_P(i, P) && (scratch.cached_type > 0)) ? 1 : 0;
+    #else
+            scratch.cached_ags_active = 0;
+    #endif
+    #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && (defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL))
+            scratch.cached_fb_event = ((P[i].SNe_ThisTimeStep > 0) || (P[i].MassReturn_ThisTimeStep > 0)) ? 1 : 0;
+    #else
+            scratch.cached_fb_event = 0;
+    #endif
+            scratch.cached_meta_valid = 1;
+        }
+        const int ptype = scratch.cached_type;
+
+    #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+        if (scratch.cached_ags_active) {
             Particle_DivVel_eff = 0;
         }
     #endif
@@ -808,7 +832,7 @@ struct DensitySpec {
         double Tinv_scaled[3][3] = {};
         int nvt_conditioned = 0;
         double face_closure_error_local = 0.0;
-        if (P[i].Type == 0) {
+        if (ptype == 0) {
             nvt_conditioned = density_compute_nvt_and_closure(
                 h, NumNgb_eff, accum.NV_T, accum.NV_T_face_weights,
                 Tinv_scaled, &ConditionNumber, &face_closure_error_local, nullptr);
@@ -820,7 +844,7 @@ struct DensitySpec {
         /* Runner contract ignores new_h_search on IterStatus::Converged (radii[slot] stays h_search_current == h,
          * as relied on by ags_density_loop.h:809,831), so finalize always normalizes with this exact h. */
         auto stash_nvt_cache = [&]() {
-            if (P[i].Type == 0 && nvt_conditioned && stop_code == 0) {
+            if (ptype == 0 && nvt_conditioned && stop_code == 0) {
                 scratch.nvt_cache.valid = 1;
                 scratch.nvt_cache.inv_upper[0] = (MyFloat)Tinv_scaled[0][0];
                 scratch.nvt_cache.inv_upper[1] = (MyFloat)Tinv_scaled[0][1];
@@ -838,30 +862,32 @@ struct DensitySpec {
          * decides whether to "promote" this iter's CN. Result lives in
          * scratch.condition_number_current; legacy's CellP[i] write is
          * deferred to finalize. ---- */
-        if (P[i].Type == 0) {
-            const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
-            if ((iter == 0) && (ConditionNumber > CellP[i].ConditionNumber)
-                            && (CellP[i].ConditionNumber > 0)) {
-                double ncorr_a = 1.0, cn_a = CellP[i].ConditionNumber;
-                if (cn_a > c0) ncorr_a = sqrt(1.0 + (cn_a - c0) / (double)CONDITION_NUMBER_DANGER);
-                if (ncorr_a > 2.0) ncorr_a = 2.0;
-                const double dn_ngb     = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_a) / (desnumngbdev_0 * ncorr_a);
+        if (ptype == 0) {
+            if (!scratch.cn_initialized) {
+                const double cn_prev = (double)CellP[i].ConditionNumber;
+                const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
+                if ((iter == 0) && (ConditionNumber > cn_prev) && (cn_prev > 0)) {
+                    double ncorr_a = 1.0, cn_a = cn_prev;
+                    if (cn_a > c0) ncorr_a = sqrt(1.0 + (cn_a - c0) / (double)CONDITION_NUMBER_DANGER);
+                    if (ncorr_a > 2.0) ncorr_a = 2.0;
+                    const double dn_ngb     = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_a) / (desnumngbdev_0 * ncorr_a);
 
-                double ncorr_b = 1.0, cn_b = ConditionNumber;
-                if (cn_b > c0) ncorr_b = sqrt(1.0 + (cn_b - c0) / (double)CONDITION_NUMBER_DANGER);
-                if (ncorr_b > 2.0) ncorr_b = 2.0;
-                const double dn_ngb_alt = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_b) / (desnumngbdev_0 * ncorr_b);
+                    double ncorr_b = 1.0, cn_b = ConditionNumber;
+                    if (cn_b > c0) ncorr_b = sqrt(1.0 + (cn_b - c0) / (double)CONDITION_NUMBER_DANGER);
+                    if (ncorr_b > 2.0) ncorr_b = 2.0;
+                    const double dn_ngb_alt = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_b) / (desnumngbdev_0 * ncorr_b);
 
-                const double dn_ngb_min = DMIN(dn_ngb, dn_ngb_alt);
-                if (dn_ngb_min < 10.0) {
-                    scratch.condition_number_current = ConditionNumber;  /* legacy line 322's write — but to scratch, NOT CellP */
+                    const double dn_ngb_min = DMIN(dn_ngb, dn_ngb_alt);
+                    if (dn_ngb_min < 10.0) {
+                        scratch.condition_number_current = ConditionNumber;  /* legacy line 322's write — but to scratch, NOT CellP */
+                        scratch.cn_initialized = true;
+                    }
+                }
+                if (!scratch.cn_initialized) {
+                    /* No iter==0 promotion fired: use stored prev-call value. */
+                    scratch.condition_number_current = cn_prev;
                     scratch.cn_initialized = true;
                 }
-            }
-            if (!scratch.cn_initialized) {
-                /* No iter==0 promotion fired: use stored prev-call value. */
-                scratch.condition_number_current = CellP[i].ConditionNumber;
-                scratch.cn_initialized = true;
             }
         }
 
@@ -870,7 +896,7 @@ struct DensitySpec {
          * the iter loop, modifies ncorr_ngb, changes convergence trajectory.
          * Cannot be deferred. ---- */
         double ncorr_ngb = 1.0;
-        if (P[i].Type == 0) {
+        if (ptype == 0) {
             const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
             const double cn = scratch.condition_number_current;
             if (cn > c0) ncorr_ngb = sqrt(1.0 + (cn - c0) / (double)CONDITION_NUMBER_DANGER);
@@ -892,7 +918,7 @@ struct DensitySpec {
     #endif
 
     #ifdef SINK_PARTICLES
-        if (P[i].Type == 5) {
+        if (ptype == 5) {
             desnumngb = cs.des_num_ngb * cs.sink_ngb_factor;
       #ifdef SINGLE_STAR_SINK_DYNAMICS
             desnumngbdev = (cs.sink_ngb_factor + 1.0);
@@ -903,7 +929,7 @@ struct DensitySpec {
     #endif
 
     #ifdef GRAIN_FLUID
-        if ((1 << P[i].Type) & (GRAIN_PTYPES)) {
+        if ((1 << ptype) & (GRAIN_PTYPES)) {
             desnumngb    = cs.des_num_ngb;
             desnumngbdev = cs.des_num_ngb / 4.0;
       #if defined(GRAIN_BACKREACTION)
@@ -916,7 +942,7 @@ struct DensitySpec {
         double maxsoft = cs.max_kernel_radius;
 
     #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        if (density_is_coupling_source_type(P[i].Type)) {
+        if (density_is_coupling_source_type(ptype)) {
             desnumngb = cs.des_num_ngb;
       #if defined(RT_SOURCE_INJECTION)
             if (desnumngb < 64.0) desnumngb = 64.0;
@@ -930,8 +956,7 @@ struct DensitySpec {
             const double unitlength_in_kpc = UNIT_LENGTH_IN_KPC * cs.common.cf_atime;
             maxsoft = 2.0 / unitlength_in_kpc;
         #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && (defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL))
-            if ((P[i].SNe_ThisTimeStep > 0) || (P[i].MassReturn_ThisTimeStep > 0)
-                    || (cs.time_now == cs.time_begin)) {
+            if (scratch.cached_fb_event || (cs.time_now == cs.time_begin)) {
                 maxsoft = 2.0 / unitlength_in_kpc;
             } else {
                 maxsoft = 0.1 / unitlength_in_kpc;
@@ -943,7 +968,7 @@ struct DensitySpec {
     #endif
 
     #ifdef SINK_PARTICLES
-        if (P[i].Type == 5) {
+        if (ptype == 5) {
             maxsoft = cs.sink_max_accretion_radius / cs.common.cf_atime;
       #ifdef SINGLE_STAR_SINK_DYNAMICS
             minsoft = SinkParticle_GravityKernelRadius;
@@ -996,13 +1021,13 @@ struct DensitySpec {
 
     #ifdef GALSF
         if (cs.common.comoving_integration_on && cs.time_now > cs.time_begin) {
-            if ((P[i].Type == 4) && (iter > 1) && (NumNgb_eff > 4) && (NumNgb_eff < 100) && (redo_particle == 1)) {
+            if ((ptype == 4) && (iter > 1) && (NumNgb_eff > 4) && (NumNgb_eff < 100) && (redo_particle == 1)) {
                 redo_particle = 0;
             }
         }
     #endif
 
-        if ((redo_particle == 0) && (P[i].Type == 0)) {
+        if ((redo_particle == 0) && (ptype == 0)) {
             /* legacy line 447-459: condition-number diagnostic + persist CN
              * to CellP[i].ConditionNumber. Persist is deferred to finalize;
              * here we just stash ConditionNumber into scratch for finalize. */

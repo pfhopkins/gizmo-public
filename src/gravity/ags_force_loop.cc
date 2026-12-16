@@ -25,10 +25,14 @@
 #include <cmath>
 #include <map>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"     /* MUST precede allvars.h */
 #include "../declarations/allvars.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../declarations/gpu_numeric_macros.h"
 #include "../declarations/gpu_error_check.h"
 #include "../core/proto.h"
@@ -285,6 +289,16 @@ GHOST_WRITEBACK_BUNDLE_END(ags_force_coag_consume)
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "ags_force"). */
 
+static inline bool ags_use_device_prepass(int n)
+{
+    if(n <= 0 || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_device_reads_in_place()) {return false;}
+    const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
+    const bool hbm_default =
+        (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && n >= 64);
+    return (gizmo_particle_storage_is_device_resident() && hbm_default)
+        || (gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n) != 0);
+}
+
 void AgsForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                            const NeighborLoopPlan& /*plan*/)
 {
@@ -305,10 +319,40 @@ void AgsForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
      * ghost was imported with an already-larger wakeup). */
     int num_ghosts = ghost_get_num_ghosts();
     int num_local  = ghost_get_num_local();
-    for(int g = 0; g < num_ghosts; g++) {
-        P[num_local + g].wakeup = 0;
+    if(num_ghosts > 0) {
+        bool zeroed_on_device = false;
+        if(ags_use_device_prepass(num_ghosts)) {
+            struct particle_data *kp = P;
+            const int base = num_local;
+            const Kokkos::DefaultExecutionSpace exec;
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                Kokkos::parallel_for("ags_force_zero_ghost_wakeup",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, num_ghosts),
+                    KOKKOS_LAMBDA(const int g) { kp[base + g].wakeup = 0; });
+                exec.fence("ags_force_zero_ghost_wakeup");
+                if(gizmo_gpu_check_last_error("ags_force_zero_ghost_wakeup", num_ghosts, 0) == 0) {
+                    zeroed_on_device = true;
+                }
+            } catch(...) {
+                try { exec.fence("ags_force_zero_ghost_wakeup_err"); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7711, "ags_force_zero_ghost_wakeup: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                zeroed_on_device = false;
+            }
+        }
+        if(!zeroed_on_device) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)num_ghosts))
+#endif
+            for(int g = 0; g < num_ghosts; g++) {
+                P[num_local + g].wakeup = 0;
+            }
+        }
     }
-    /* Host mutated ghost particles; force the next arena acquire to re-
+    /* Host/device mutated ghost particles; force the next arena acquire to re-
      * stage P. Mirrors the legacy invalidate at the end of
      * the retired ghost_writeback_zero_agsforce path (now deleted). */
     gpu_particles_arena_invalidate();
@@ -343,12 +387,52 @@ static void ags_force_partition_of(const Container &candidates, int only_ags_act
 {
     std::map<int, std::vector<int>> by_mask;
     uint64_t local_presence = 0;
-    for(int i : candidates) {
-        if(!only_ags_actives || AGSForce_isactive(i)) {
-            const int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
-            if(bm > 0 && bm < 64) {
-                by_mask[bm].push_back(i);
-                local_presence |= (1ULL << bm);
+    const int n_cand = (int)candidates.size();
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n_cand)) {
+        const int nthr = omp_get_max_threads();
+        std::vector<std::vector<int>> t_buckets((size_t)nthr * 64u);
+        std::vector<uint64_t> t_mask((size_t)nthr, 0ULL);
+#pragma omp parallel num_threads(nthr)
+        {
+            const int tid = omp_get_thread_num();
+            uint64_t lm = 0ULL;
+            auto *tb = &t_buckets[(size_t)tid * 64u];
+#pragma omp for schedule(static)
+            for(int k = 0; k < n_cand; k++) {
+                const int i = candidates[(size_t)k];
+                if(!only_ags_actives || AGSForce_isactive(i)) {
+                    const int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
+                    if(bm > 0 && bm < 64) {
+                        tb[bm].push_back(i);
+                        lm |= (1ULL << bm);
+                    }
+                }
+            }
+            t_mask[(size_t)tid] = lm;
+        }
+        for(int t = 0; t < nthr; t++) { local_presence |= t_mask[(size_t)t]; }
+        for(int bm = 1; bm < 64; bm++) {
+            if(!(local_presence & (1ULL << bm))) continue;
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) { tot += t_buckets[(size_t)t * 64u + (size_t)bm].size(); }
+            auto &dst = by_mask[bm];
+            dst.reserve(tot);
+            for(int t = 0; t < nthr; t++) {
+                const auto &src = t_buckets[(size_t)t * 64u + (size_t)bm];
+                dst.insert(dst.end(), src.begin(), src.end());
+            }
+        }
+    } else
+#endif
+    {
+        for(int i : candidates) {
+            if(!only_ags_actives || AGSForce_isactive(i)) {
+                const int bm = ags_gravity_kernel_shared_BITFLAG(P[i].Type);
+                if(bm > 0 && bm < 64) {
+                    by_mask[bm].push_back(i);
+                    local_presence |= (1ULL << bm);
+                }
             }
         }
     }
@@ -441,6 +525,21 @@ static void ags_force_run_partition(AgsForcePartition &part, int via_corridor)
  * idiom mechfb / radfb_rp / dm_dispersion use.
  * ========================================================================== */
 
+#if defined(DM_SIDM)
+KOKKOS_INLINE_FUNCTION
+static int ags_force_isactive_P(int i, const struct particle_data *kp)
+{
+    if(kp[i].TimeBin < 0) return 0;
+    if((1 << kp[i].Type) & (DM_SIDM)) return 1;
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[i].Type) || CBE_INTEGRATOR_RAD_DOES_TYPE(kp[i].Type)) return 1;
+#elif defined(DM_FUZZY)
+    if(kp[i].Type == 1) return 1;
+#endif
+    return 0;
+}
+#endif
+
 void AGSForce_calc(void)
 {
     cpu_charge(CPU_MISC, measure_time());
@@ -456,9 +555,54 @@ void AGSForce_calc(void)
      * MIN-merge sentinel; apply_active_writeback MIN-applies accum into
      * the seeded P[i].dtime_sidm. */
 #if defined(DM_SIDM)
-    for(int i : ActiveParticleList) {
-        if(AGSForce_isactive(i)) {
-            P[i].dtime_sidm = 10. * get_particle_timestep_in_physical(i, P);
+    {
+        const int n_act_sidm = (int)ActiveParticleList.size();
+        bool sidm_seeded_gpu = false;
+        if(ags_use_device_prepass(n_act_sidm)) {
+            int *d_act = (int *)gizmo_gpu_alloc_device((size_t)n_act_sidm * sizeof(int), "ags_sidm_seed_act");
+            if(d_act) {
+                struct particle_data *kp = P;
+                const Kokkos::DefaultExecutionSpace exec;
+                using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_act, (size_t)n_act_sidm),
+                        Kokkos::View<const int*, Kokkos::HostSpace, Mem>(ActiveParticleList.data(), (size_t)n_act_sidm));
+                    Kokkos::parallel_for("ags_force_seed_dtime_sidm",
+                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, n_act_sidm),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int i = d_act[k];
+                            if(ags_force_isactive_P(i, kp)) {
+                                kp[i].dtime_sidm = 10. * get_particle_timestep_in_physical(i, kp);
+                            }
+                        });
+                    exec.fence("ags_force_seed_dtime_sidm");
+                    if(gizmo_gpu_check_last_error("ags_force_seed_dtime_sidm", n_act_sidm, 0) == 0) {
+                        sidm_seeded_gpu = true;
+                    }
+                } catch(...) {
+                    try { exec.fence("ags_force_seed_dtime_sidm_err"); }
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7711, "ags_force_seed_dtime_sidm: recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    sidm_seeded_gpu = false;
+                }
+                gizmo_gpu_free_device(d_act);
+            }
+        }
+        if(!sidm_seeded_gpu) {
+            const int *act_ptr = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n_act_sidm))
+#endif
+            for(int k = 0; k < n_act_sidm; k++) {
+                const int i = act_ptr[k];
+                if(AGSForce_isactive(i)) {
+                    P[i].dtime_sidm = 10. * get_particle_timestep_in_physical(i, P);
+                }
+            }
         }
     }
 #endif
@@ -477,41 +621,115 @@ void AGSForce_calc(void)
      * (legacy gravity/ags_rkern.cc:236-256). These match OUTPUT fields the
      * pair body writes via ASSIGN, not via ACCUM_ADD — they MUST be zeroed
      * before the kernel so the post-kernel scatter is well-defined. */
+#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     for(const std::vector<int> &acts : part.actives) {
-        for(int ii : acts) {
+        const int n_sub = (int)acts.size();
+        if(n_sub <= 0) {continue;}
+        bool prezero_gpu = false;
+        if(ags_use_device_prepass(n_sub)) {
+            int *d_sub = (int *)gizmo_gpu_alloc_device((size_t)n_sub * sizeof(int), "ags_prezero_idx");
+            if(d_sub) {
+                struct particle_data *kp = P;
+                const Kokkos::DefaultExecutionSpace exec;
+                using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_sub, (size_t)n_sub),
+                        Kokkos::View<const int*, Kokkos::HostSpace, Mem>(acts.data(), (size_t)n_sub));
+                    Kokkos::parallel_for("ags_force_prezero_actives",
+                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, n_sub),
+                        KOKKOS_LAMBDA(const int s) {
+                            const int ii = d_sub[s];
 #ifdef DM_FUZZY
-            P[ii].AGS_Dt_Numerical_QuantumPotential = 0;
+                            kp[ii].AGS_Dt_Numerical_QuantumPotential = 0;
 #if (DM_FUZZY > 0)
-            P[ii].AGS_Dt_Psi_Re = P[ii].AGS_Dt_Psi_Im = P[ii].AGS_Dt_Psi_Mass = 0;
+                            kp[ii].AGS_Dt_Psi_Re = kp[ii].AGS_Dt_Psi_Im = kp[ii].AGS_Dt_Psi_Mass = 0;
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-            P[ii].AGS_vsig = 0;
+                            kp[ii].AGS_vsig = 0;
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
-                for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
-                    for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
-                        P[ii].CBE_basis_moments_dt[k1][k2]  = 0;
-                        P[ii].CBE_basis_out_rate_dt[k1][k2] = 0;
-                    }
-                }
-            }
+                            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[ii].Type)) {
+                                for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
+                                    for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
+                                        kp[ii].CBE_basis_moments_dt[k1][k2]  = 0;
+                                        kp[ii].CBE_basis_out_rate_dt[k1][k2] = 0;
+                                    }
+                                }
+                            }
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-            if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[ii].Type)) {
-                for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
-                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
-                        for(int km=0;km<9;km++) P[ii].CBE_Rad_moments_dt[kf][kb][km] = 0;
+                            if(CBE_INTEGRATOR_RAD_DOES_TYPE(kp[ii].Type)) {
+                                for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+                                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                                        for(int km=0;km<9;km++) kp[ii].CBE_Rad_moments_dt[kf][kb][km] = 0;
 #ifdef RT_INFRARED
-                        if(kf == RT_FREQ_BIN_INFRARED) P[ii].CBE_Rad_IR_S_dt[kb] = 0;
+                                        if(kf == RT_FREQ_BIN_INFRARED) kp[ii].CBE_Rad_IR_S_dt[kb] = 0;
 #endif
+                                    }
+                            }
+#endif
+                            (void)ii;
+                        });
+                    exec.fence("ags_force_prezero_actives");
+                    if(gizmo_gpu_check_last_error("ags_force_prezero_actives", n_sub, 0) == 0) {
+                        prezero_gpu = true;
                     }
+                } catch(...) {
+                    try { exec.fence("ags_force_prezero_actives_err"); }
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7711, "ags_force_prezero_actives: recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    prezero_gpu = false;
+                }
+                gizmo_gpu_free_device(d_sub);
             }
+        }
+        if(!prezero_gpu) {
+            const int *sub_ptr = acts.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_sub))
 #endif
-            (void)ii;
+            for(int s = 0; s < n_sub; s++) {
+                const int ii = sub_ptr[s];
+#ifdef DM_FUZZY
+                P[ii].AGS_Dt_Numerical_QuantumPotential = 0;
+#if (DM_FUZZY > 0)
+                P[ii].AGS_Dt_Psi_Re = P[ii].AGS_Dt_Psi_Im = P[ii].AGS_Dt_Psi_Mass = 0;
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                P[ii].AGS_vsig = 0;
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+                if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
+                    for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
+                        for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
+                            P[ii].CBE_basis_moments_dt[k1][k2]  = 0;
+                            P[ii].CBE_basis_out_rate_dt[k1][k2] = 0;
+                        }
+                    }
+                }
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[ii].Type)) {
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+                        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                            for(int km=0;km<9;km++) P[ii].CBE_Rad_moments_dt[kf][kb][km] = 0;
+#ifdef RT_INFRARED
+                            if(kf == RT_FREQ_BIN_INFRARED) P[ii].CBE_Rad_IR_S_dt[kb] = 0;
+#endif
+                        }
+                }
+#endif
+                (void)ii;
+            }
         }
     }
+#endif
 
     if(part.masks.empty()) {
         /* No globally-active AGS particles anywhere. Skip the runner call. */

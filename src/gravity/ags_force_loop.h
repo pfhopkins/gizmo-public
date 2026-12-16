@@ -565,6 +565,11 @@ struct AgsForceSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "ags_force";
+#if (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)) || (defined(CBE_INTEGRATOR_OWN_MESH) && (defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)))
+    static constexpr bool writeback_writes_only_own_particle = false; /* coagulation claimant list and CBE step diagnostics append/observe host state serially */
+#else
+    static constexpr bool writeback_writes_only_own_particle = true;  /* apply_active_writeback writes only P[i]'s own fields */
+#endif
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* DM_SIDM reads the live Pj.Vel before its atomic kick, so scatters into one particle depend on their order at the level of the integration error, which is accepted; the RNG is counter-based and order-independent */
 
     /* The pair filter is r <= max(h_i,h_j), with or without SIDM (its

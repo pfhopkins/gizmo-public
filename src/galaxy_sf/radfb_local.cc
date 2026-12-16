@@ -116,6 +116,9 @@
  * ionization physics." */
 struct HIISourcePrep {
     int    i;            /* source particle index */
+    Vec3<double> pos;    /* cached P[i].Pos (avoids HBM C2C re-reads in prep/greedy loops) */
+    double rho;          /* cached P[i].DensityAroundParticle */
+    double h_i;          /* cached P[i].KernelRadius */
     double dt;           /* per-source physical timestep */
     double mionizable;   /* gas mass this source can ionize this step */
     double RHII_initial; /* starting Stromgren radius, limited to [0.3 h, RHIIMAX] */
@@ -141,7 +144,7 @@ static int hii_prepare_source(int i, double dt, double stellum, HIISourcePrep& s
     if(RHII > RHIIMAX)   RHII = RHIIMAX;
     if(RHII < 0.3*h_i)   RHII = 0.3*h_i;
 
-    src.i = i; src.dt = dt;
+    src.i = i; src.pos = P[i].Pos; src.rho = rho; src.h_i = h_i; src.dt = dt;
     src.mionizable = mionizable; src.RHII_initial = RHII; src.RHIIMAX = RHIIMAX;
     static constexpr uint64_t HII_SOURCE_RNG_SALT = gizmo_loop_rng_salt("hii_region_source");
     src.prandom = particle_random_number(i, HII_SOURCE_RNG_SALT, (uint64_t)All.Ti_Current, 0);
@@ -199,7 +202,7 @@ struct HIIHostCandidateMirror {
             if(row.size() > max_pairs - pairs) {return false;}
             pairs += row.size();
         }
-        if(pairs < 128 || local_count <= 0) {return false;}
+        if(pairs < 64 || local_count <= 0) {return false;}
 
         const size_t max_unique = std::min(pairs, (size_t)local_count);
         size_t capacity = 16;
@@ -302,7 +305,7 @@ static void hii_prepare_source_cands_flat(const HIISourcePrep& src,
         span.valid = 1;
         return;
     }
-    const Vec3<double> pos = P[src.i].Pos;
+    const Vec3<double> pos = src.pos;
     const double R_for_NL_2 = src.R_for_NL * src.R_for_NL;
     const size_t base_off = arena.size();
     try {
@@ -383,9 +386,9 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
     const int MAX_N_ITERATIONS_HIIFB = 5;
     int    i        = src.i;
     double dt       = src.dt;
-    Vec3<double> pos = packed ? Vec3<double>{} : P[i].Pos;
-    double rho      = P[i].DensityAroundParticle;
-    double h_i      = P[i].KernelRadius;
+    Vec3<double> pos = packed ? Vec3<double>{} : src.pos;
+    double rho      = src.rho;
+    double h_i      = src.h_i;
     const double mionizable = src.mionizable, RHIIMAX = src.RHIIMAX, RHII_initial = src.RHII_initial, prandom = src.prandom;
     double RHII = RHII_initial;
 
@@ -811,10 +814,9 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
         try {
             std::vector<double> queries_4xN((size_t)nsrc * 4);
             for(int a = 0; a < nsrc; a++) {
-                const int i = src[a].i;
-                queries_4xN[(size_t)a * 4 + 0] = (double) P[i].Pos[0];
-                queries_4xN[(size_t)a * 4 + 1] = (double) P[i].Pos[1];
-                queries_4xN[(size_t)a * 4 + 2] = (double) P[i].Pos[2];
+                queries_4xN[(size_t)a * 4 + 0] = src[a].pos[0];
+                queries_4xN[(size_t)a * 4 + 1] = src[a].pos[1];
+                queries_4xN[(size_t)a * 4 + 2] = src[a].pos[2];
                 queries_4xN[(size_t)a * 4 + 3] = src[a].R_for_NL;
             }
             std::vector<std::vector<int>> per_src_cands(nsrc);
@@ -860,7 +862,7 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
             std::vector<HIIPreparedSpan> prepared;
             std::vector<std::vector<HIIPreparedCand>> thr_arenas;
             int use_prepared = 0;
-            if(use_parallel_walks && nsrc >= 4) {
+            if((use_parallel_walks && nsrc >= 4) || (mirror != nullptr && nsrc >= 1)) {
                 try {
                     prepared.resize(nsrc);
 #ifdef _OPENMP
@@ -917,9 +919,8 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
 
     std::vector<int> candidates;
     for(int a = 0; a < nsrc; a++) {
-        const int i = src[a].i;
         const double R = src[a].R_for_NL;
-        double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+        double pos_arr[3] = { src[a].pos[0], src[a].pos[1], src[a].pos[2] };
         try {
             candidates.clear();
             mode_b_local_neighbor_walk(pos_arr, R,
@@ -962,6 +963,17 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
     try {
         const size_t n_act = ActiveParticleList.size();
         const int *act_data = ActiveParticleList.data();
+        int shadow_n = 0;
+        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+        const int comoving_on = All.ComovingIntegrationOn;
+        auto hii_type_eligible = [&](int ip) -> bool {
+            const int tp = (walk_shadow && ip >= 0 && ip < shadow_n) ? (int)walk_shadow[ip].Type : (int)P[ip].Type;
+#ifdef SINK_HII_HEATING
+            return (tp == 5) || is_galsf_stellar_candidate_type(tp, comoving_on);
+#else
+            return is_galsf_stellar_candidate_type(tp, comoving_on);
+#endif
+        };
 #ifdef _OPENMP
         const int use_omp_pre = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
 #else
@@ -993,11 +1005,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
 #endif
                 for(size_t k = 0; k < n_act; k++) {
                     const int ip = act_data[k];
-#ifdef SINK_HII_HEATING
-                    if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
-#else
-                    if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
-#endif
+                    if(!hii_type_eligible(ip)) continue;
                     if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
                     double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
@@ -1041,11 +1049,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         } else {
             for(size_t k = 0; k < n_act; k++) {
                 const int ip = act_data[k];
-#ifdef SINK_HII_HEATING
-                if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
-#else
-                if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
-#endif
+                if(!hii_type_eligible(ip)) continue;
                 if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
                 double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP

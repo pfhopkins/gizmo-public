@@ -517,6 +517,7 @@ void particle_receive_staging_init(void);   /* allocates the staging buffer wher
 int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoGpuComm;
 extern MPI_Comm GizmoNodeLeaderComm;
 extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoNodeRankOfTask;

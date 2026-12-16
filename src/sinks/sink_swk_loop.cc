@@ -49,8 +49,12 @@
  * ========================================================================== */
 
 double SinkSwkSpec::search_radius(const neighbor_loop_args& args,
-                                   int /*active_slot*/, int i)
+                                   int active_slot, int i)
 {
+    const Aux *aux = nlr_aux<SinkSwkSpec>(args);
+    if(aux && aux->host_locals && active_slot >= 0 && active_slot < args.num_active) {
+        return (double)aux->host_locals[active_slot].KernelRadius;
+    }
     return (double)args.P[i].KernelRadius;
 }
 

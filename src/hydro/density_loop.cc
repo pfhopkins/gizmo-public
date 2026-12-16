@@ -441,16 +441,75 @@ int                  g_density_hbm_gas_cap = 0;
 } /* anonymous namespace */
 #endif
 
+struct DensityNvtFailRecord;
+namespace {
+static constexpr int DENSITY_GPU_POOL_RETAIN_MAX = 131072;
+int                      *g_density_pre_idx      = nullptr;
+int                       g_density_pre_cap      = 0;
+int                      *g_density_fin_idx      = nullptr;
+DensitySpec::AccumData   *g_density_fin_acc      = nullptr;
+double                   *g_density_fin_h        = nullptr;
+DensityNvtCache          *g_density_fin_nvt      = nullptr;
+DensityNvtFailRecord     *g_density_fin_fail     = nullptr;
+int                       g_density_fin_cap      = 0;
+int                       g_density_fin_nvt_cap  = 0;
+bool                      g_density_pre_in_use   = false;
+bool                      g_density_fin_in_use   = false;
+} /* anonymous namespace */
+
+extern "C" int density_gpu_pools_trim_if_idle(void)
+{
+    int trimmed = 0;
+    const bool trim_pre = (!g_density_pre_in_use && g_density_pre_idx != nullptr);
+    const bool trim_fin = (!g_density_fin_in_use &&
+                           (g_density_fin_idx != nullptr || g_density_fin_acc != nullptr ||
+                            g_density_fin_h != nullptr || g_density_fin_nvt != nullptr ||
+                            g_density_fin_fail != nullptr));
+    if (trim_pre || trim_fin) { Kokkos::fence("density_gpu_pools_trim"); }
+    if (trim_pre) {
+        gizmo_gpu_free_device(g_density_pre_idx);
+        g_density_pre_idx = nullptr;
+        g_density_pre_cap = 0;
+        trimmed = 1;
+    }
+    if (trim_fin) {
+        if (g_density_fin_fail) { gizmo_gpu_free_device(g_density_fin_fail); g_density_fin_fail = nullptr; }
+        if (g_density_fin_nvt)  { gizmo_gpu_free_device(g_density_fin_nvt);  g_density_fin_nvt = nullptr; }
+        if (g_density_fin_h)    { gizmo_gpu_free_device(g_density_fin_h);    g_density_fin_h = nullptr; }
+        if (g_density_fin_acc)  { gizmo_gpu_free_device(g_density_fin_acc);  g_density_fin_acc = nullptr; }
+        if (g_density_fin_idx)  { gizmo_gpu_free_device(g_density_fin_idx);  g_density_fin_idx = nullptr; }
+        g_density_fin_cap = 0;
+        g_density_fin_nvt_cap = 0;
+        trimmed = 1;
+    }
+    return trimmed;
+}
+
 void density_hbm_gas_mirror_release(void)
 {
+    bool any_dev = (g_density_pre_idx != nullptr || g_density_fin_idx != nullptr ||
+                    g_density_fin_acc != nullptr || g_density_fin_h != nullptr ||
+                    g_density_fin_nvt != nullptr || g_density_fin_fail != nullptr);
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    any_dev = any_dev || (g_density_hbm_gas != nullptr);
+#endif
+    if(any_dev) { Kokkos::fence(); }
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
     if(g_density_hbm_gas) {
-        Kokkos::fence();
         gizmo_gpu_free_device(g_density_hbm_gas);
         g_density_hbm_gas = nullptr;
         g_density_hbm_gas_cap = 0;
     }
 #endif
+    if(g_density_pre_idx)  { gizmo_gpu_free_device(g_density_pre_idx);  g_density_pre_idx = nullptr; }
+    g_density_pre_cap = 0;
+    if(g_density_fin_fail) { gizmo_gpu_free_device(g_density_fin_fail); g_density_fin_fail = nullptr; }
+    if(g_density_fin_nvt)  { gizmo_gpu_free_device(g_density_fin_nvt);  g_density_fin_nvt = nullptr; }
+    if(g_density_fin_h)    { gizmo_gpu_free_device(g_density_fin_h);    g_density_fin_h = nullptr; }
+    if(g_density_fin_acc)  { gizmo_gpu_free_device(g_density_fin_acc);  g_density_fin_acc = nullptr; }
+    if(g_density_fin_idx)  { gizmo_gpu_free_device(g_density_fin_idx);  g_density_fin_idx = nullptr; }
+    g_density_fin_cap = 0;
+    g_density_fin_nvt_cap = 0;
 }
 
 void DensitySpec::populate_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
@@ -1045,16 +1104,18 @@ int DensitySpec::apply_active_writeback_iterative_device(
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
+    const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
     bool stage_ok = false;
     try {
-        const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
         Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
         Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
         Kokkos::deep_copy(exec, d_fail_v, h_zero);
         stage_ok = true;
     } catch (const std::exception &) {
         try { exec.fence("density_moded_fin_stage_err"); }
-        catch (const std::exception &) {}
+        catch (...) {
+            gizmo_fatal_hard_exit_reviewed(90009001, "density_finalize_mode_d_gpu: stage recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
         stage_ok = false;
     }
     if (!stage_ok) {
@@ -1104,7 +1165,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
         launch_ok = true;
     } catch (const std::exception &) {
         try { exec.fence("density_finalize_mode_d_gpu_err"); }
-        catch (const std::exception &) {}
+        catch (...) {
+            gizmo_fatal_hard_exit_reviewed(90009001, "density_finalize_mode_d_gpu: recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
         launch_ok = false;
     }
     gizmo_gpu_free_device(d_fail);
@@ -1146,20 +1209,103 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
     if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+    const bool hbm_default_fin =
+        (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && N >= 1024);
     if (gizmo_particle_storage_is_device_resident()
-        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N))
+        && !gizmo_gpu_default_space_is_host()
+        && (hbm_default_fin || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N)))
     {
         const int nvt_size = (int)aux.per_active_final_nvt.size();
-        int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)N * sizeof(int), "density_fin_idx");
-        DensitySpec::AccumData *d_acc = d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)N * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr;
-        double *d_h = d_acc ? (double *) gizmo_gpu_alloc_device((size_t)N * sizeof(double), "density_fin_h") : nullptr;
-        DensityNvtCache *d_nvt = (d_h && nvt_size > 0) ? (DensityNvtCache *) gizmo_gpu_alloc_device((size_t)nvt_size * sizeof(DensityNvtCache), "density_fin_nvt") : nullptr;
-        DensityNvtFailRecord *d_fail = (d_h && (nvt_size == 0 || d_nvt)) ? (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_fin_fail") : nullptr;
+        const bool retain = (!g_density_fin_in_use && N <= DENSITY_GPU_POOL_RETAIN_MAX && nvt_size <= DENSITY_GPU_POOL_RETAIN_MAX);
+        int *d_idx = nullptr;
+        DensitySpec::AccumData *d_acc = nullptr;
+        double *d_h = nullptr;
+        DensityNvtCache *d_nvt = nullptr;
+        DensityNvtFailRecord *d_fail = nullptr;
+        bool using_pool = false;
+        struct DensityFinPoolGuard {
+            bool &flag;
+            bool active;
+            explicit DensityFinPoolGuard(bool &f) : flag(f), active(false) {}
+            void engage() { flag = true; active = true; }
+            void release() { if (active) { flag = false; active = false; } }
+            ~DensityFinPoolGuard() { release(); }
+        } fin_pool_guard(g_density_fin_in_use);
+        auto release_fin_pool = [&]() {
+            if (g_density_fin_fail) { gizmo_gpu_free_device(g_density_fin_fail); g_density_fin_fail = nullptr; }
+            if (g_density_fin_nvt)  { gizmo_gpu_free_device(g_density_fin_nvt);  g_density_fin_nvt = nullptr; }
+            if (g_density_fin_h)    { gizmo_gpu_free_device(g_density_fin_h);    g_density_fin_h = nullptr; }
+            if (g_density_fin_acc)  { gizmo_gpu_free_device(g_density_fin_acc);  g_density_fin_acc = nullptr; }
+            if (g_density_fin_idx)  { gizmo_gpu_free_device(g_density_fin_idx);  g_density_fin_idx = nullptr; }
+            g_density_fin_cap = 0;
+            g_density_fin_nvt_cap = 0;
+        };
+        if (retain) {
+            fin_pool_guard.engage();
+            bool pool_ok = true;
+            if (N > g_density_fin_cap || !g_density_fin_idx || !g_density_fin_acc || !g_density_fin_h) {
+                if (g_density_fin_idx || g_density_fin_acc || g_density_fin_h) { Kokkos::fence(); }
+                if (g_density_fin_h)   { gizmo_gpu_free_device(g_density_fin_h);   g_density_fin_h = nullptr; }
+                if (g_density_fin_acc) { gizmo_gpu_free_device(g_density_fin_acc); g_density_fin_acc = nullptr; }
+                if (g_density_fin_idx) { gizmo_gpu_free_device(g_density_fin_idx); g_density_fin_idx = nullptr; }
+                g_density_fin_cap = 0;
+                const int cap = (N < 1024) ? 1024 : std::min(DENSITY_GPU_POOL_RETAIN_MAX, N + (N >> 1));
+                g_density_fin_idx = (int *) gizmo_gpu_alloc_device((size_t)cap * sizeof(int), "density_fin_idx");
+                g_density_fin_acc = g_density_fin_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)cap * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr;
+                g_density_fin_h   = g_density_fin_acc ? (double *) gizmo_gpu_alloc_device((size_t)cap * sizeof(double), "density_fin_h") : nullptr;
+                if (g_density_fin_h) { g_density_fin_cap = cap; }
+                else { pool_ok = false; }
+            }
+            if (pool_ok && nvt_size > 0 && (nvt_size > g_density_fin_nvt_cap || !g_density_fin_nvt)) {
+                if (g_density_fin_nvt) {
+                    Kokkos::fence();
+                    gizmo_gpu_free_device(g_density_fin_nvt);
+                    g_density_fin_nvt = nullptr;
+                    g_density_fin_nvt_cap = 0;
+                }
+                const int cap = (nvt_size < 1024) ? 1024 : std::min(DENSITY_GPU_POOL_RETAIN_MAX, nvt_size + (nvt_size >> 1));
+                g_density_fin_nvt = (DensityNvtCache *) gizmo_gpu_alloc_device((size_t)cap * sizeof(DensityNvtCache), "density_fin_nvt");
+                if (g_density_fin_nvt) { g_density_fin_nvt_cap = cap; }
+                else { pool_ok = false; }
+            }
+            if (pool_ok && !g_density_fin_fail) {
+                g_density_fin_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_fin_fail");
+                if (!g_density_fin_fail) { pool_ok = false; }
+            }
+            if (pool_ok) {
+                d_idx  = g_density_fin_idx;
+                d_acc  = g_density_fin_acc;
+                d_h    = g_density_fin_h;
+                d_nvt  = (nvt_size > 0) ? g_density_fin_nvt : nullptr;
+                d_fail = g_density_fin_fail;
+                using_pool = true;
+            } else {
+                release_fin_pool();
+                fin_pool_guard.release();
+            }
+        }
+        if (!using_pool) {
+            d_idx  = (int *) gizmo_gpu_alloc_device((size_t)N * sizeof(int), "density_fin_idx");
+            d_acc  = d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)N * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr;
+            d_h    = d_acc ? (double *) gizmo_gpu_alloc_device((size_t)N * sizeof(double), "density_fin_h") : nullptr;
+            d_nvt  = (d_h && nvt_size > 0) ? (DensityNvtCache *) gizmo_gpu_alloc_device((size_t)nvt_size * sizeof(DensityNvtCache), "density_fin_nvt") : nullptr;
+            d_fail = (d_h && (nvt_size == 0 || d_nvt)) ? (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_fin_fail") : nullptr;
+        }
+        auto free_fin_tmp = [&]() {
+            if (!using_pool) {
+                if (d_fail) { gizmo_gpu_free_device(d_fail); d_fail = nullptr; }
+                if (d_nvt)  { gizmo_gpu_free_device(d_nvt);  d_nvt = nullptr; }
+                if (d_h)    { gizmo_gpu_free_device(d_h);    d_h = nullptr; }
+                if (d_acc)  { gizmo_gpu_free_device(d_acc);  d_acc = nullptr; }
+                if (d_idx)  { gizmo_gpu_free_device(d_idx);  d_idx = nullptr; }
+            }
+        };
 
         if (d_fail) {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             const struct EosTableView eos_tables = eos_tables_view();
+            const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
             bool stage_ok = false;
             try {
                 Kokkos::deep_copy(exec,
@@ -1176,14 +1322,15 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                                       Kokkos::View<DensityNvtCache*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_nvt, (size_t)nvt_size),
                                       Kokkos::View<const DensityNvtCache*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_nvt.data(), (size_t)nvt_size));
                 }
-                const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
                 Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
                 Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
                 Kokkos::deep_copy(exec, d_fail_v, h_zero);
                 stage_ok = true;
             } catch (const std::exception &) {
                 try { exec.fence("density_finalize_stage_err"); }
-                catch (const std::exception &) {}
+                catch (...) {
+                    gizmo_fatal_hard_exit_reviewed(90009001, "density_finalize_gpu: stage recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+                }
                 stage_ok = false;
             }
 
@@ -1230,15 +1377,13 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             launch_ok = true;
             } catch (const std::exception &) {
                 try { exec.fence("density_finalize_gpu_err"); }
-                catch (const std::exception &) {}
+                catch (...) {
+                    gizmo_fatal_hard_exit_reviewed(90009001, "density_finalize_gpu: recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+                }
                 launch_ok = false;
             }
 
-            gizmo_gpu_free_device(d_fail);
-            if (d_nvt) { gizmo_gpu_free_device(d_nvt); }
-            gizmo_gpu_free_device(d_h);
-            gizmo_gpu_free_device(d_acc);
-            gizmo_gpu_free_device(d_idx);
+            free_fin_tmp();
 
             if (!launch_ok) {
                 gizmo_request_controlled_stop(90009001, "density_finalize_gpu: device launch or D2H failed", __FILE__, __LINE__, __FUNCTION__);
@@ -1259,12 +1404,8 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             }
             return 1;
             }
-            gizmo_gpu_free_device(d_fail);
         }
-        if (d_nvt) { gizmo_gpu_free_device(d_nvt); }
-        if (d_h)   { gizmo_gpu_free_device(d_h); }
-        if (d_acc) { gizmo_gpu_free_device(d_acc); }
-        if (d_idx) { gizmo_gpu_free_device(d_idx); }
+        free_fin_tmp();
     }
 #endif
 
@@ -1768,11 +1909,44 @@ void density(void)
     {
         const long n_act_pre = (long) active_list_concat.size();
         bool prepass_done_gpu = false;
+        const bool hbm_default_pre =
+            (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && n_act_pre >= 1024);
         if (n_act_pre > 0
             && gizmo_particle_storage_is_device_resident()
-            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre))
+            && !gizmo_gpu_default_space_is_host()
+            && (hbm_default_pre || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
         {
-            int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)n_act_pre * sizeof(int), "density_prepass_idx");
+            const bool retain_pre = (!g_density_pre_in_use && n_act_pre <= DENSITY_GPU_POOL_RETAIN_MAX);
+            int *d_idx = nullptr;
+            bool using_pre_pool = false;
+            struct DensityPrePoolGuard {
+                bool &flag;
+                bool active;
+                explicit DensityPrePoolGuard(bool &f) : flag(f), active(false) {}
+                void engage() { flag = true; active = true; }
+                ~DensityPrePoolGuard() { if (active) { flag = false; } }
+            } pre_pool_guard(g_density_pre_in_use);
+            if (retain_pre) {
+                pre_pool_guard.engage();
+                if ((int)n_act_pre > g_density_pre_cap || !g_density_pre_idx) {
+                    if (g_density_pre_idx) {
+                        Kokkos::fence();
+                        gizmo_gpu_free_device(g_density_pre_idx);
+                        g_density_pre_idx = nullptr;
+                        g_density_pre_cap = 0;
+                    }
+                    const int cap = ((int)n_act_pre < 1024) ? 1024 : std::min(DENSITY_GPU_POOL_RETAIN_MAX, (int)n_act_pre + ((int)n_act_pre >> 1));
+                    g_density_pre_idx = (int *) gizmo_gpu_alloc_device((size_t)cap * sizeof(int), "density_prepass_idx");
+                    if (g_density_pre_idx) { g_density_pre_cap = cap; }
+                }
+                if (g_density_pre_idx && g_density_pre_cap >= (int)n_act_pre) {
+                    d_idx = g_density_pre_idx;
+                    using_pre_pool = true;
+                }
+            }
+            if (!using_pre_pool) {
+                d_idx = (int *) gizmo_gpu_alloc_device((size_t)n_act_pre * sizeof(int), "density_prepass_idx");
+            }
             if (d_idx) {
                 GIZMO_GPU_ENSURE_ALL_FRESH();
                 const Kokkos::DefaultExecutionSpace exec;
@@ -1821,10 +1995,12 @@ void density(void)
                     }
                 } catch (const std::exception &) {
                     try { exec.fence("density_prepass_gpu_err"); }
-                    catch (const std::exception &) {}
+                    catch (...) {
+                        gizmo_fatal_hard_exit_reviewed(90009001, "density_prepass_gpu: recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+                    }
                     prepass_done_gpu = false;
                 }
-                gizmo_gpu_free_device(d_idx);
+                if (!using_pre_pool) { gizmo_gpu_free_device(d_idx); }
             }
         }
         if (!prepass_done_gpu) {

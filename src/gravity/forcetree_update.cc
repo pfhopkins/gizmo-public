@@ -1545,10 +1545,16 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
       return;
   }
   /* With a lazy host tree, keep the two ancestor walks on the host and fetch
-   * the radii in one pass over the HBM particles. */
+   * the radii + divVel in one pass over the HBM particles (down to n >= 64 on
+   * device-resident storage so tiny/medium steps avoid C2C reads of Particle_DivVel). */
   std::unique_ptr<GpuHmaxParticle[]> staged_particles;
   const GpuHmaxParticle *particles = nullptr;
-  if(gpu_domain_takes(n_act_hmax))
+  const bool hbm_default_hmax =
+      (All.GPUParticleLoopOffloadMinCount < 0 && All.GPUElementOffloadMinCount < 0 && n_act_hmax >= 1024);
+  const bool want_hmax_gather =
+      gpu_domain_takes(n_act_hmax) ||
+      (gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend() && hbm_default_hmax);
+  if(want_hmax_gather)
     {
       staged_particles.reset(new(std::nothrow) GpuHmaxParticle[n_act_hmax]);
       if(staged_particles && gpu_hmax_gather_particles(staged_particles.get(), n_act_hmax))

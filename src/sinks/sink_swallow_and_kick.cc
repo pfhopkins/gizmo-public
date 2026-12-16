@@ -285,23 +285,29 @@ void spawn_sink_wind_feedback(void)
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
     int n_particles_split = 0, MPI_n_particles_split;
     const size_t original_active_count = ActiveParticleList.size();
+    int shadow_n = 0;
+    const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     int *gpu_spawn_candidates = nullptr;
     int n_gpu_spawn_candidates = 0;
+    const size_t gpu_spawn_min = walk_shadow ? 4096u : 512u;
     const bool use_gpu_spawn_cands =
-        (original_active_count >= 4096 && gizmo_particle_storage_is_device_resident() &&
+        (original_active_count >= gpu_spawn_min && gizmo_particle_storage_is_device_resident() &&
          gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
                                            &gpu_spawn_candidates, &n_gpu_spawn_candidates));
+    if(use_gpu_spawn_cands) { walk_shadow = nullptr; }
     const int *scan_list = use_gpu_spawn_cands ? gpu_spawn_candidates : ActiveParticleList.data();
     const size_t scan_count = use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : original_active_count;
     for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
         const int i = scan_list[active_index];
-        long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
+        long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0;
+        const int ptype_i = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
+        if(ptype_i == 5) {ptype_can_spawn = 1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-        if(P[i].Type == 4) {ptype_can_spawn = 1;}
+        if(ptype_i == 4) {ptype_can_spawn = 1;}
 #endif
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
-        if(is_particle_a_special_zoom_target(i)) {ptype_can_spawn = 1;}
+        if(!ptype_can_spawn && is_particle_a_special_zoom_target(i)) {ptype_can_spawn = 1;}
 #endif
         if((NumPart+n_particles_split+(int)(2.*(SINK_WIND_SPAWN+0.1)) < nmax) && (ptype_can_spawn==1)) // basic condition: particle is a 'spawner' (sink), and code can handle the event safely without crashing.
         {

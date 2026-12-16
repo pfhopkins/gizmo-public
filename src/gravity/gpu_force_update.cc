@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <string.h>
+#include <cstring>
 #include <math.h>
 #include <algorithm>
 #include <memory>
@@ -112,6 +113,7 @@ static size_t g_finish_kick_dev_cap      = 0;
 static constexpr size_t GIZMO_FORCE_UPDATE_RETAIN_CAP = 32ULL * 1024ULL * 1024ULL;
 
 extern "C" void gpu_force_update_hmax_scratch_release(void);
+extern "C" void gpu_hmax_gather_release(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
 
 extern "C" int gpu_force_update_backend_is_device(void)
@@ -134,6 +136,7 @@ void gpu_force_update_release(void)
         g_finish_kick_dev_cap = 0;
     }
     gpu_force_update_hmax_scratch_release();
+    gpu_hmax_gather_release();
     (void) gpu_pm_pool_trim_if_idle();
 }
 
@@ -1031,30 +1034,147 @@ bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *t
 #endif
 }
 
+static int             *g_hmax_gather_idx_dev = NULL;
+static int              g_hmax_gather_idx_cap = 0;
+static GpuHmaxParticle *g_hmax_gather_out_dev = NULL;
+static int              g_hmax_gather_out_cap = 0;
+static GpuHmaxParticle *g_hmax_gather_out_pin = NULL;
+static int              g_hmax_gather_pin_cap = 0;
+static bool             g_hmax_gather_in_use  = false;
+static constexpr int    GIZMO_HMAX_GATHER_RETAIN_MAX = 262144;
+
+extern "C" int gpu_hmax_gather_trim_if_idle(void)
+{
+    if(g_hmax_gather_in_use) {return 0;}
+    if(!g_hmax_gather_idx_dev && !g_hmax_gather_out_dev && !g_hmax_gather_out_pin) {return 0;}
+    Kokkos::fence("gpu_hmax_gather_trim");
+    if(g_hmax_gather_idx_dev) { gizmo_gpu_free_device(g_hmax_gather_idx_dev); g_hmax_gather_idx_dev = NULL; }
+    g_hmax_gather_idx_cap = 0;
+    if(g_hmax_gather_out_dev) { gizmo_gpu_free_device(g_hmax_gather_out_dev); g_hmax_gather_out_dev = NULL; }
+    g_hmax_gather_out_cap = 0;
+    if(g_hmax_gather_out_pin) { Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_hmax_gather_out_pin); g_hmax_gather_out_pin = NULL; }
+    g_hmax_gather_pin_cap = 0;
+    return 1;
+}
+
+extern "C" void gpu_hmax_gather_release(void)
+{
+    g_hmax_gather_in_use = false;
+    (void) gpu_hmax_gather_trim_if_idle();
+}
+
 bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
 {
-    const size_t bytes = (size_t) count * sizeof(GpuHmaxParticle);
-    if(!gpu_domain_takes(count) || !gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
+    if(!result || count <= 0 || (size_t) count > ActiveParticleList.size() || gizmo_gpu_default_space_is_host()) {return false;}
+    const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
+    const bool hbm_default_hmax =
+        (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && count >= 1024);
+    const bool allow = gpu_domain_takes(count) ||
+        (gizmo_particle_storage_is_device_resident() && hbm_default_hmax);
+    if(!allow) {return false;}
+    const size_t idx_bytes = (size_t) count * sizeof(int);
+    const size_t out_bytes = (size_t) count * sizeof(GpuHmaxParticle);
+    const bool retain = (!g_hmax_gather_in_use && count <= GIZMO_HMAX_GATHER_RETAIN_MAX);
+    const size_t grow_bytes =
+        ((!retain || count > g_hmax_gather_idx_cap) ? idx_bytes : 0u) +
+        ((!retain || count > g_hmax_gather_out_cap) ? out_bytes : 0u);
+    if(grow_bytes > 0 && !gizmo_device_has_room(grow_bytes, 0.5)) {return false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    auto active = scan_active_indices(count, "hmax_active_indices");
-    if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "hmax_particle_inputs"), gizmo_gpu_free_device);
-    if(!output) {return false;}
-    const auto *indices = static_cast<const int *>(active.get());
-    auto *records = static_cast<GpuHmaxParticle *>(output.get());
+
+    int *d_idx = NULL;
+    GpuHmaxParticle *d_out = NULL;
+    DeviceBuffer tmp_idx(NULL, gizmo_gpu_free_device);
+    DeviceBuffer tmp_out(NULL, gizmo_gpu_free_device);
+    struct HmaxGatherGuard {
+        bool &flag;
+        bool active;
+        explicit HmaxGatherGuard(bool &f) : flag(f), active(false) {}
+        void engage() { flag = true; active = true; }
+        ~HmaxGatherGuard() { if(active) { flag = false; } }
+    } gather_guard(g_hmax_gather_in_use);
+    if(retain) {
+        gather_guard.engage();
+        if(count > g_hmax_gather_idx_cap || !g_hmax_gather_idx_dev) {
+            if(g_hmax_gather_idx_dev) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_hmax_gather_idx_dev);
+                g_hmax_gather_idx_dev = NULL;
+                g_hmax_gather_idx_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            g_hmax_gather_idx_dev = (int *) gizmo_gpu_alloc_device((size_t) cap * sizeof(int), "hmax_active_indices");
+            if(!g_hmax_gather_idx_dev) {return false;}
+            g_hmax_gather_idx_cap = cap;
+        }
+        if(count > g_hmax_gather_out_cap || !g_hmax_gather_out_dev) {
+            if(g_hmax_gather_out_dev) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_hmax_gather_out_dev);
+                g_hmax_gather_out_dev = NULL;
+                g_hmax_gather_out_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            g_hmax_gather_out_dev = (GpuHmaxParticle *) gizmo_gpu_alloc_device((size_t) cap * sizeof(GpuHmaxParticle), "hmax_particle_inputs");
+            if(!g_hmax_gather_out_dev) {return false;}
+            g_hmax_gather_out_cap = cap;
+        }
+        if(count > g_hmax_gather_pin_cap || !g_hmax_gather_out_pin) {
+            if(g_hmax_gather_out_pin) {
+                Kokkos::fence();
+                Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_hmax_gather_out_pin);
+                g_hmax_gather_out_pin = NULL;
+                g_hmax_gather_pin_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            try {
+                g_hmax_gather_out_pin = (GpuHmaxParticle *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>("hmax_particle_pin", (size_t) cap * sizeof(GpuHmaxParticle));
+                if(g_hmax_gather_out_pin) {g_hmax_gather_pin_cap = cap;}
+            } catch(...) {
+                g_hmax_gather_out_pin = NULL;
+                g_hmax_gather_pin_cap = 0;
+            }
+        }
+        d_idx = g_hmax_gather_idx_dev;
+        d_out = g_hmax_gather_out_dev;
+    } else {
+        tmp_idx.reset(gizmo_gpu_alloc_device(idx_bytes, "hmax_active_indices"));
+        if(!tmp_idx) {return false;}
+        tmp_out.reset(gizmo_gpu_alloc_device(out_bytes, "hmax_particle_inputs"));
+        if(!tmp_out) {return false;}
+        d_idx = static_cast<int *>(tmp_idx.get());
+        d_out = static_cast<GpuHmaxParticle *>(tmp_out.get());
+    }
+
+    const int *indices = d_idx;
+    GpuHmaxParticle *records = d_out;
     const particle_data *pp = P;
     const double radius = All.MaxKernelRadius;
+    const Kokkos::DefaultExecutionSpace exec;
+    using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
-        Kokkos::parallel_for("gpu_hmax_pack_inputs", count, KOKKOS_LAMBDA(int j) {
-            records[j] = hmax_particle(indices[j], pp, radius);
-        });
-        Kokkos::fence("gpu_hmax_pack_inputs");
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_idx, (size_t) count),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Mem>(ActiveParticleList.data(), (size_t) count));
+        Kokkos::parallel_for("gpu_hmax_pack_inputs", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, count),
+            KOKKOS_LAMBDA(int j) {
+                records[j] = hmax_particle(indices[j], pp, radius);
+            });
+        if(retain && g_hmax_gather_out_pin && g_hmax_gather_pin_cap >= count) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<GpuHmaxParticle *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(g_hmax_gather_out_pin, (size_t) count),
+                              Kokkos::View<const GpuHmaxParticle *, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_out, (size_t) count));
+            exec.fence("gpu_hmax_pack_inputs");
+            if(gizmo_gpu_check_last_error("gpu_hmax_pack_inputs", count)) {return false;}
+            std::memcpy(result, g_hmax_gather_out_pin, out_bytes);
+            return true;
+        }
+        exec.fence("gpu_hmax_pack_inputs");
     } catch(...) {
         scan_recover("gpu_hmax_pack_inputs");
         return false;
     }
     return !gizmo_gpu_check_last_error("gpu_hmax_pack_inputs", count)
-           && gizmo_gpu_copy_from_device_staged(result, records, bytes);
+           && gizmo_gpu_copy_from_device_staged(result, records, out_bytes);
 }
 
 #ifdef RT_SOURCE_INJECTION

@@ -36,8 +36,13 @@ void do_dm_fuzzy_drift_kick(int i, double dt, int mode) { do_dm_fuzzy_drift_kick
 void do_dm_fuzzy_initialization(void)
 {
 #if (DM_FUZZY > 0)
-    int i;
-    for(i = 0; i < NumPart; i++)
+    /* Each iteration reads and writes only P[i] (and the read-only All), so the
+     * threaded loop is bitwise identical to the serial one. */
+    const int n_part = NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n_part))
+#endif
+    for(int i = 0; i < n_part; i++)
     {
         double volume = P[i].AGS_Density / P[i].Mass, psimag = sqrt(P[i].AGS_Density), phase = 0;
         /* approximation for initial phase below is fine for slowly-varying k, otherwise not ideal */

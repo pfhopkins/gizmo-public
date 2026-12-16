@@ -7,6 +7,7 @@
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
+#include "../mesh/mode_b_local_walker.h" /* host_walk_shadow_ptr */
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -58,6 +59,8 @@ void determine_where_SNe_occur(void)
        timestep), so the loop runs on all threads when there are enough active particles; only the six log-file sums are shared */
     const long n_act = (long) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
+    int shadow_n = 0;
+    const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
 #ifdef _OPENMP
     const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
@@ -66,6 +69,16 @@ void determine_where_SNe_occur(void)
     for(long k = 0; k < n_act; k++)
     {
         const int i = act[k]; double dt, star_age;
+        /* Skip types guaranteed ineligible for feedback events before writing P[i] so
+         * device-resident active lists avoid O(N_active) C2C writes. Under
+         * SINGLE_STAR_SINK_DYNAMICS without STARFORGE protostellar evolution, any non-gas
+         * type is eligible, so skip only Type 0; otherwise skip gas (0) and DM (1)
+         * (leaving Type 5 unskipped because FOF seeding can convert Type 4 -> Type 5). */
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(walk_shadow && i >= 0 && i < shadow_n && walk_shadow[i].Type == 0) {continue;}
+#else
+        if(walk_shadow && i >= 0 && i < shadow_n && walk_shadow[i].Type <= 1) {continue;}
+#endif
         P[i].SNe_ThisTimeStep=0;
 #ifdef GALSF_FB_FIRE_STELLAREVOLUTION
         P[i].MassReturn_ThisTimeStep=0;
@@ -382,6 +395,8 @@ void mechanical_fb_calc_toplevel(void)
         int mode_loc[6] = {0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
         const int n_act = (int) ActiveParticleList.size();
+        int shadow_n = 0;
+        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
 #ifdef _OPENMP
         if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
             const int nthr = omp_get_max_threads();
@@ -395,6 +410,7 @@ void mechanical_fb_calc_toplevel(void)
 #pragma omp for schedule(static)
                 for(int a = 0; a < n_act; a++) {
                     const int ii = ActiveParticleList[a];
+                    if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
                     if(addFB_evaluate_active_check(ii, -2)) {
                         my_act.push_back(ii);
                         my_mode[0] = 1;
@@ -421,6 +437,7 @@ void mechanical_fb_calc_toplevel(void)
         {
             for(int a = 0; a < n_act; a++) {
                 const int ii = ActiveParticleList[a];
+                if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
                 if(addFB_evaluate_active_check(ii, -2)) {
                     nl_active_vec.push_back(ii);
                     mode_loc[0] = 1;

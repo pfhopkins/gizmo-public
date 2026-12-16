@@ -2942,7 +2942,7 @@ struct grav_walk_member_t {
 };
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
 namespace {
-constexpr unsigned stellar_source_cache_size = 2048;
+constexpr unsigned stellar_source_cache_size = 4096;
 struct StellarSourceCacheEntry {
     uint64_t epoch;
     int leaf;
@@ -3244,15 +3244,23 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     {
         struct grav_walk_member_t &mem = members[m];
         const int tm = targets[m];
+        const auto *tleaf = (walk_shadow && tm >= 0 && tm < shadow_n) ? &walk_shadow[tm] : nullptr;
+        if(tleaf && ((tleaf->Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK) ||
+                     __atomic_load_n(&tleaf->Ti_current, __ATOMIC_ACQUIRE) != ti_Current)) {tleaf = nullptr;}
         mem.target = tm; mem.resume_at = GRAV_WALK_MEMBER_IN_PLAY;
         mem.zeta = 0;
-        mem.open.pos = P[tm].Pos;
-        mem.open.ptype = P[tm].Type;
-        mem.open.soft = ForceSoftening_KernelRadius(tm);
+        mem.open.pos = tleaf ? Vec3<double>{tleaf->Pos[0], tleaf->Pos[1], tleaf->Pos[2]} : P[tm].Pos;
+        mem.open.ptype = tleaf ? tleaf->Type : P[tm].Type;
+        mem.open.soft = (tleaf && !(tleaf->Flags & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH))
+            ? tleaf->Softening : ForceSoftening_KernelRadius(tm);
         mem.open.aold = All.ErrTolForceAcc * P[tm].OldAcc;
-        mem.pmass = P[tm].Mass;
+        mem.pmass = tleaf ? tleaf->Mass : P[tm].Mass;
 #if defined(SINGLE_STAR_TIMESTEPPING) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        mem.vel = tleaf ? Vec3<double>{tleaf->Vel[0], tleaf->Vel[1], tleaf->Vel[2]} : P[tm].Vel;
+#else
         mem.vel = P[tm].Vel;
+#endif
 #endif
         double sink_mass = 0; (void) sink_mass;
 #if defined(SINK_DYNFRICTION_FROMTREE)
@@ -3264,7 +3272,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef PMGRID
         double rcut = All.Rcut[0], asmth = All.Asmth[0];
 #if defined(PM_PLACEHIGHRESREGION)
-        if(pmforce_is_particle_high_res(mem.open.ptype, P[tm].Pos)) {rcut = All.Rcut[1]; asmth = All.Asmth[1];}
+        if(pmforce_is_particle_high_res(mem.open.ptype, mem.open.pos)) {rcut = All.Rcut[1]; asmth = All.Asmth[1];}
 #endif
         mem.open.rcut = rcut; mem.open.rcut2 = rcut * rcut;
 #endif
@@ -3526,9 +3534,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                         if(leaf_may_have_rt && need_source_payload && (packet_of_one || !payload_loaded[irec])) {
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
                             /* The shadow is available only on coherent device-resident storage.
-                             * Type 4 luminosity reads stellar properties and All, which stay fixed
-                             * through this walk. Gas emission is evaluated per run. */
-                            if(leaf && src_type == 4) {
+                             * Non-gas source inputs stay fixed through this walk.
+                             * Gas emission is evaluated per run. */
+                            if(leaf && src_type > 0) {
                                 auto& entry = stellar_source_cache[(unsigned)no & (stellar_source_cache_size - 1)];
                                 if(entry.epoch != stellar_source_cache_epoch || entry.leaf != no) {
                                     gravtree_fill_particle_source_inputs(no, P, CellP, &entry.payload);
