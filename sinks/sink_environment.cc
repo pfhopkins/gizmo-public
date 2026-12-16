@@ -76,6 +76,9 @@ Vec3<MyFloat> Jgas_in_Kernel, Jstar_in_Kernel, Jalt_in_Kernel; // mass/angular m
 #if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
     Vec3<MyFloat> Sink_SurroundingGasVel;
 #endif
+#if defined(SINGLE_STAR_TIMESTEPPING)
+    MyFloat Sink_dr_to_NearestGasNeighbor;
+#endif
 #if defined(JET_DIRECTION_FROM_KERNEL_AND_SINK)
     Vec3<MyFloat> Sink_SurroundingGasCOM;
 #endif
@@ -116,6 +119,9 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
 #endif
 #if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
     ASSIGN_ADD(SinkTempInfo[target].Sink_SurroundingGasVel,out->Sink_SurroundingGasVel,mode);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING)
+    if(mode == 0 || out->Sink_dr_to_NearestGasNeighbor < P[i].Sink_dr_to_NearestGasNeighbor) {P[i].Sink_dr_to_NearestGasNeighbor = out->Sink_dr_to_NearestGasNeighbor;}
 #endif
 #if defined(JET_DIRECTION_FROM_KERNEL_AND_SINK)
     ASSIGN_ADD(SinkTempInfo[target].Sink_SurroundingGasCOM,out->Sink_SurroundingGasCOM,mode);
@@ -167,6 +173,9 @@ int sink_environment_evaluate(int target, int mode, int *exportflag, int *export
     int startnode, numngb, listindex = 0, j, n; struct INPUT_STRUCT_NAME local; struct OUTPUT_STRUCT_NAME out; memset(&out, 0, sizeof(struct OUTPUT_STRUCT_NAME)); /* define variables and zero memory and import data for local target*/
     if(mode == 0) {INPUTFUNCTION_NAME(&local, target, loop_iteration);} else {local = DATAGET_NAME[target];} /* imports the data to the correct place and names */
     double ags_h_i, h_i, hinv, hinv3, wk, dwk, u; wk=0; dwk=0; u=0; h_i=local.KernelRadius; hinv=1./h_i; hinv3=hinv*hinv*hinv; ags_h_i=SinkParticle_GravityKernelRadius;
+#if defined(SINGLE_STAR_TIMESTEPPING)
+    out.Sink_dr_to_NearestGasNeighbor = MAX_REAL_NUMBER; /* accumulated as a minimum over the neighbours */
+#endif
 #if (ADAPTIVE_GRAVSOFT_FORALL & 32)
     ags_h_i = local.AGS_KernelRadius;
 #endif
@@ -189,6 +198,14 @@ int sink_environment_evaluate(int target, int mode, int *exportflag, int *export
                        so an ID test here dropped genuine neighbours from the sink's environment. Type != 5
                        already excludes the sink itself; this catches a coincident pair. */
                     if(!(dP.norm_sq() > 0)) {continue;}
+#if defined(SINGLE_STAR_TIMESTEPPING)
+                    if(P[j].Type == 0 && dP.norm_sq() < h_i*h_i) /* the density loop's neighbour set */
+                    {
+                        double dr_eff_wtd = P[j].Get_Particle_Size(); /* final for this step: the density loop has finished */
+                        dr_eff_wtd = sqrt(dr_eff_wtd*dr_eff_wtd + dP.norm_sq()); /* effective distance for Gaussian-type kernel, weighted by density */
+                        if(dr_eff_wtd < out.Sink_dr_to_NearestGasNeighbor) {out.Sink_dr_to_NearestGasNeighbor = dr_eff_wtd;}
+                    }
+#endif
 
 #ifdef SINK_REPOSITION_ON_POTMIN
                     if( (P[j].Type != 0) && (P[j].Type != 5) )

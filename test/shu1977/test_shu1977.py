@@ -212,3 +212,62 @@ def test_shu1977_capture_rank_invariance():
     assert not only2 and not only4, (
         f"captures differ between 2 and 4 ranks ({len(events[2])} vs {len(events[4])} by t = {t_snap * k_end}); "
         f"first only on 2 ranks: {only2[:3]}, first only on 4 ranks: {only4[:3]} (time, gas ID)")
+
+
+def test_shu1977_capture_thread_invariance():
+    """The same collapse on one MPI rank with 1 and with N OpenMP threads must capture the same gas cells at the same times
+    and reach the same state bit for bit. Every threaded loop this configuration runs works per particle with a fixed
+    neighbour order, so the thread count must not change a bit; a loop that reads what another thread is still writing
+    does. The sink forms at t = 7.5e-4 and a sink-side race shows within a few hundred steps, so the runs stop at 1.12e-3."""
+    import shutil
+    import subprocess
+    import time
+    from gizmo.test import build_gizmo_for_test, download_test_files, mpi_launch_command, write_params_with_overrides
+
+    nthreads = min(4, len(os.sched_getaffinity(0)))
+    if nthreads < 2:
+        pytest.skip("needs at least 2 cores")
+    test_name = "shu1977"
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    t_snap, k_end = 1.4e-4, 8
+    build_gizmo_for_test(test_name, nthreads, ("OUTPUT_SINK_ACCRETION_HIST",))
+    cwd = os.getcwd()
+    os.chdir(test_dir)
+    try:
+        download_test_files(test_name)
+        events, snaps = {}, {}
+        for nt in (1, nthreads):
+            outdir = f"output_threads{nt}"
+            params = write_params_with_overrides(f"{test_name}.params", {"OutputDir": outdir, "TimeBetSnapshot": t_snap})
+            os.replace(params, f"{test_name}_threads{nt}.params")
+            shutil.rmtree(outdir, ignore_errors=True)
+            os.makedirs(outdir)
+            snaps[nt] = os.path.join(test_dir, outdir, f"snapshot_{k_end:03d}.hdf5")
+            env = dict(os.environ, OMP_NUM_THREADS=str(nt), GIZMO_STOPFILE_INTERVAL_SEC="0")
+            with open(f"threads{nt}.log", "w") as fh:
+                proc = subprocess.Popen(mpi_launch_command(1, nt) + ["./GIZMO", f"{test_name}_threads{nt}.params", "0"],
+                                        stdout=fh, stderr=subprocess.STDOUT, env=env)
+                while proc.poll() is None:  # end the run with the stop file once the last snapshot needed exists
+                    if os.path.exists(snaps[nt]):
+                        open(os.path.join(outdir, "stop"), "w").close()
+                        proc.wait()
+                        break
+                    time.sleep(0.2)
+            assert proc.returncode == 0, f"GIZMO exited with {proc.returncode} on {nt} thread(s)"
+            acc = np.load(os.path.join(outdir, "sink_events", "accretion.npy"))
+            acc = acc[acc["time"] <= t_snap * k_end]
+            events[nt] = sorted((float(t), int(g)) for t, g in zip(acc["time"], acc["gas_id"]))
+    finally:
+        os.chdir(cwd)
+    assert len(events[1]) >= 10, f"only {len(events[1])} captures by t = {t_snap * k_end}: too few to test"
+    first = next((k for k, (a, b) in enumerate(zip(events[1], events[nthreads])) if a != b), None)
+    assert events[1] == events[nthreads], (
+        f"captures differ between 1 and {nthreads} threads ({len(events[1])} vs {len(events[nthreads])} by t = "
+        f"{t_snap * k_end}); first difference at capture {first}: "
+        f"{events[1][first] if first is not None else None} vs {events[nthreads][first] if first is not None else None} (time, gas ID)")
+    with h5py.File(snaps[1], "r") as A, h5py.File(snaps[nthreads], "r") as B:
+        for ptype in ("PartType0", "PartType5"):
+            ia, ib = np.argsort(A[ptype]["ParticleIDs"][:]), np.argsort(B[ptype]["ParticleIDs"][:])
+            assert len(ia) == len(ib), f"{ptype}: {len(ia)} vs {len(ib)} particles with 1 and {nthreads} threads"
+            differ = [k for k in ("Coordinates", "Velocities", "Masses") if not np.array_equal(A[ptype][k][:][ia], B[ptype][k][:][ib])]
+            assert not differ, f"{ptype} {differ} differ between 1 and {nthreads} threads at t = {t_snap * k_end}"

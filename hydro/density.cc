@@ -169,9 +169,6 @@ static struct OUTPUT_STRUCT_NAME
 #endif
 #if defined(SINK_PARTICLES)
     int Sink_TimeBinGasNeighbor;
-#if defined(BH_ACCRETE_NEARESTFIRST) || defined(SINGLE_STAR_TIMESTEPPING)
-    MyDouble Sink_dr_to_NearestGasNeighbor;
-#endif
 #endif
 #if defined(TURB_DRIVING) || defined(GRAIN_FLUID)
     Vec3<MyDouble> GasVel;
@@ -258,7 +255,7 @@ void hydrokerneldensity_out2particle(struct OUTPUT_STRUCT_NAME *out, int i, int 
     {
         if(mode == 0) {P[i].Sink_TimeBinGasNeighbor = out->Sink_TimeBinGasNeighbor;} else {if(P[i].Sink_TimeBinGasNeighbor > out->Sink_TimeBinGasNeighbor) {P[i].Sink_TimeBinGasNeighbor = out->Sink_TimeBinGasNeighbor;}}
 #if defined(SINGLE_STAR_TIMESTEPPING)
-        if(mode == 0) {P[i].Sink_dr_to_NearestGasNeighbor = out->Sink_dr_to_NearestGasNeighbor;} else {if(P[i].Sink_dr_to_NearestGasNeighbor > out->Sink_dr_to_NearestGasNeighbor) {P[i].Sink_dr_to_NearestGasNeighbor = out->Sink_dr_to_NearestGasNeighbor;}}
+        if(mode == 0) {P[i].Sink_dr_to_NearestGasNeighbor = MAX_REAL_NUMBER;} /* 'no gas neighbour' until sink_environment_evaluate sets it: it needs each neighbour's final size, which this loop is still rewriting */
 #endif
     } /* if(P[i].Type == 5) */
 #endif
@@ -278,9 +275,6 @@ int density_evaluate(int target, int mode, int *exportflag, int *exportnodecount
     h2 = local.KernelRadius * local.KernelRadius; kernel_hinv(local.KernelRadius, &kernel.hinv, &kernel.hinv3, &kernel.hinv4);
 #if defined(SINK_PARTICLES)
     out.Sink_TimeBinGasNeighbor = TIMEBINS;
-#if defined(BH_ACCRETE_NEARESTFIRST) || defined(SINGLE_STAR_TIMESTEPPING)
-    out.Sink_dr_to_NearestGasNeighbor = MAX_REAL_NUMBER; /* accumulated as a minimum over the neighbours */
-#endif
 #endif
     if(mode == 0) {startnode = All.MaxPart; /* root node */} else {startnode = DATAGET_NAME[target].NodeList[0]; startnode = Nodes[startnode].u.d.nextnode;    /* open it */}
     while(startnode >= 0) {
@@ -405,11 +399,6 @@ void density_evaluate_extra_physics_gas(struct INPUT_STRUCT_NAME *local, struct 
             {integertime dt_j = P[j].integertime_step(); if(dt_j > 0) {while(TimeBin_j > 1 && GET_INTEGERTIME_FROM_TIMEBIN(TimeBin_j) > dt_j) {TimeBin_j--;}}}
 #endif
             if(out->Sink_TimeBinGasNeighbor > TimeBin_j) {out->Sink_TimeBinGasNeighbor = TimeBin_j;}
-#if defined(SINGLE_STAR_TIMESTEPPING)
-            double dr_eff_wtd = P[j].Get_Particle_Size();
-            dr_eff_wtd=sqrt(dr_eff_wtd*dr_eff_wtd + (kernel->r)*(kernel->r)); /* effective distance for Gaussian-type kernel, weighted by density */
-            if((dr_eff_wtd < out->Sink_dr_to_NearestGasNeighbor) && (P[j].Mass > 0)) {out->Sink_dr_to_NearestGasNeighbor = dr_eff_wtd;}
-#endif
         }
 #endif // SINK_PARTICLES
         
