@@ -224,6 +224,9 @@
 #else
 #define  CONDITION_NUMBER_DANGER  1.0e3 /*!< condition number above which we will not trust matrix-based gradients */
 #endif
+/* A newly spawned cell has no gradient matrix until its first density pass.
+ * Either side of a face can carry this marker to select the kernel gradient. */
+#define CONDITION_NUMBER_SPAWN_PENDING (2. * (1.e6 + CONDITION_NUMBER_DANGER))
 #ifdef EOS_ELASTIC
 #define  CONDITION_NUMBER_FACE_BLEND_START  20.0 /*!< elastic solids: above this condition number (the larger of a pair) the meshless face starts to blend toward the kernel-gradient face */
 #define  CONDITION_NUMBER_FACE_BLEND_FULL   50.0 /*!< elastic solids: condition number at which that face is the kernel-gradient face alone */

@@ -77,6 +77,9 @@ static void sink_feed_fill_local(int i, struct SinkFeedLocalIn *loc)
 #endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     loc->Sink_AccretionDeficit = P[i].Sink_AccretionDeficit;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    loc->Density_available_for_inflow = SinkTempInfo[j_tempinfo].Density_available_for_inflow;
+#endif
 #endif
 #ifdef SINK_THERMALFEEDBACK
     /* The particle index is required, not optional: with a protostellar-evolution

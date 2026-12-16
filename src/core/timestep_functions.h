@@ -2451,6 +2451,21 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     /* convert the physical timestep to dloga if needed. Note: If comoving integration has not been selected, All.cf_hubble_a=1. */
     dt *= All.cf_hubble_a;
 
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+    if(pp[p].Type == 5) {
+        const double wind_mdot = sink_bh_wind_mdot(pp[p]);
+        if(wind_mdot > 0.) {
+            // Accrue approximately one STARFORGE-style launch packet per step.
+            const double packet_mass = sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+            const double min_ticks = 2. * All.Timebase_interval * timestep_dilation_factor(p, pp);
+            const double min_step = 1.01 * DMAX(All.MinSizeTimestep, min_ticks);
+            if(packet_mass > 0.) {
+                dt = DMIN(dt, DMAX(min_step, (packet_mass / wind_mdot) * All.cf_hubble_a));
+            }
+        }
+    }
+#endif
+
     if(dt >= All.MaxSizeTimestep) {dt = All.MaxSizeTimestep;}
 
     if(dt >= dt_displacement) {dt = dt_displacement;}

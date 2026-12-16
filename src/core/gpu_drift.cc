@@ -1166,49 +1166,45 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
 {(void)active_list; (void)n_active; if(cands_out) {*cands_out = NULL;} if(n_cands_out) {*n_cands_out = 0;} return 0;}
 #endif
 
-struct NearestGasMinLoc {
-    double r2;
-    int idx;
-};
-
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
 struct NearestGasMinReducer {
     using reducer = NearestGasMinReducer;
-    using value_type = NearestGasMinLoc;
+    using value_type = SinkWindTemplate;
     using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace>;
     value_type *val;
     KOKKOS_INLINE_FUNCTION NearestGasMinReducer(value_type &v) : val(&v) {}
     KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
-        if(src.idx >= 0 && (dst.idx < 0 || src.r2 < dst.r2 || (src.r2 == dst.r2 && src.idx < dst.idx))) {
+        if(src.better_than(dst)) {
             dst = src;
         }
     }
-    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v.r2 = MAX_REAL_NUMBER; v.idx = -1; }
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v = {}; }
     KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
     KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
 };
+#endif
 
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out)
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out)
 {
-#ifdef SINK_WIND_SPAWN
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct particle_data *kp = P;
     const struct gas_cell_data *kc = CellP;
-    NearestGasMinLoc res = {MAX_REAL_NUMBER, -1};
+    SinkWindTemplate res;
     bool ok = false;
     try {
         Kokkos::parallel_reduce("gpu_find_nearest_gas", Kokkos::RangePolicy<>(exec, 0, n_gas),
-                                KOKKOS_LAMBDA(const int j, NearestGasMinLoc &best) {
+                                KOKKOS_LAMBDA(const int j, SinkWindTemplate &best) {
             if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0) {
-                const double dx = kp[j].Pos[0] - px, dy = kp[j].Pos[1] - py, dz = kp[j].Pos[2] - pz;
-                const double dx2 = dx * dx + dy * dy + dz * dz;
-                if(best.idx < 0 || dx2 < best.r2 || (dx2 == best.r2 && j < best.idx)) {
-                    best.r2 = dx2;
-                    best.idx = j;
-                }
+                Vec3<double> separation{kp[j].Pos[0] - px, kp[j].Pos[1] - py, kp[j].Pos[2] - pz};
+                nearest_xyz(separation, -1);
+                const SinkWindTemplate candidate{separation.norm_sq(), j, wind_template_id != 0 && kp[j].ID == wind_template_id};
+                if(candidate.better_than(best)) {best = candidate;}
             }
         }, NearestGasMinReducer(res));
         if(!gizmo_gpu_check_last_error("gpu_find_nearest_gas", n_gas, 0)) {
@@ -1220,10 +1216,10 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *
         ok = false;
     }
     if(!ok) {return 0;}
-    *best_j_out = res.idx;
+    *best_j_out = res.index;
     return 1;
 #else
-    (void)px; (void)py; (void)pz; (void)n_gas; (void)best_j_out;
+    (void)px; (void)py; (void)pz; (void)n_gas; (void)wind_template_id; (void)best_j_out;
     return 0;
 #endif
 }

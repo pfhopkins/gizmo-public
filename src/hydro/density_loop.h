@@ -864,7 +864,10 @@ struct DensitySpec {
          * deferred to finalize. ---- */
         if (ptype == 0) {
             if (!scratch.cn_initialized) {
-                const double cn_prev = (double)CellP[i].ConditionNumber;
+                const double stored_cn = (double)CellP[i].ConditionNumber;
+                // The spawn marker selects a fallback face, and carries no information about neighbor quality.
+                const double cn_prev = (stored_cn == CONDITION_NUMBER_SPAWN_PENDING &&
+                                        CellP[i].recent_refinement_flag == 1) ? ConditionNumber : stored_cn;
                 const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
                 if ((iter == 0) && (ConditionNumber > cn_prev) && (cn_prev > 0)) {
                     double ncorr_a = 1.0, cn_a = cn_prev;

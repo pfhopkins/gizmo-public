@@ -17,6 +17,10 @@ extern struct sink_temp_particle_data       // sinkdata_topass
     MyIDType index;
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyDouble Mgas_available_for_inflow;
+    MyDouble Density_available_for_inflow;
+#endif
     MyFloat Mstar_in_Kernel;
     MyFloat Malt_in_Kernel;
     Vec3<MyFloat> Jgas_in_Kernel;
@@ -115,6 +119,26 @@ void sink_swallow_and_kick_loop(void);
 double target_mass_for_wind_spawning(int i);
 #ifdef SINK_WIND_SPAWN
 double* active_unspawned_mass_ptr(int i);
+double sink_spawnable_wind_mass(int i);
+double sink_wind_spawn_threshold(int i, double spendable_mass);
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+int sink_bh_wind_packet_size();
+double sink_bh_wind_mdot(const struct particle_data& sink);
+#endif
+
+struct SinkWindTemplate {
+    double r2 = MAX_REAL_NUMBER;
+    int index = -1;
+    bool is_wind = false;
+
+    GIZMO_GPU_FUNCTION bool better_than(const SinkWindTemplate& other) const
+    {
+        if(index < 0) {return false;}
+        if(other.index < 0) {return true;}
+        if(is_wind != other.is_wind) {return !is_wind;}
+        return r2 < other.r2 || (r2 == other.r2 && index < other.index);
+    }
+};
 #endif
 
 /* sink_feed.c */

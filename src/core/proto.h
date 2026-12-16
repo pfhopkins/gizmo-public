@@ -884,7 +884,7 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
 int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
 int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out);
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out);
 int gpu_pm_kick_run(int n_part, double dt_gravkick);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
@@ -1009,7 +1009,7 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 bool fire_sn_spawn_ready(int i);
 #endif
 #ifdef MAGNETIC
-void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
+void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
 #endif
 int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_already_spawned );
 void spawn_sink_wind_feedback(void);

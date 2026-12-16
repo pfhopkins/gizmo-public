@@ -413,6 +413,30 @@ void run(void)
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
         MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
+#ifdef MHD_MODIFIED_GRADIENT
+        /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
+         * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
+         * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
+         * the gravity tree's per-type node opener bands. On a reused (dynamically updated) tree
+         * those bands are stale for the drifted inactive gas, dropping cross-task faces
+         * asymmetrically (ENDRUN 8801). Request a tree rebuild whenever active gas reaches
+         * ActiveFractionForMGSweep so gizmo_full_drift_to() and force_treebuild() bring every gas
+         * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
+         * Allreduce so every input in the outer guard is rank-uniform and steps that already
+         * rebuild (or cannot reach the MG threshold) skip the extra collective. */
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
+        {
+            long long active_gas_loc = 0, active_gas_glob = 0;
+            for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
+            if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
+            else {active_gas_glob = active_gas_loc;}
+            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
+            {
+                TreeReconstructFlag = 1;
+            }
+        }
+#endif
         /* A particle drifted outside the domain extent needs the full decomposition, which re-measures it.
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */

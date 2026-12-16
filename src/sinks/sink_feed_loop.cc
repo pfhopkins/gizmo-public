@@ -76,6 +76,9 @@ SinkFeedSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
                                               readers are all under matching #ifdefs, so the
                                               fallback value is never observed. */
 #endif
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    scalars.spawned_wind_cell_id = h->SpawnedWindCellID;
+#endif
     scalars.rng_ti                 = (uint64_t)h->Ti_Current;
     return scalars;
 }
