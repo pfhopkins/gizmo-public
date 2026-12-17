@@ -17,12 +17,37 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/ghost_writeback.h"
 
 /* The device copy of the driving amplitudes and phases (see turb_mode_lattice_on_device): stale whenever the phases change. */
 static double *turb_modes_dev = NULL;
 static int turb_modes_dev_current = 0;   /* 0 once the phases change; the next device call copies the table up */
+static int *turb_idx_dev = NULL;
+static size_t turb_idx_dev_cap = 0;
+static double *turb_drift_tables_storage = NULL;
+
+namespace {
+struct TurbSetRed7 {
+    double v[7];
+    KOKKOS_INLINE_FUNCTION void operator+=(const TurbSetRed7 &o) {
+        for(int k = 0; k < 7; k++) {v[k] += o.v[k];}
+    }
+};
+struct TurbSetRed2 {
+    double v[2];
+    KOKKOS_INLINE_FUNCTION void operator+=(const TurbSetRed2 &o) {
+        v[0] += o.v[0]; v[1] += o.v[1];
+    }
+};
+struct TurbLogRed5 {
+    double v[5];
+    KOKKOS_INLINE_FUNCTION void operator+=(const TurbLogRed5 &o) {
+        for(int k = 0; k < 5; k++) {v[k] += o.v[k];}
+    }
+};
+} // anonymous namespace
 
 /* This file contains the routines for driven turbulence/stirring; use for things
  like idealized turbulence tests, large-eddy simulations, and the like */
@@ -343,6 +368,102 @@ void set_turb_ampl(void)
             int i; double e_diss_sum=0, e_drive_sum=0, glob_diss_sum=0, glob_drive_sum=0;
             PRINT_STATUS(" ..updating fields tracked for following injected energy and dissipation");
             const int num_local = ghost_get_num_local(); /* this can run while imported ghosts are live past the local cells: they copy their owners' accumulators */
+            int ran_set_gpu = 0;
+            if(!gizmo_gpu_default_space_is_host() &&
+               gizmo_particle_storage_is_device_resident() &&
+               gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) num_local))
+            {
+#ifdef TURB_DRIVING_TARGET_SIGMA
+                TurbSetRed7 red = {{0, 0, 0, 0, 0, 0, 0}};
+#else
+                TurbSetRed2 red = {{0, 0}};
+#endif
+                try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                struct particle_data *kp = P;
+                struct gas_cell_data *kc = CellP;
+                const double inv_delta = 1.0 / delta;
+#ifdef TURB_DRIVING_TARGET_SIGMA
+                const double r2_lim = radius2;
+                const double bc0 = box_centre[0], bc1 = box_centre[1], bc2 = box_centre[2];
+                Kokkos::parallel_reduce("turb_set_ampl_sigma", Kokkos::RangePolicy<>(0, num_local),
+                    KOKKOS_LAMBDA(const int ii, TurbSetRed7 &acc) {
+                        if(kp[ii].Type == 0) {
+                            const double mi = (double) kp[ii].Mass;
+                            if(mi > 0.) {
+                                const double ediss  = (double) kc[ii].EgyDiss;
+                                const double edrive = (double) kc[ii].EgyDrive;
+                                acc.v[0] += ediss;
+                                kc[ii].DuDt_diss = (ediss / mi) * inv_delta;
+                                kc[ii].EgyDiss = 0;
+                                acc.v[1] += edrive;
+                                kc[ii].DuDt_drive = (edrive / mi) * inv_delta;
+                                kc[ii].EgyDrive = 0;
+                                double r2 = 0.;
+                                const double dx0 = (double) kp[ii].Pos[0] - bc0; r2 += dx0 * dx0;
+#if (NUMDIMS > 1)
+                                const double dx1 = (double) kp[ii].Pos[1] - bc1; r2 += dx1 * dx1;
+#else
+                                (void) bc1;
+#endif
+#if (NUMDIMS > 2)
+                                const double dx2 = (double) kp[ii].Pos[2] - bc2; r2 += dx2 * dx2;
+#else
+                                (void) bc2;
+#endif
+                                if(r2_lim <= 0. || r2 <= r2_lim) {
+                                    acc.v[2] += mi;
+                                    acc.v[3] += mi * (double) kp[ii].Vel[0];
+                                    acc.v[4] += mi * (double) kp[ii].Vel[1];
+                                    acc.v[5] += mi * (double) kp[ii].Vel[2];
+                                    acc.v[6] += mi * kp[ii].Vel.norm_sq();
+                                }
+                            } else {
+                                kc[ii].DuDt_diss = kc[ii].EgyDiss = kc[ii].DuDt_drive = kc[ii].EgyDrive = 0;
+                            }
+                        }
+                    }, red);
+                gizmo_gpu_check_last_error("turb_set_ampl_sigma", num_local, 0);
+                e_diss_sum  = red.v[0];
+                e_drive_sum = red.v[1];
+                for(int k = 2; k < 7; k++) {vsums[k] = red.v[k];}
+#else
+                Kokkos::parallel_reduce("turb_set_ampl", Kokkos::RangePolicy<>(0, num_local),
+                    KOKKOS_LAMBDA(const int ii, TurbSetRed2 &acc) {
+                        if(kp[ii].Type == 0) {
+                            const double mi = (double) kp[ii].Mass;
+                            if(mi > 0.) {
+                                const double ediss  = (double) kc[ii].EgyDiss;
+                                const double edrive = (double) kc[ii].EgyDrive;
+                                acc.v[0] += ediss;
+                                kc[ii].DuDt_diss = (ediss / mi) * inv_delta;
+                                kc[ii].EgyDiss = 0;
+                                acc.v[1] += edrive;
+                                kc[ii].DuDt_drive = (edrive / mi) * inv_delta;
+                                kc[ii].EgyDrive = 0;
+                            } else {
+                                kc[ii].DuDt_diss = kc[ii].EgyDiss = kc[ii].DuDt_drive = kc[ii].EgyDrive = 0;
+                            }
+                        }
+                    }, red);
+                gizmo_gpu_check_last_error("turb_set_ampl", num_local, 0);
+                e_diss_sum  = red.v[0];
+                e_drive_sum = red.v[1];
+#endif
+                ran_set_gpu = 1;
+                } catch(...) {
+                    try {
+                        Kokkos::fence();
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7715, "set_turb_ampl: recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7715, "set_turb_ampl: device reduction failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    ran_set_gpu = 1; /* participate in MPI_Allreduce with zeros so peers do not hang */
+                }
+            }
+            if(!ran_set_gpu)
             for(i=0; i < num_local; i++)
             {
                 if(P[i].Type == 0)
@@ -606,7 +727,17 @@ static struct TurbModeLattice turb_mode_lattice_on_device(void)
         memcpy(table.data() + 3 * n, StAkb,  3 * n * sizeof(double));
         memcpy(table.data() + 6 * n, StMode, 3 * n * sizeof(double));
         memcpy(table.data() + 9 * n, StAmpl,     n * sizeof(double));
-        gizmo_gpu_copy_to_device(turb_modes_dev, table.data(), 10 * n * sizeof(double));
+        try {
+            gizmo_gpu_copy_to_device(turb_modes_dev, table.data(), 10 * n * sizeof(double));
+        } catch(...) {
+            try {
+                Kokkos::fence();
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7715, "turb_mode_lattice_on_device: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            throw;
+        }
         turb_modes_dev_current = 1;
     }
     lat.start = turb_lattice_use ? turb_lattice_dev : NULL; lat.mode = turb_lattice_use ? turb_lattice_dev + nstart : NULL;
@@ -642,20 +773,111 @@ void turb_accel_refresh_for_new_step(int i, integertime ti_previous_step_start)
 #endif
 }
 
+static int *turb_ensure_idx_dev(size_t n)
+{
+    if(n == 0) {return turb_idx_dev;}
+    if(n > turb_idx_dev_cap || !turb_idx_dev) {
+        size_t grow = (turb_idx_dev_cap > 0 && n < turb_idx_dev_cap * 2) ? (turb_idx_dev_cap * 2) : n;
+        int *nb = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "turb_driving_idx_pool");
+        if(!nb && grow > n) {
+            grow = n;
+            nb = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "turb_driving_idx_pool");
+        }
+        if(!nb) {return NULL;}
+        if(turb_idx_dev) {gizmo_gpu_free_device(turb_idx_dev);}
+        turb_idx_dev = nb;
+        turb_idx_dev_cap = grow;
+    }
+    return turb_idx_dev;
+}
+
+extern "C" void turb_driving_gpu_release(void)
+{
+    if(turb_idx_dev)              {gizmo_gpu_free_device(turb_idx_dev);              turb_idx_dev = NULL; turb_idx_dev_cap = 0;}
+    if(turb_drift_tables_storage) {gizmo_gpu_free_shared(turb_drift_tables_storage); turb_drift_tables_storage = NULL;}
+    if(turb_modes_dev)            {gizmo_gpu_free_device(turb_modes_dev);            turb_modes_dev = NULL; turb_modes_dev_current = 0;}
+    if(turb_lattice_dev)          {gizmo_gpu_free_device(turb_lattice_dev);          turb_lattice_dev = NULL;}
+}
+
 /* routine to actually calculate the turbulent acceleration 'driving field' force on every resolution element */
 void add_turb_accel()
 {
     set_turb_ampl();
     double fac_sol = st_driving_force_norm();
 
-    /* Build active gas particle index list */
-    int N_active = 0;
-    int *turb_indices = (int *) malloc(ActiveParticleList.size() * sizeof(int));
-    for (int i : ActiveParticleList) {if(turb_accel_needs_update(i, P[i].Ti_begstep)) {turb_indices[N_active++] = i;}}
+    const int n_act_all = (int) ActiveParticleList.size();
+    const int initial_pending = StTInitialFieldPending;
     StTInitialFieldPending = 0; /* cleared even when nothing is selected: every particle is active at this first call, so an empty list means this rank has no gas, and cells arriving later carry their TurbAccel with them */
+    if(n_act_all <= 0) {PRINT_STATUS("Finished turbulence driving (acceleration) computation"); return;}
+
+    /* Fast in-place GPU path: when P[]/CellP[] are device-readable in place (e.g., HBM3e
+     * device-resident storage on coherent GPUs), avoid the serial host scan over ActiveParticleList
+     * that reads P[i].Type/Ti_begstep over NVLink-C2C AND reuse persistent turb_idx_dev. */
+    if(!gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_all))
+    {
+        try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const struct TurbModeLattice lat = turb_mode_lattice_on_device();
+        int *index_dev = lat.ampl ? turb_ensure_idx_dev((size_t) n_act_all) : NULL;
+        if(lat.ampl && index_dev) {
+            gizmo_gpu_copy_to_device(index_dev, ActiveParticleList.data(), (size_t) n_act_all * sizeof(int));
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kidx = index_dev;
+            const double fs = fac_sol;
+#ifdef TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE
+            const int init_pend = initial_pending;
+            const integertime st_upd = StTUpdatedAt;
+            gizmo_gpu_kernel_launch("turb_accel_inplace_filt", n_act_all, KOKKOS_LAMBDA(int j) {
+                const int i = kidx[j];
+                if(kp[i].Type != 0) {return;}
+                if(!init_pend && !(st_upd > kp[i].Ti_begstep)) {return;}
+                add_turb_accel_for_particle(i, kp, kc, lat, fs);
+            });
+#else
+            (void) initial_pending;
+            gizmo_gpu_kernel_launch("turb_accel_inplace_all", n_act_all, KOKKOS_LAMBDA(int j) {
+                const int i = kidx[j];
+                if(kp[i].Type != 0) {return;}
+                add_turb_accel_for_particle(i, kp, kc, lat, fs);
+            });
+#endif
+            gpu_particles_arena_invalidate();
+            PRINT_STATUS("Finished turbulence driving (acceleration) computation");
+            return;
+        }
+        } catch(...) {
+            try {
+                Kokkos::fence();
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7715, "add_turb_accel: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7715, "add_turb_accel: device setup/launch failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+    }
+
+    /* Build active gas particle index list (discrete staged GPU, host ATS, or tiny-N CPU) */
+    int N_active = 0;
+    int *turb_indices = (int *) malloc((size_t) n_act_all * sizeof(int));
+    for (int i : ActiveParticleList) {
+        if(P[i].Type != 0) {continue;}
+#ifdef TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE
+        if(!initial_pending && !(StTUpdatedAt > P[i].Ti_begstep)) {continue;}
+#endif
+        turb_indices[N_active++] = i;
+    }
     if(N_active == 0) {free(turb_indices); PRINT_STATUS("Finished turbulence driving (acceleration) computation"); return;}
 
     if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
+        double *pos_dev = NULL, *field_dev = NULL;
+        std::vector<double> pos_host, field_host;
+        try {
         GIZMO_GPU_ENSURE_ALL_FRESH(); /* All-mirror dispatch-boundary belt; the turb_accel kernel itself reads no All.* but keep the call at the GPU dispatch point per the All-mirror convention */
         /* In place where the device reaches the particle records without moving their pages (coherent memory,
            device-preferred storage, builds without a GPU): only the index list crosses.  Elsewhere the records sit
@@ -665,16 +887,15 @@ void add_turb_accel()
         const size_t n = (size_t) N_active;
         const struct TurbModeLattice lat = turb_mode_lattice_on_device();
         const double *modes = lat.ampl;   /* null when the device tables could not be had */
-        int *index_dev = NULL; double *pos_dev = NULL, *field_dev = NULL;
+        int *index_dev = NULL;
         if(modes) {
-            if(in_place) {index_dev = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "turb_driving_index");}
+            if(in_place) {index_dev = turb_ensure_idx_dev(n);}
             else {pos_dev   = (double *) gizmo_gpu_alloc_device(3 * n * sizeof(double), "turb_driving_positions");
                   field_dev = (double *) gizmo_gpu_alloc_device(3 * n * sizeof(double), "turb_driving_fields");}
         }
         if(!modes || (in_place ? !index_dev : (!pos_dev || !field_dev))) {
-            if(index_dev) {gizmo_gpu_free_device(index_dev);}
-            if(pos_dev)   {gizmo_gpu_free_device(pos_dev);}
-            if(field_dev) {gizmo_gpu_free_device(field_dev);}
+            if(pos_dev)   {gizmo_gpu_free_device(pos_dev); pos_dev = NULL;}
+            if(field_dev) {gizmo_gpu_free_device(field_dev); field_dev = NULL;}
             free(turb_indices);
             char msg[256];
             snprintf(msg, sizeof(msg), "turbulent driving: could not get device memory for %d driving modes and %d gas cells (%.1f MB); "
@@ -693,11 +914,11 @@ void add_turb_accel()
             gizmo_gpu_kernel_launch("turb_accel_inplace", N_active, KOKKOS_LAMBDA(int j) {
                 add_turb_accel_for_particle(kidx[j], kp, kc, lat, fs);
             });
-            gizmo_gpu_free_device(index_dev);
         }
         else
         {
-            std::vector<double> pos_host(3 * n), field_host(3 * n);
+            pos_host.resize(3 * n);
+            field_host.resize(3 * n);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, N_active))
 #endif
@@ -713,7 +934,8 @@ void add_turb_accel()
                 turb_accel_at_position(kpos[3*j+0], kpos[3*j+1], kpos[3*j+2], lat, fs, &kfield[3*j]);
             });
             gizmo_gpu_copy_to_host(field_host.data(), field_dev, 3 * n * sizeof(double));
-            gizmo_gpu_free_device(pos_dev); gizmo_gpu_free_device(field_dev);
+            gizmo_gpu_free_device(pos_dev); pos_dev = NULL;
+            gizmo_gpu_free_device(field_dev); field_dev = NULL;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, N_active))
 #endif
@@ -724,6 +946,20 @@ void add_turb_accel()
             }
         }
         gpu_particles_arena_invalidate();   /* CellP's TurbAccel written; arena stale */
+        } catch(...) {
+            try {
+                Kokkos::fence();
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7715, "add_turb_accel: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7715, "add_turb_accel: device setup/launch failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            if(pos_dev)   {gizmo_gpu_free_device_unfenced(pos_dev);}
+            if(field_dev) {gizmo_gpu_free_device_unfenced(field_dev);}
+            free(turb_indices);
+            return;
+        }
 
     } else
     { /* CPU path — tiny-N: run the SSOT kernel directly over the global
@@ -752,22 +988,71 @@ static void turb_driving_energy_half_kick(int second_half)
     cpu_charge(CPU_MISC, measure_time());
     const int n_act = (int) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
+    int ran_gpu = 0;
+    if(n_act > 0 &&
+       !gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_act))
+    {
+        try {
+        struct DriftKickTableView tables;
+        int *index_dev = turb_ensure_idx_dev((size_t) n_act);
+        if(index_dev && drift_kick_table_mirror_refresh(&turb_drift_tables_storage, &tables) == 0) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            gizmo_gpu_copy_to_device(index_dev, act, (size_t) n_act * sizeof(int));
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kidx = index_dev;
+            const int sh = second_half;
+            gizmo_gpu_kernel_launch("turb_energy_half_kick", n_act, KOKKOS_LAMBDA(int k_act) {
+                const int i = kidx[k_act];
+                if(kp[i].Type == 0) {
+                    const integertime ti_step = kp[i].integertime_step();
+                    const integertime tstart = sh ? kp[i].Ti_begstep + ti_step / 2 : kp[i].Ti_begstep;
+                    const integertime tend   = sh ? kp[i].Ti_begstep + ti_step     : kp[i].Ti_begstep + ti_step / 2;
+                    const double dilation = timestep_dilation_factor(i, kp);
+                    const double dt_gravkick = get_gravkick_factor_impl(tstart, tend, dilation, &tables);
+                    const double mi = (double) kp[i].Mass;
+                    const double ekin0 = 0.5 * mi * kp[i].Vel.norm_sq();
+                    const Vec3<double> dvel = kc[i].TurbAccel * dt_gravkick;
+                    const Vec3<double> vtmp = kp[i].Vel + dvel;
+                    const double ekin1 = 0.5 * mi * vtmp.norm_sq();
+                    kc[i].EgyDrive += ekin1 - ekin0;
+                }
+            });
+            ran_gpu = 1;
+        }
+        } catch(...) {
+            try {
+                Kokkos::fence();
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7715, "turb_energy_half_kick: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7715, "turb_energy_half_kick: device setup/launch failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            ran_gpu = 1;
+        }
+    }
+    if(!ran_gpu)
+    {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act))
 #endif
-    for(int k_act = 0; k_act < n_act; k_act++)
-    {
-        const int i = act[k_act];
-        if(P[i].Type == 0)
+        for(int k_act = 0; k_act < n_act; k_act++)
         {
-            const integertime ti_step = P[i].integertime_step();
-            const integertime tstart = second_half ? P[i].Ti_begstep + ti_step / 2 : P[i].Ti_begstep;   /* beginning or midpoint of step */
-            const integertime tend   = second_half ? P[i].Ti_begstep + ti_step     : P[i].Ti_begstep + ti_step / 2;   /* midpoint or end */
-            const double dt_gravkick = get_gravkick_factor(tstart, tend, i, 0);   /* the same factor the kick applies TurbAccel with (kicks.cc), dilation included */
-            double ekin0 = 0.5 * P[i].Mass * P[i].Vel.norm_sq();
-            Vec3<double> dvel = CellP[i].TurbAccel * dt_gravkick; Vec3<double> vtmp = P[i].Vel + dvel;
-            double ekin1 = 0.5 * P[i].Mass * vtmp.norm_sq();
-            CellP[i].EgyDrive += ekin1 - ekin0;
+            const int i = act[k_act];
+            if(P[i].Type == 0)
+            {
+                const integertime ti_step = P[i].integertime_step();
+                const integertime tstart = second_half ? P[i].Ti_begstep + ti_step / 2 : P[i].Ti_begstep;   /* beginning or midpoint of step */
+                const integertime tend   = second_half ? P[i].Ti_begstep + ti_step     : P[i].Ti_begstep + ti_step / 2;   /* midpoint or end */
+                const double dt_gravkick = get_gravkick_factor(tstart, tend, i, 0);   /* the same factor the kick applies TurbAccel with (kicks.cc), dilation included */
+                double ekin0 = 0.5 * P[i].Mass * P[i].Vel.norm_sq();
+                Vec3<double> dvel = CellP[i].TurbAccel * dt_gravkick; Vec3<double> vtmp = P[i].Vel + dvel;
+                double ekin1 = 0.5 * P[i].Mass * vtmp.norm_sq();
+                CellP[i].EgyDrive += ekin1 - ekin0;
+            }
         }
     }
     cpu_charge(CPU_DRIFT, measure_time());
@@ -781,19 +1066,57 @@ void log_turb_temp(void)
 {
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     double dudt_drive = 0, dudt_diss = 0, mass = 0, ekin = 0, ethermal = 0;
+    if(N_gas > 0 &&
+       !gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) N_gas))
+    {
+        TurbLogRed5 red = {{0, 0, 0, 0, 0}};
+        try {
+        const struct particle_data *kp = P;
+        const struct gas_cell_data *kc = CellP;
+        Kokkos::parallel_reduce("log_turb_temp_gpu", Kokkos::RangePolicy<>(0, N_gas),
+            KOKKOS_LAMBDA(const int i, TurbLogRed5 &acc) {
+                if(kp[i].Type == 0) {
+                    const double mi = (double) kp[i].Mass;
+                    acc.v[0] += mi;
+                    acc.v[1] += mi * (double) kc[i].DuDt_drive;
+                    acc.v[2] += mi * (double) kc[i].DuDt_diss;
+                    acc.v[3] += 0.5 * mi * kp[i].Vel.norm_sq();
+                    acc.v[4] += mi * (double) kc[i].InternalEnergy;
+                }
+            }, red);
+        gizmo_gpu_check_last_error("log_turb_temp_gpu", N_gas, 0);
+        mass       = red.v[0];
+        dudt_drive = red.v[1];
+        dudt_diss  = red.v[2];
+        ekin       = red.v[3];
+        ethermal   = red.v[4];
+        } catch(...) {
+            try {
+                Kokkos::fence();
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7715, "log_turb_temp_gpu: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7715, "log_turb_temp_gpu: device reduction failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+    } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:dudt_drive,dudt_diss,mass,ekin,ethermal) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)N_gas))
 #endif
-    for(int i = 0; i < N_gas; i++)
-    {
-        if(P[i].Type == 0)
+        for(int i = 0; i < N_gas; i++)
         {
-            const double mi = P[i].Mass;
-            dudt_drive += mi * CellP[i].DuDt_drive;
-            dudt_diss += mi * CellP[i].DuDt_diss;
-            ekin += 0.5 * mi * P[i].Vel.norm_sq();
-            ethermal += mi * CellP[i].InternalEnergy;
-            mass += mi;
+            if(P[i].Type == 0)
+            {
+                const double mi = P[i].Mass;
+                dudt_drive += mi * CellP[i].DuDt_drive;
+                dudt_diss += mi * CellP[i].DuDt_diss;
+                ekin += 0.5 * mi * P[i].Vel.norm_sq();
+                ethermal += mi * CellP[i].InternalEnergy;
+                mass += mi;
+            }
         }
     }
     double loc_stats[5] = {mass, dudt_drive, dudt_diss, ekin, ethermal};

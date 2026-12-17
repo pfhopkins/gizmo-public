@@ -206,9 +206,10 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
 #endif
+    const int grav_host_active = grav_host_tree_is_active();
     std::vector<std::vector<int>> thr_sync;
     int sync_oom = 0;
-    if(hv) {
+    if(hv || grav_host_active) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
 #ifdef _OPENMP
@@ -219,7 +220,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
         if(threaded) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = ((hv || grav_host_active) && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -262,8 +263,9 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
                 __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
                 if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
                     const int off = no - hbase;
-                    if(hnodes && off >= 0 && off < hnum &&
-                       ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)) {
+                    const bool need_mb = (hnodes && off >= 0 && off < hnum &&
+                        ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u));
+                    if(grav_host_active || need_mb) {
                         try { loc_sync->push_back(no); }
                         catch(const std::bad_alloc &) { __atomic_store_n(&sync_oom, 1, __ATOMIC_RELAXED); }
                     }
@@ -284,7 +286,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         }
     }
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
-    if(hv) {
+    if(hv || grav_host_active) {
         if(sync_oom) {
             mode_b_host_tree_invalidate(false);
         } else {

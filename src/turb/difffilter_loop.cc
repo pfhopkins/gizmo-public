@@ -21,8 +21,11 @@
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"            /* MUST precede difffilter_loop.h (no include guards) */
+#include "../hydro/gradient_functions.h"
 #include "../mesh/neighbor_loop_runner.h"
 #include "../hydro/hydro_corridor.h"   /* mode + external_csr accessors */
 #include "difffilter_loop.h"
@@ -81,6 +84,35 @@ void DiffFilterSpec::apply_active_writeback(const neighbor_loop_args& args,
         C.FilterWidth_bar = (MyFloat)accum.filter_width_bar;
     if (accum.max_dist_for_grad > C.MaxDistance_for_grad)
         C.MaxDistance_for_grad = (MyFloat)accum.max_dist_for_grad;
+}
+
+bool DiffFilterSpec::device_writeback_enabled(const neighbor_loop_args& /*args*/, int num_active)
+{
+    return (!gizmo_gpu_default_space_is_host()
+            && num_active > 0
+            && gizmo_particle_storage_is_device_resident()
+            && gizmo_particle_storage_device_reads_in_place());
+}
+
+void DiffFilterSpec::apply_active_writeback_device(const neighbor_loop_args& /*args*/,
+                                                   const int *d_active_chunk,
+                                                   int /*chunk_offset*/,
+                                                   int chunk_count,
+                                                   const AccumData *d_accums,
+                                                   struct particle_data * /*P_canon*/,
+                                                   struct gas_cell_data *CellP_canon)
+{
+    if(chunk_count <= 0) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    Kokkos::parallel_for("difffilter_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+        const int i = d_active_chunk[kk];
+        const AccumData &accum = d_accums[kk];
+        struct gas_cell_data &C = CellP_canon[i];
+        C.Norm_hat += accum.norm_hat;
+        for(int k = 0; k < 3; k++) {C.Velocity_bar[k] += accum.velocity_bar_delta[k];}
+        if(accum.filter_width_bar  > (double)C.FilterWidth_bar)      {C.FilterWidth_bar      = (MyFloat)accum.filter_width_bar;}
+        if(accum.max_dist_for_grad > (double)C.MaxDistance_for_grad) {C.MaxDistance_for_grad = (MyFloat)accum.max_dist_for_grad;}
+    });
 }
 
 
@@ -153,6 +185,58 @@ void DynDiffSpec::apply_active_writeback(const neighbor_loop_args& args,
             }
         }
     }
+}
+
+bool DynDiffSpec::device_writeback_enabled(const neighbor_loop_args& args, int num_active)
+{
+    const Aux *aux = static_cast<const Aux *>(args.aux);
+    return (!gizmo_gpu_default_space_is_host()
+            && num_active > 0
+            && aux != nullptr
+            && aux->dddp != nullptr
+            && aux->dddp_on_shared != 0
+            && gizmo_particle_storage_is_device_resident());
+}
+
+void DynDiffSpec::apply_active_writeback_device(const neighbor_loop_args& args,
+                                                const int *d_active_chunk,
+                                                int /*chunk_offset*/,
+                                                int chunk_count,
+                                                const AccumData *d_accums,
+                                                struct particle_data * /*P_canon*/,
+                                                struct gas_cell_data * /*CellP_canon*/)
+{
+    const Aux *aux = static_cast<const Aux *>(args.aux);
+    if(!aux || !aux->dddp || chunk_count <= 0) {return;}
+    struct temporary_data_dyndiff *dddp_d = aux->dddp;
+    const int dyn_iter = aux->dynamic_iteration;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    Kokkos::parallel_for("dyndiff_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+        const int i = d_active_chunk[kk];
+        const AccumData &accum = d_accums[kk];
+        struct temporary_data_dyndiff &d = dddp_d[i];
+        for(int k = 0; k < 3; k++) {
+            for(int v = 0; v < 3; v++) {
+                d.dynamic_fac[k][v] += (MyDouble)accum.dynamic_fac[k][v];
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+                d.dynamic_fac_const[k][v] += (MyDouble)accum.dynamic_fac_const[k][v];
+#endif
+            }
+        }
+        if(dyn_iter == 0) {
+            if(accum.filter_width_hat > (double)d.FilterWidth_hat) {d.FilterWidth_hat = (MyFloat)accum.filter_width_hat;}
+            d.Dynamic_numerator_hat   += (MyDouble)accum.dynamic_numerator_hat;
+            d.Dynamic_denominator_hat += (MyDouble)accum.dynamic_denominator_hat;
+            for(int k = 0; k < 3; k++) {
+                if(accum.maxima_velocity_hat[k] > d.Maxima.Velocity_hat[k]) {d.Maxima.Velocity_hat[k] = accum.maxima_velocity_hat[k];}
+                if(accum.minima_velocity_hat[k] < d.Minima.Velocity_hat[k]) {d.Minima.Velocity_hat[k] = accum.minima_velocity_hat[k];}
+                for(int v = 0; v < 3; v++) {
+                    d.ProductVelocity_hat[k][v] += (MyDouble)accum.product_velocity_hat[k][v];
+                    d.GradVelocity_hat[k][v]    += (MyDouble)accum.grad_velocity_hat[k][v];
+                }
+            }
+        }
+    });
 }
 
 
@@ -260,8 +344,386 @@ void difffilter_vel_calc_gpu_toplevel(void)
  * fac < 1 the corridor is over-inclusive, which is harmless because the pair
  * kernel applies its own distance test -- r2 >= h_i^2 && r2 >= h_j^2 with both
  * radii scaled by turb_dyn_diff_fac -- and discards the extra neighbors. */
+/* ============================================================================
+ * GPU / OpenMP preloop, passer allocator, init, and post-loop Smagorinsky solve
+ * for TURB_DIFF_DYNAMIC (zero new source files; lives here in GPU_OBJS TU).
+ * ========================================================================== */
+
+static KOKKOS_INLINE_FUNCTION void dynamicdiff_init_one(
+    int i, const struct particle_data *kp, const struct gas_cell_data *kc,
+    struct temporary_data_dyndiff *dddp, double smoothInv)
+{
+    if(kp[i].Type != 0) {return;}
+    struct temporary_data_dyndiff &d = dddp[i];
+    d = temporary_data_dyndiff{};
+    const double fw2 = (double)kc[i].FilterWidth_bar * (double)kc[i].FilterWidth_bar;
+    const double prefactor = (double)kc[i].TD_DynDiffCoeff * fw2 * (double)kc[i].MagShear_bar * smoothInv;
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+    const double prefactor_error = fw2 * (double)kc[i].MagShear_bar * smoothInv;
+#endif
+    d.Dynamic_numerator_hat   = (double)kc[i].Dynamic_numerator   * smoothInv;
+    d.Dynamic_denominator_hat = (double)kc[i].Dynamic_denominator * smoothInv;
+    for(int j = 0; j < 3; j++) {
+        for(int k = 0; k < 3; k++) {
+            d.dynamic_fac[j][k] = prefactor * (double)kc[i].VelShear_bar[j][k];
+            d.ProductVelocity_hat[j][k] = (double)kc[i].Velocity_bar[j] * (double)kc[i].Velocity_bar[k] * smoothInv;
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+            d.dynamic_fac_const[j][k] = prefactor_error * (double)kc[i].VelShear_bar[j][k];
+#endif
+        }
+    }
+}
+
+static KOKKOS_INLINE_FUNCTION void dynamicdiff_postloop_one(
+    int i, int dynamic_iteration,
+    const struct particle_data *kp, struct gas_cell_data *kc,
+    struct temporary_data_dyndiff *dddp, double smoothInv)
+{
+    if(kp[i].Type != 0) {return;}
+#ifdef GALSF_SUBGRID_WINDS
+    if(kc[i].DelayTime > 0) {return;}
+#endif
+    struct gas_cell_data &C = kc[i];
+    struct temporary_data_dyndiff &D = dddp[i];
+
+    double VelShear_hat[3][3];
+    double leonardTensor[3][3];
+    double dynamic_denominator = 0.0;
+    double trace = 0.0, trace_dynamic_fac = 0.0;
+    C.Dynamic_numerator = 0;
+    C.Dynamic_denominator = 0;
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+    C.TD_DynDiffCoeff_error = 0;
+    C.TD_DynDiffCoeff_error_default = 0;
+    double trace_dynamic_fac_const = 0.0;
+#endif
+
+    if(dynamic_iteration == 0) {
+        double stol = 0.0;
+        double h_lim = DMAX((double)kp[i].KernelRadius, (double)C.MaxDistance_for_grad);
+        double a_limiter = 0.25;
+        if(C.ConditionNumber > 100) {
+            a_limiter = 2.0 * DMIN(0.5, 0.25 + 0.25 * ((double)C.ConditionNumber - 100.0) / 100.0);
+        }
+#if (SLOPE_LIMITER_TOLERANCE > 1)
+        h_lim = (double)kp[i].KernelRadius;
+        a_limiter *= 0.5;
+        stol = 0.125;
+#endif
+        for(int k = 0; k < 3; k++) {
+            Vec3<MyDouble> gv{D.GradVelocity_hat[k][0], D.GradVelocity_hat[k][1], D.GradVelocity_hat[k][2]};
+            construct_gradient_impl(gv, (double)C.ConditionNumber, (double)C.Density, (double)kp[i].DrkernNgbFactor, C.NV_T);
+            local_slopelimiter_impl(gv, D.Maxima.Velocity_hat[k], D.Minima.Velocity_hat[k], a_limiter, h_lim, stol, 0, 0, 0);
+            D.GradVelocity_hat[k][0] = gv[0];
+            D.GradVelocity_hat[k][1] = gv[1];
+            D.GradVelocity_hat[k][2] = gv[2];
+        }
+    }
+
+    {
+        const double shearfac_max = 0.5 * sqrt(C.Velocity_hat.norm_sq()) / (double)C.h_turb;
+        for(int k = 0; k < 3; k++) {
+            for(int v = 0; v < 3; v++) {
+                double s_kv = 0.5 * ((double)D.GradVelocity_hat[k][v] + (double)D.GradVelocity_hat[v][k]);
+                if(s_kv < 0.0) {s_kv = DMAX(s_kv, -shearfac_max);}
+                else           {s_kv = DMIN(s_kv,  shearfac_max);}
+                VelShear_hat[k][v] = s_kv;
+                if(k == v) {trace += s_kv;}
+            }
+        }
+        if(trace != 0.0 && NUMDIMS > 1) {
+            for(int k = 0; k < NUMDIMS; k++) {VelShear_hat[k][k] -= (1.0 / NUMDIMS) * trace;}
+        }
+    }
+
+    trace = 0.0;
+    for(int k = 0; k < 3; k++) {
+        for(int v = 0; v < 3; v++) {
+            dynamic_denominator += VelShear_hat[k][v] * VelShear_hat[k][v];
+            leonardTensor[k][v] = All.TurbDynamicDiffSmoothing * (double)D.ProductVelocity_hat[k][v]
+                                - (double)C.Velocity_hat[k] * (double)C.Velocity_hat[v];
+            if(k == v) {
+                trace += leonardTensor[k][k];
+                trace_dynamic_fac += (double)D.dynamic_fac[k][k];
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+                trace_dynamic_fac_const += (double)D.dynamic_fac_const[k][k];
+#endif
+            }
+        }
+    }
+    const double shear_factor = sqrt(2.0 * dynamic_denominator);
+
+    if(trace != 0.0 && NUMDIMS > 1) {
+        for(int u = 0; u < NUMDIMS; u++) {
+            if(trace != 0.0)             {leonardTensor[u][u]       -= (1.0 / NUMDIMS) * trace;}
+            if(trace_dynamic_fac != 0.0) {D.dynamic_fac[u][u]       -= (1.0 / NUMDIMS) * trace_dynamic_fac;}
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+            if(trace_dynamic_fac_const != 0.0) {D.dynamic_fac_const[u][u] -= (1.0 / NUMDIMS) * trace_dynamic_fac_const;}
+#endif
+        }
+    }
+
+    double dyn_num = 0.0;
+    for(int k = 0; k < 3; k++) {
+        for(int v = 0; v < 3; v++) {
+            dyn_num += (leonardTensor[k][v] - 2.0 * All.TurbDynamicDiffSmoothing * (double)D.dynamic_fac[k][v]) * VelShear_hat[k][v];
+        }
+    }
+    C.Dynamic_numerator = dyn_num;
+    C.Dynamic_denominator = (double)D.FilterWidth_hat * (double)D.FilterWidth_hat * shear_factor * dynamic_denominator;
+
+    double td_dyn = 0.0;
+    if(D.Dynamic_denominator_hat != 0) {
+        td_dyn = -0.5 * (double)D.Dynamic_numerator_hat / (double)D.Dynamic_denominator_hat;
+    }
+    td_dyn = DMIN(DMAX(0.0, td_dyn), All.TurbDynamicDiffMax);
+    C.TD_DynDiffCoeff = td_dyn;
+
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+    {
+        double error[3][3], defaultError[3][3];
+        double trace_error = 0.0, trace_defaultError = 0.0, leonardTensorMag = 0.0;
+        const double fw_hat2 = (double)D.FilterWidth_hat * (double)D.FilterWidth_hat;
+        for(int k = 0; k < 3; k++) {
+            for(int v = 0; v < 3; v++) {
+                error[k][v] = leonardTensor[k][v] - (-2.0 * (double)C.TD_DynDiffCoeff * fw_hat2 * shear_factor * VelShear_hat[k][v]
+                              + 2.0 * All.TurbDynamicDiffSmoothing * (double)D.dynamic_fac[k][v]);
+                defaultError[k][v] = leonardTensor[k][v] - (-2.0 * 0.05 * fw_hat2 * shear_factor * VelShear_hat[k][v]
+                                     + 2.0 * All.TurbDynamicDiffSmoothing * 0.05 * (double)D.dynamic_fac_const[k][v]);
+                leonardTensorMag += leonardTensor[k][v] * leonardTensor[k][v];
+                if(k == v) {
+                    trace_error += error[k][k];
+                    trace_defaultError += defaultError[k][k];
+                }
+            }
+        }
+        if(NUMDIMS > 1) {
+            for(int u = 0; u < 3; u++) {
+                error[u][u]        -= (1.0 / NUMDIMS) * trace_error;
+                defaultError[u][u] -= (1.0 / NUMDIMS) * trace_defaultError;
+            }
+        }
+        double err_sum = 0.0, def_err_sum = 0.0;
+        for(int k = 0; k < 3; k++) {
+            for(int v = 0; v < 3; v++) {
+                if(k != v) {
+                    err_sum     += error[k][v] * error[k][v];
+                    def_err_sum += defaultError[k][v] * defaultError[k][v];
+                }
+            }
+        }
+        C.TD_DynDiffCoeff_error         = sqrt(err_sum / leonardTensorMag);
+        C.TD_DynDiffCoeff_error_default = sqrt(def_err_sum / leonardTensorMag);
+    }
+#endif
+
+    C.TD_DiffCoeff = All.TurbDiffusion_Coefficient * (double)C.TD_DynDiffCoeff
+                   * ((double)C.h_turb * (double)C.h_turb * All.cf_atime * All.cf_atime)
+                   * ((double)C.MagShear * All.cf_a2inv);
+#ifdef TURB_DIFF_ENERGY
+    C.Kappa_Conduction = All.ConductionCoeff * (double)C.TD_DiffCoeff * (double)C.Density * All.cf_a3inv;
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    C.Eta_ShearViscosity = All.ShearViscosityCoeff * (double)C.TD_DiffCoeff * (double)C.Density * All.cf_a3inv;
+    C.Zeta_BulkViscosity = All.BulkViscosityCoeff  * (double)C.TD_DiffCoeff * (double)C.Density * All.cf_a3inv;
+#endif
+
+    const double prefactor = (double)C.TD_DynDiffCoeff * (double)C.FilterWidth_bar * (double)C.FilterWidth_bar * (double)C.MagShear_bar * smoothInv;
+    for(int k = 0; k < 3; k++) {
+        for(int v = 0; v < 3; v++) {
+            D.dynamic_fac[k][v] = prefactor * (double)C.VelShear_bar[k][v];
+        }
+    }
+}
+
+void difffilter_vel_preloop_gpu_or_omp(void)
+{
+    const int n_act = (int) ActiveParticleList.size();
+    if(n_act <= 0) {return;}
+    const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;
+    if(!gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_act))
+    {
+        int *d_act = (int *) gizmo_gpu_alloc_device((size_t) n_act * sizeof(int), "difffilter_preloop_act");
+        if(d_act) {
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                gizmo_gpu_copy_to_device(d_act, ActiveParticleList.data(), (size_t) n_act * sizeof(int));
+                const struct particle_data *kp = P;
+                struct gas_cell_data *kc = CellP;
+                const int *kact = d_act;
+                gizmo_gpu_kernel_launch("difffilter_preloop", n_act, KOKKOS_LAMBDA(const int kk) {
+                    const int i = kact[kk];
+                    if(kp[i].Type == 0) {
+                        kc[i].Norm_hat = 0;
+                        kc[i].h_turb = kp[i].Get_Particle_Size();
+                        kc[i].FilterWidth_bar = 0;
+                        kc[i].MaxDistance_for_grad = 0;
+                        kc[i].Velocity_bar = kc[i].VelPred * smoothInv;
+                    }
+                });
+                gizmo_gpu_free_device(d_act);
+                gpu_particles_arena_invalidate();
+                return;
+            } catch(...) {
+                try {
+                    Kokkos::fence();
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7715, "difffilter_preloop: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7715, "difffilter_preloop: device launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_gpu_free_device_unfenced(d_act);
+                return;
+            }
+        }
+    }
+    const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+    for(int kk = 0; kk < n_act; kk++) {
+        const int i = act[kk];
+        if(P[i].Type == 0) {
+            CellP[i].Norm_hat = 0;
+            CellP[i].h_turb = P[i].Get_Particle_Size();
+            CellP[i].FilterWidth_bar = 0;
+            CellP[i].MaxDistance_for_grad = 0;
+            CellP[i].Velocity_bar = CellP[i].VelPred / All.TurbDynamicDiffSmoothing;
+        }
+    }
+}
+
+struct temporary_data_dyndiff *dynamicdiff_alloc_passer(int n_gas, int *on_shared_out)
+{
+    const size_t cnt = (n_gas > 0) ? (size_t) n_gas : 1ULL;
+    const size_t bytes = cnt * sizeof(struct temporary_data_dyndiff);
+    if(on_shared_out) {*on_shared_out = 0;}
+    if(!gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_device_has_room(bytes, 0.5))
+    {
+        struct temporary_data_dyndiff *p = (struct temporary_data_dyndiff *) gizmo_gpu_alloc_shared(bytes, "DynamicDiffDataPasser");
+        if(p) {
+            gizmo_gpu_place_shared_device(p, bytes, "DynamicDiffDataPasser");
+            if(on_shared_out) {*on_shared_out = 1;}
+            return p;
+        }
+    }
+    return (struct temporary_data_dyndiff *) mymalloc("DynamicDiffDataPasser", bytes);
+}
+
+void dynamicdiff_free_passer(struct temporary_data_dyndiff *ptr, int on_shared)
+{
+    if(!ptr) {return;}
+    if(on_shared) {
+        gizmo_gpu_free_shared(ptr);
+    } else {
+        myfree(ptr);
+    }
+}
+
+void dynamicdiff_init_passer_gpu_or_omp(struct temporary_data_dyndiff *dddp, int dddp_on_shared)
+{
+    const int n_act = (int) ActiveParticleList.size();
+    if(n_act <= 0 || !dddp) {return;}
+    const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;
+    if(dddp_on_shared &&
+       !gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_act))
+    {
+        int *d_act = (int *) gizmo_gpu_alloc_device((size_t) n_act * sizeof(int), "dyndiff_init_act");
+        if(d_act) {
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                gizmo_gpu_copy_to_device(d_act, ActiveParticleList.data(), (size_t) n_act * sizeof(int));
+                const struct particle_data *kp = P;
+                const struct gas_cell_data *kc = CellP;
+                const int *kact = d_act;
+                gizmo_gpu_kernel_launch("dyndiff_init_passer", n_act, KOKKOS_LAMBDA(const int kk) {
+                    dynamicdiff_init_one(kact[kk], kp, kc, dddp, smoothInv);
+                });
+                gizmo_gpu_free_device(d_act);
+                return;
+            } catch(...) {
+                try {
+                    Kokkos::fence();
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7715, "dyndiff_init_passer: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7715, "dyndiff_init_passer: device launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_gpu_free_device_unfenced(d_act);
+                return;
+            }
+        }
+    }
+    const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+    for(int kk = 0; kk < n_act; kk++) {
+        dynamicdiff_init_one(act[kk], P, CellP, dddp, smoothInv);
+    }
+}
+
+void dynamicdiff_postloop_solve_gpu_or_omp(int dynamic_iteration,
+                                           struct temporary_data_dyndiff *dddp,
+                                           int dddp_on_shared)
+{
+    const int n_act = (int) ActiveParticleList.size();
+    if(n_act <= 0 || !dddp || gizmo_controlled_stop_local_reason() != NULL) {return;}
+    const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;
+    if(dddp_on_shared &&
+       !gizmo_gpu_default_space_is_host() &&
+       gizmo_particle_storage_is_device_resident() &&
+       gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_act))
+    {
+        int *d_act = (int *) gizmo_gpu_alloc_device((size_t) n_act * sizeof(int), "dyndiff_post_act");
+        if(d_act) {
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                gizmo_gpu_copy_to_device(d_act, ActiveParticleList.data(), (size_t) n_act * sizeof(int));
+                const struct particle_data *kp = P;
+                struct gas_cell_data *kc = CellP;
+                const int *kact = d_act;
+                const int iter = dynamic_iteration;
+                gizmo_gpu_kernel_launch("dyndiff_postloop_solve", n_act, KOKKOS_LAMBDA(const int kk) {
+                    dynamicdiff_postloop_one(kact[kk], iter, kp, kc, dddp, smoothInv);
+                });
+                gizmo_gpu_free_device(d_act);
+                gpu_particles_arena_invalidate();
+                return;
+            } catch(...) {
+                try {
+                    Kokkos::fence();
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7715, "dyndiff_postloop_solve: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7715, "dyndiff_postloop_solve: device launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_gpu_free_device_unfenced(d_act);
+                return;
+            }
+        }
+    }
+    const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+    for(int kk = 0; kk < n_act; kk++) {
+        dynamicdiff_postloop_one(act[kk], dynamic_iteration, P, CellP, dddp, smoothInv);
+    }
+}
+
 void dynamicdiff_gpu_toplevel(int dynamic_iteration,
-                              struct temporary_data_dyndiff *dddp)
+                              struct temporary_data_dyndiff *dddp,
+                              int dddp_on_shared)
 {
     if (dynamic_iteration == 0 && gizmo_hydro_corridor_external_csr() != nullptr) {
         gizmo_hydro_corridor_refresh_ghost_values("pre_dyndiff");
@@ -275,6 +737,7 @@ void dynamicdiff_gpu_toplevel(int dynamic_iteration,
     DynDiffSpec::Aux aux;
     aux.dddp              = dddp;
     aux.dynamic_iteration = dynamic_iteration;
+    aux.dddp_on_shared    = dddp_on_shared;
 
     neighbor_loop_args args = nlr_default_args();
     args.aux = &aux;

@@ -1384,7 +1384,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
  * MHD coefficients, RT kappa/flux-limiter, UV self-shielding, MaxSignalVel,
  * wakeup). Builds with exotic post-gradient writers fall back to the full
  * particle+cell refresh. */
-#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
+#if !defined(MHD_MODIFIED_GRADIENT) \
     && !defined(HYDRO_SPH) \
     && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
     && !defined(KERNEL_CRK_FACES) \

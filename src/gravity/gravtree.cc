@@ -605,8 +605,21 @@ gravity_walk_attempt:
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
             if(NextParticle < GravPrimaryLoopLen) {
-                /* Both host walks can read the coherent shadow before any leaf is drifted. */
+                /* Both host walks can read the coherent shadow and compact host-DRAM gravity mirror before any leaf is drifted. */
                 host_walk_shadow_ensure_built();
+                int ght_cands = host_candidates;
+                if(Ewald_iter != 0) {
+                    ght_cands = 0;
+                    for(int q = NextParticle; q < GravPrimaryLoopLen; q++) {
+                        const int active_pos = GravPrimaryCandPos ? GravPrimaryCandPos[q] : q;
+                        const int pi = ActiveParticleList[active_pos];
+                        if(!ProcessedFlag[pi] && gravity_treewalk_candidate_prewalk(pi, active_pos)) {
+                            ght_cands++;
+                            if(ght_cands >= 32) {break;}
+                        }
+                    }
+                }
+                grav_host_tree_ensure_built(ght_cands);
                 /* In a GR build where drift can change Mass, the exception's Mass test
                  * must be serialized with those writes. GR currently disables self-gravity. */
 #if defined(_OPENMP) && !(defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS) && \

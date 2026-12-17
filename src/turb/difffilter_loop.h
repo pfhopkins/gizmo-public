@@ -91,6 +91,7 @@ struct DiffFilterSpec {
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
+    static constexpr bool          writeback_writes_only_own_particle = true;
 
     using CallScalars    = DiffFilterCallScalars;
     using ActiveData     = DiffFilterActiveState;
@@ -114,6 +115,14 @@ struct DiffFilterSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
+    static bool        device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void        apply_active_writeback_device(const neighbor_loop_args& args,
+                                                     const int *d_active_chunk,
+                                                     int chunk_offset,
+                                                     int chunk_count,
+                                                     const AccumData *d_accums,
+                                                     struct particle_data *P_canon,
+                                                     struct gas_cell_data *CellP_canon);
     KOKKOS_INLINE_FUNCTION
     static void merge_accum(AccumData& local, const AccumData& peer)
     {
@@ -320,6 +329,7 @@ struct DynDiffSpec {
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
+    static constexpr bool          writeback_writes_only_own_particle = true;
 
     using CallScalars    = DynDiffCallScalars;
     using ActiveData     = DynDiffActiveState;
@@ -335,6 +345,7 @@ struct DynDiffSpec {
     struct Aux {
         struct temporary_data_dyndiff *dddp;
         int                            dynamic_iteration;
+        int                            dddp_on_shared;
     };
 
     static_assert(uses_ghost_writeback == false,
@@ -346,6 +357,14 @@ struct DynDiffSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
+    static bool        device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void        apply_active_writeback_device(const neighbor_loop_args& args,
+                                                     const int *d_active_chunk,
+                                                     int chunk_offset,
+                                                     int chunk_count,
+                                                     const AccumData *d_accums,
+                                                     struct particle_data *P_canon,
+                                                     struct gas_cell_data *CellP_canon);
     KOKKOS_INLINE_FUNCTION
     static void merge_accum(AccumData& local, const AccumData& peer)
     {
