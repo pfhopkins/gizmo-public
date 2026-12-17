@@ -17,8 +17,10 @@ import numpy as np
 import h5py
 from glob import glob
 from matplotlib import pyplot as plt
+from matplotlib.ticker import MaxNLocator
 from scipy.stats import binned_statistic
 from scipy.optimize import curve_fit
+from scipy.integrate import solve_ivp
 from pathlib import Path
 from gizmo.test import (
     build_and_run_test,
@@ -65,6 +67,12 @@ HII_REGION_REFERENCE = {
     "HII_region_simple": (6.49, 720.0, 1.74e4),
 }
 HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order
+
+# Shell radius at TimeMax over the analytic I-front radius (Hosokawa & Inutsuka 2006 with the ambient pressure), which
+# uses only the run's inputs. At 64^3 and 30 km/s the shell lags by 8%, nearly all from the reduced speed of light: the
+# ratio is 0.97-0.99 at 32-256^3 with 90-300 km/s.
+SHELL_ANALYTIC_REFERENCE = {"HII_region_simple": 0.924}
+SHELL_ANALYTIC_WINDOW = 0.05
 
 # Radial bins for profile statistics
 R_BINS = np.logspace(-0.5, 0.9, 20)  # ~0.3 to ~8 pc
@@ -437,6 +445,178 @@ def make_ifront_evolution_plot(all_evo, test_dir):
     plt.legend()
     plt.savefig(str(Path(test_dir) / "ifront_evolution.png"), bbox_inches="tight")
     plt.close()
+
+
+# --------------------------------------------------------------------------------------
+# I-front radius against the analytic D-type expansion, in physical units
+# (the HII-region test of Grudic et al. 2021, fig. 19)
+# --------------------------------------------------------------------------------------
+UNIT_L_CM, UNIT_V_CMS, UNIT_M_G = 3.09e18, 1.0e5, 1.989e33  # HII_region*.params
+MYR_S, PROTONMASS, BOLTZMANN, X_H = 3.15576e13, 1.6726e-24, 1.38066e-16, 0.76
+T_CODE_MYR = UNIT_L_CM / UNIT_V_CMS / MYR_S
+
+
+def alpha_B(T):
+    """Case-B H recombination coefficient (Hui & Gnedin 1997), as RT_PHOTOION_RECOMB_CASEB uses."""
+    lam = 315614.0 / T
+    return 2.753e-14 * lam**1.5 / (1 + (lam / 2.740) ** 0.407) ** 2.242
+
+
+def _planck_cumulative(x):
+    """blackbody_lum_frac's fit to the Planck integral from 0 to x = E / k T (radiation/rt_utilities.cc)."""
+    if x < 3.40309:
+        return 131.4045728599595 * x**3 / (2560. + x * (960. + x * (232. + 39. * x)))
+    return 1 - 0.15398973382026504 * (6. + x * (6. + x * (3. + x))) * np.exp(-min(x, 40.))
+
+
+def ionizing_photon_rate(snap, e_lo=13.6, e_hi=500., t_band=4.0e4):
+    """Q [1/s] as the code injects it: the star's blackbody luminosity in the 13.6-500 eV band (T_eff from
+    StarLuminosity_Solar and ProtoStellarRadius_inSolar) over the band's photon energy, the number-weighted mean of a
+    4e4 K blackbody over the band (rt_get_sigma, radiation/rt_chem.cc)."""
+    ev, l_sun, k_ev = 1.60217733e-12, 3.826e33, 8.617e-5
+    with h5py.File(snap, "r") as F:
+        l_sol, r_sol = float(F["PartType5/StarLuminosity_Solar"][0]), float(F["PartType5/ProtoStellarRadius_inSolar"][0])
+    t_eff = 5780. * (l_sol / r_sol**2) ** 0.25
+    frac = max(_planck_cumulative(e_hi / (k_ev * t_eff)) - _planck_cumulative(e_lo / (k_ev * t_eff)), 0.)
+    e = e_lo + np.arange(10000) * (e_hi - e_lo) / 9999.
+    i_nu = e**3 / np.expm1(e * ev / (BOLTZMANN * t_band))
+    return frac * l_sol * l_sun / (np.sum(i_nu) / np.sum(i_nu / e) * ev)
+
+
+def analytic_ifront(t, Q, n_H, T_i, mu_i, c_o2):
+    """I-front radius [pc] at times t [code units] of an HII region around a source of Q ionizing photons/s in uniform
+    gas of n_H [cm^-3], ionized gas at T_i with mean molecular weight mu_i, and ambient P/rho = c_o2 [(km/s)^2].
+    Returns R_St and the Hosokawa & Inutsuka (2006) radius without and with the ambient pressure (Bisbas et al. 2015,
+    eqs. 13 and 12), both from R_St at t = 0. Both sound speeds are isothermal (P/rho), as in those solutions."""
+    R_st = (3 * Q / (4 * np.pi * alpha_B(T_i) * n_H**2)) ** (1 / 3) / UNIT_L_CM
+    c_i2 = BOLTZMANN * T_i / (mu_i * PROTONMASS) / UNIT_V_CMS**2
+    r_cold = R_st * (1 + 7 / 4 * np.sqrt(4 / 3) * np.sqrt(c_i2) * t / R_st) ** (4 / 7)
+    rhs = lambda _, r: np.sqrt(c_i2 * max(4 / 3 * (R_st / r[0]) ** 1.5 - c_o2 / (2 * c_i2), 0.))
+    r_warm = solve_ivp(rhs, (0., max(t.max(), 1e-10)), [R_st], t_eval=t, rtol=1e-8, atol=1e-10).y[0]
+    return R_st, r_cold, r_warm
+
+
+# Grudic et al. 2021 fig. 19 colours (Dark2) by reduced speed of light in km/s
+C_RED_COLORS = {5: "#d95f02", 30: "#7570b3", 90: "#1b9e77", 300: "#e7298a"}
+
+
+def config_c_red(config_file):
+    """Reduced speed of light [km/s] set by RT_SPEEDOFLIGHT_REDUCTION in a Config.sh."""
+    for line in open(config_file):
+        if line.strip().startswith("RT_SPEEDOFLIGHT_REDUCTION="):
+            return float(line.split("=")[1].split()[0]) * 2.99792458e5
+    return 2.99792458e5
+
+
+def ifront_history(output_dir):
+    """Per snapshot of a run (t > 0): the time, the I-front radius (x_HII = 0.5), the shell radius (the radius of the
+    outflowing neutral gas, T < 5000 K and v_r > 0.3 km/s, weighted by its radial momentum) and the velocity anisotropy
+    sigma_v,max / sigma_v,min - 1 (principal axes of the gas's mass-weighted velocity second moment; 0 for a spherical
+    flow). Also the analytic solution's inputs, none
+    measured from the front: Q from the star; n_H from the mean density with HYDROGEN_MASSFRAC, as the chemistry
+    takes it; the ionized gas's mean molecular weight (H ionized, He neutral) from the cells' He and metal mass
+    fractions, as the EOS takes it; and the ambient's isothermal P/rho at t = 0 (not the SoundSpeed field, which is
+    adiabatic)."""
+    snaps = sorted(glob(f"{output_dir}/snapshot_*.hdf5"))
+    with h5py.File(snaps[0], "r") as F:
+        g = F["PartType0"]
+        L = float(F["Header"].attrs["BoxSize"])
+        n_H = X_H * g["Masses"][:].astype(np.float64).sum() / L**3 * UNIT_M_G / UNIT_L_CM**3 / PROTONMASS
+        c_o2 = float(np.median(g["Pressure"][:].astype(np.float64) / g["Density"][:].astype(np.float64)))
+        z, y = np.mean(g["Metallicity"][:, :2].astype(np.float64), axis=0)
+        n_gas = g["Masses"].shape[0]
+    h = dict(Q=ionizing_photon_rate(snaps[-1]), n_H=n_H, mu_i=1 / (2 * (1 - y - z) + y / 4), c_o2=c_o2,
+             n_side=round(n_gas ** (1 / 3)),
+             t=[], r50=[], r_shell=[], aniso=[])
+    for s in snaps:
+        with h5py.File(s, "r") as F:
+            t = float(F["Header"].attrs["Time"])
+            if t <= 0 or (h["t"] and t <= h["t"][-1] * (1 + 1e-6)):
+                continue
+            g = F["PartType0"]
+            m, v = g["Masses"][:].astype(np.float64), g["Velocities"][:].astype(np.float64)
+            pos = g["Coordinates"][:].astype(np.float64) - F["PartType5/Coordinates"][0]
+            T = g["Temperature"][:].astype(np.float64)
+        r = np.linalg.norm(pos, axis=1)
+        v_r = np.einsum("ij,ij->i", v, pos) / np.maximum(r, 1e-10)
+        shell = (T < 5000.) & (v_r > 0.3)
+        ev = np.linalg.eigvalsh(np.einsum("i,ij,ik->jk", m, v, v) / m.sum())
+        h["t"].append(t)
+        h["r50"].append(compute_ifront_radius(s)[1])
+        h["r_shell"].append(np.sum((m * v_r * r)[shell]) / np.sum((m * v_r)[shell]) if shell.any() else np.nan)
+        h["aniso"].append(np.sqrt(ev[-1] / ev[0]) - 1 if ev[0] > 0 else np.nan)
+    for k in ("t", "r50", "r_shell", "aniso"):
+        h[k] = np.array(h[k])
+    return h
+
+
+def analytic_radius_at(h, T_i):
+    """The analytic I-front radius [pc] (Hosokawa & Inutsuka 2006 with the ambient pressure) from a run's inputs (an
+    ifront_history), at the run's snapshot times, and R_St."""
+    R_st, _, r_an = analytic_ifront(h["t"], h["Q"], h["n_H"], T_i, h["mu_i"], h["c_o2"])
+    return r_an, R_st
+
+
+def make_ifront_analytic_plot(runs, fname, T_i):
+    """Grudic et al. 2021 fig. 19 in physical units. runs: [(label, ifront_history, colour)]. Top: the shell radius
+    (solid) and the I-front radius (x_HII = 0.5, dotted) against the analytic I-front radius (Hosokawa & Inutsuka 2006
+    with the ambient pressure; Bisbas et al. 2015 eq. 12) from the first run's inputs and T_i. The analytic solution
+    describes the dense shell; the x_HII = 0.5 radius sits inside it by about the front's width. Bottom: velocity
+    anisotropy."""
+    h0 = runs[0][1]
+    t_hi = np.ceil(max(h["t"].max() for _, h, _ in runs) * T_CODE_MYR * 10 - 1e-6) / 10 / T_CODE_MYR  # next 0.1 Myr
+    tt = np.linspace(0., t_hi, 300)
+    R_st, _, r_an = analytic_ifront(tt, h0["Q"], h0["n_H"], T_i, h0["mu_i"], h0["c_o2"])
+    print(f"analytic I-front: Q {h0['Q']:.3e}/s, n_H {h0['n_H']:.1f} cm^-3, T_i {T_i:.0f} K, mu_i {h0['mu_i']:.3f}, "
+          f"c_o {h0['c_o2']**0.5:.2f} km/s, R_St {R_st:.3f} pc")
+    for label, h, _ in runs:
+        for k in ("r_shell", "r50"):
+            print(f"  {label}: {k} / analytic " + ", ".join(
+                f"{ri / np.interp(ti, tt, r_an):.3f} ({ti * T_CODE_MYR:.2f} Myr)" for ti, ri in zip(h["t"], h[k])))
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(4.2, 4.2), sharex=True, gridspec_kw=dict(hspace=0))
+    ax.plot(tt * T_CODE_MYR, r_an, "k--", label="Analytic solution", zorder=10)
+    for label, h, color in runs:
+        ax.plot(h["t"] * T_CODE_MYR, h["r_shell"], color=color, label=f"{label}, shell")
+        ax.plot(h["t"] * T_CODE_MYR, h["r50"], color=color, ls=":", label=f"{label}, I-front")
+        ax2.plot(h["t"] * T_CODE_MYR, h["aniso"], color=color)
+    ax.set_xlim(0, tt[-1] * T_CODE_MYR)
+    ax.set_ylabel("Radius (pc)")
+    top = 1.1 * np.nanmax(np.concatenate([h["aniso"] for _, h, _ in runs]))
+    ax2.set_yticks([y for y in MaxNLocator(nbins=4, steps=[1, 2, 5, 10]).tick_values(0, top) if y <= 0.9 * top])
+    ax2.set_ylim(0, top)
+    ax2.set_ylabel(r"Anisotropy ($\sigma_{\rm v,max}/\sigma_{\rm v,min} - 1$)")
+    ax2.set_xlabel(r"$t$ (Myr)")
+    ax.set_ylim(0, 1.05 * r_an[-1])
+    ax.legend(frameon=False, fontsize=7, loc="lower right", labelspacing=0)
+    fig.savefig(str(fname), bbox_inches="tight", dpi=200)
+    plt.close(fig)
+    return fname
+
+
+def ifront_vs_analytic(test_name, test_dir, extra_config_flags=()):
+    """Plot a variant's shell and I-front radii against the analytic solution (test_dir/ifront_vs_analytic.pdf);
+    returns its ifront_history, or None with fewer than two snapshots."""
+    out = variant_output_dir(test_name, extra_config_flags)
+    if len(glob(f"{out}/snapshot_*.hdf5")) < 2:
+        return None
+    c_red = config_c_red(Path(test_dir) / "Config.sh")
+    h = ifront_history(out)
+    label = rf"$\tilde c = {c_red:.0f}\,{{\rm km\,s^{{-1}}}}$, ${h['n_side']}^3$"
+    make_ifront_analytic_plot([(label, h, C_RED_COLORS.get(round(c_red), "0.5"))], Path(test_dir) / "ifront_vs_analytic.pdf",
+                              T_HII_REFERENCE[test_name])
+    return h
+
+
+def assert_shell_vs_analytic(test_name, h):
+    """The final shell radius over the analytic I-front radius, which uses only the run's inputs, must match the
+    test's reference ratio: a check of the expansion in physical units (a 2x error in Q moves the radius by ~10%)."""
+    r_an, R_st = analytic_radius_at(h, T_HII_REFERENCE[test_name])
+    ratio = h["r_shell"][-1] / r_an[-1]
+    ref = SHELL_ANALYTIC_REFERENCE[test_name]
+    print(f"shell / analytic at t = {h['t'][-1] * T_CODE_MYR:.2f} Myr: {ratio:.4f} (reference {ref}, R_St {R_st:.3f} pc)")
+    assert abs(ratio / ref - 1) <= SHELL_ANALYTIC_WINDOW, (
+        f"{test_name}: shell radius / analytic {ratio:.4f}, reference {ref} +/- {SHELL_ANALYTIC_WINDOW:.0%}")
+    return ratio
 
 
 # --------------------------------------------------------------------------------------
