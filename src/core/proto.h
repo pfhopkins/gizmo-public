@@ -850,6 +850,7 @@ extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
+extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
 extern "C" int ghost_device_staging_trim_if_idle(void);

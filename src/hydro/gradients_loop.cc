@@ -687,6 +687,10 @@ struct GradCompactIn {
     Vec3<MyDouble> BPred;
     MyDouble divB;
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+    Vec3<MyDouble> Velocity_bar;
+    MyDouble MagShear_bar;
+#endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
     MyFloat Metallicity[NUM_METAL_SPECIES];
 #endif
@@ -757,6 +761,12 @@ struct GradCompactOut {
 #endif
 #ifdef TURB_DIFFUSION
     MyFloat TD_DiffCoeff;
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    Vec3<MyDouble> Velocity_hat;
+    Mat3<MyDouble> VelShear_bar;
+    MyDouble MagShear;
+    MyDouble MagShear_bar;
 #endif
 #ifdef RADTRANSFER
     MyFloat Rad_Kappa[N_RT_FREQ_BINS];
@@ -1165,6 +1175,15 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
             if(out.Minima.Velocity[j] < pass.Minima.Velocity[j]) { pass.Minima.Velocity[j] = out.Minima.Velocity[j]; }
             for(int k = 0; k < 3; k++) { G.Velocity[j][k] += out.Gradients[k].Velocity[j]; }
         }
+#ifdef TURB_DIFF_DYNAMIC
+        for(int j = 0; j < 3; j++) {
+            if(out.Maxima.Velocity_bar[j] > pass.Maxima.Velocity_bar[j]) { pass.Maxima.Velocity_bar[j] = out.Maxima.Velocity_bar[j]; }
+            if(out.Minima.Velocity_bar[j] < pass.Minima.Velocity_bar[j]) { pass.Minima.Velocity_bar[j] = out.Minima.Velocity_bar[j]; }
+            if(in_place) { CellP_canon[i].Velocity_hat[j] += out.Velocity_hat[j]; }
+            else         { d_out[aa].Velocity_hat[j]      += out.Velocity_hat[j]; }
+            for(int k = 0; k < 3; k++) { pass.GradVelocity_bar[j][k] += out.Gradients[k].Velocity_bar[j]; }
+        }
+#endif
 #ifdef MAGNETIC
 #ifdef MHD_CONSTRAINED_GRADIENT
         Vec3<MyFloat> &fa = in_place ? CellP_canon[i].Face_Area : d_out[aa].Face_Area;
@@ -1612,6 +1631,10 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             in.BPred = CellP[i].BPred;
             in.divB  = CellP[i].divB;
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+            in.Velocity_bar = CellP[i].Velocity_bar;
+            in.MagShear_bar = CellP[i].MagShear_bar;
+#endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
             for(int k = 0; k < NUM_METAL_SPECIES; k++) { in.Metallicity[k] = P[i].Metallicity[k]; }
 #endif
@@ -1694,10 +1717,24 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 Kokkos::View<uint8_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                     out_bytes((uint8_t *)d_out, (size_t)n_act * sizeof(GradCompactOut));
                 Kokkos::deep_copy(exec, out_bytes, (uint8_t)0);
+#ifdef TURB_DIFF_DYNAMIC
+                const double smoothInv_d = 1.0 / All.TurbDynamicDiffSmoothing;
+                Kokkos::parallel_for("grad_gpu_dyndiff_init_compact", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
+                                     KOKKOS_LAMBDA(const int aa) {
+                    d_out[aa].Velocity_hat = d_in[aa].Velocity_bar * smoothInv_d;
+                    d_out[aa].MagShear_bar = d_in[aa].MagShear_bar;
+                });
+#endif
             } else {
+#ifdef TURB_DIFF_DYNAMIC
+                const double smoothInv_d = 1.0 / All.TurbDynamicDiffSmoothing;
+#endif
                 Kokkos::parallel_for("grad_gpu_zero_init", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
                                      KOKKOS_LAMBDA(const int aa) {
                     const int i = d_act[aa];
+#ifdef TURB_DIFF_DYNAMIC
+                    CellP_canon[i].Velocity_hat = CellP_canon[i].Velocity_bar * smoothInv_d;
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
                     P_canon[i].AGS_zeta = 0;
 #endif
@@ -1754,6 +1791,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         memset(zero_mass_passer.data(), 0, zero_mass_passer.size() * sizeof(struct temporary_data_topass));
         for(size_t z = 0; z < zero_mass_gas.size(); z++) {
             const int i = zero_mass_gas[z];
+#ifdef TURB_DIFF_DYNAMIC
+            CellP[i].Velocity_hat = CellP[i].Velocity_bar * (1.0 / All.TurbDynamicDiffSmoothing);
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
             P[i].AGS_zeta = 0;
 #endif
@@ -1974,6 +2014,11 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #ifdef GENERAL_RELATIVITY
                 construct_gradient_impl(G.RestMassDensity, cnum_i, rho_i, drk_i, nv_t_i);
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+                for(int k_dd = 0; k_dd < 3; k_dd++) {
+                    construct_gradient_impl(pass.GradVelocity_bar[k_dd], cnum_i, rho_i, drk_i, nv_t_i);
+                }
+#endif
 
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
                 if(ip) { P_canon[i].GradRho = G.Density; }
@@ -2100,6 +2145,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 local_slopelimiter_impl(G.RestMassDensity, pass.Maxima.RestMassDensity, pass.Minima.RestMassDensity,
                                         limiter.a_limiter, limiter.h_lim, 0., 1, limiter.d_max, rest_mass_density);
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+                for(int k1_dd = 0; k1_dd < 3; k1_dd++) {
+                    local_slopelimiter_impl(pass.GradVelocity_bar[k1_dd],
+                                            pass.Maxima.Velocity_bar[k1_dd],
+                                            pass.Minima.Velocity_bar[k1_dd],
+                                            limiter.a_limiter, limiter.h_lim, limiter.stol, 0, 0, 0);
+                }
+#endif
 #if (SINGLE_STAR_SINK_FORMATION & 4)
                 if(ip) { CellP_canon[i].Density_Relative_Maximum_in_Kernel = pass.Maxima.Density; }
                 else   { d_out[aa].Density_Relative_Maximum_in_Kernel      = pass.Maxima.Density; }
@@ -2135,8 +2188,24 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 eta_v   = (double)(MyFloat)eta_v;
                 zeta_v  = (double)(MyFloat)zeta_v;
                 double td_diff = 0.0;
+#ifdef TURB_DIFF_DYNAMIC
+                {
+                    const Vec3<double> vel_bar_i = ip ? Vec3<double>(CellP_canon[i].Velocity_bar) : Vec3<double>(d_in[aa].Velocity_bar);
+                    Mat3<MyDouble> &vsb = ip ? CellP_canon[i].VelShear_bar : d_out[aa].VelShear_bar;
+                    for(int k1_ = 0; k1_ < 3; k1_++) for(int k2_ = 0; k2_ < 3; k2_++) {
+                        vsb[k1_][k2_] = 0.5 * (pass.GradVelocity_bar[k1_][k2_] + pass.GradVelocity_bar[k2_][k1_]);
+                    }
+                    Vec3<MyDouble> &vhat_ref = ip ? CellP_canon[i].Velocity_hat : d_out[aa].Velocity_hat;
+                    MyDouble *ms_ptr  = ip ? &CellP_canon[i].MagShear     : &d_out[aa].MagShear;
+                    MyDouble *msb_ptr = ip ? &CellP_canon[i].MagShear_bar : &d_out[aa].MagShear_bar;
+                    compute_turb_diff_dynamic_coeffs_impl(rho_i, psize, vel_pred_i, vel_bar_i, G.Velocity,
+                                                          vsb, vhat_ref, ms_ptr, msb_ptr,
+                                                          &td_diff, &kappa_c, &eta_v, &zeta_v);
+                }
+#else
                 compute_turb_diff_coeffs_impl(rho_i, psize, vel_pred_i, G.Velocity,
                                               &td_diff, &kappa_c, &eta_v, &zeta_v);
+#endif
                 if(ip) { CellP_canon[i].TD_DiffCoeff = td_diff; }
                 else   { d_out[aa].TD_DiffCoeff      = td_diff; }
 #endif
@@ -2286,6 +2355,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #ifdef TURB_DIFFUSION
                 CellP[i].TD_DiffCoeff = out.TD_DiffCoeff;
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+                CellP[i].Velocity_hat = out.Velocity_hat;
+                CellP[i].VelShear_bar = out.VelShear_bar;
+                CellP[i].MagShear     = out.MagShear;
+                CellP[i].MagShear_bar = out.MagShear_bar;
+#endif
 #ifdef RADTRANSFER
                 for(int k = 0; k < N_RT_FREQ_BINS; k++) {
                     CellP[i].Rad_Kappa[k] = out.Rad_Kappa[k];
@@ -2333,6 +2408,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         calculate_and_assign_conduction_and_viscosity_coefficients(i, P, CellP);
         calculate_and_assign_nonideal_mhd_coefficients(i, P, CellP);
 #ifdef TURB_DIFFUSION
+#ifdef TURB_DIFF_DYNAMIC
+        CellP[i].VelShear_bar = Mat3<MyDouble>{};
+#endif
         calculate_and_assign_turbulent_diffusion_coefficients(i, P, CellP);
 #endif
 #ifdef EOS_ELASTIC
@@ -2358,12 +2436,52 @@ void hydro_gradient_calc(void)
      * neighbour's Velocity_bar against the particle's own, so the ghost refresh
      * below must ship the scaled value. Done in either corridor mode, never
      * inside the refresh (whose fallback can rebuild and repeat). */
+    {
+        int scaled_gpu = 0;
+        if(n_active_list > 0 &&
+           !gizmo_gpu_default_space_is_host() &&
+           gizmo_particle_storage_is_device_resident() &&
+           gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active_list))
+        {
+            int *d_act_v = (int *) gizmo_gpu_alloc_device((size_t) n_active_list * sizeof(int), "grad_vbar_scale_act");
+            if(d_act_v) {
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    gizmo_gpu_copy_to_device(d_act_v, ActiveParticleList.data(), (size_t) n_active_list * sizeof(int));
+                    const struct particle_data *kp = P;
+                    struct gas_cell_data *kc = CellP;
+                    const int *kact = d_act_v;
+                    const double smooth_fac = All.TurbDynamicDiffSmoothing;
+                    gizmo_gpu_kernel_launch("grad_vbar_smooth", n_active_list, KOKKOS_LAMBDA(const int idx) {
+                        const int i = kact[idx];
+                        if(kp[i].Type == 0) {kc[i].Velocity_bar *= smooth_fac;}
+                    });
+                    gizmo_gpu_free_device(d_act_v);
+                    gpu_particles_arena_invalidate();
+                    scaled_gpu = 1;
+                } catch(...) {
+                    try {
+                        Kokkos::fence();
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7715, "grad_vbar_smooth: recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7715, "grad_vbar_smooth: device launch failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_gpu_free_device_unfenced(d_act_v);
+                    scaled_gpu = 1; /* preserve collective participation */
+                }
+            }
+        }
+        if(!scaled_gpu) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
 #endif
-    for(int idx = 0; idx < n_active_list; idx++) {
-        const int i = ActiveParticleList[idx];
-        if(P[i].Type == 0) {CellP[i].Velocity_bar *= All.TurbDynamicDiffSmoothing;}
+            for(int idx = 0; idx < n_active_list; idx++) {
+                const int i = ActiveParticleList[idx];
+                if(P[i].Type == 0) {CellP[i].Velocity_bar *= All.TurbDynamicDiffSmoothing;}
+            }
+        }
     }
 #endif
 
@@ -2454,6 +2572,7 @@ void hydro_gradient_calc(void)
                         const Kokkos::DefaultExecutionSpace exec;
                         using UmDevInt   = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                         using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        int zm_cnt = 0;
                         try {
                             Kokkos::deep_copy(exec, UmDevInt(d_act, (size_t)n_active_list), UmHostCInt(ActiveParticleList.data(), (size_t)n_active_list));
                             Kokkos::deep_copy(exec, UmDevInt(d_cnt, 1), 0);
@@ -2465,7 +2584,6 @@ void hydro_gradient_calc(void)
                                     d_zm[pos] = i;
                                 }
                             });
-                            int zm_cnt = 0;
                             Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_cnt(&zm_cnt);
                             Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_cnt_v(d_cnt);
                             Kokkos::deep_copy(exec, h_cnt, d_cnt_v);
@@ -2478,9 +2596,13 @@ void hydro_gradient_calc(void)
                                 exec.fence("grad_zero_mass_d2h");
                             }
                             zm_done_gpu = true;
-                        } catch(const std::exception &) {
-                            try { exec.fence("grad_zero_mass_err"); }
-                            catch(const std::exception &) {}
+                        } catch(...) {
+                            try {
+                                exec.fence("grad_zero_mass_err");
+                            } catch(...) {
+                                gizmo_fatal_hard_exit_reviewed(7715, "grad_zero_mass_scan: recovery fence failed",
+                                                               __FILE__, __LINE__, __FUNCTION__);
+                            }
                             zero_mass_gas.clear();
                             zm_done_gpu = false;
                         }

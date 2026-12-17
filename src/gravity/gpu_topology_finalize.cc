@@ -29,7 +29,9 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "let_data.h"
 #include "../mesh/mode_b_local_walker.h"
+#include "../system/gpu_particles_arena.h"
 
 /* Two of the passes that finish a tree build write only the canonical node arrays and do no
  * arithmetic at all -- one clears a handful of ephemeral fields on every node, the other fills the
@@ -915,6 +917,465 @@ extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_
     }
     if(gizmo_gpu_check_last_error("gpu_mode_b_refresh_nodes", num_nodes) != 0) {return -1;}
     return 0;
+}
+
+/* ============================================================================
+ * Compact read-only host-DRAM mirror of local + foreign LET gravity nodes
+ * (GravHostNode / GravHostTreeView). Allocated lazily in pinned host DRAM
+ * (GIZMO_KOKKOS_PINNED_HOST_SPACE, 0 B device HBM, rank-local allocation with
+ * zero MPI_Allreduce) when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places canonical
+ * Nodes[]/Extnodes[] in device HBM and a rank executes host gravity walks.
+ * ========================================================================== */
+static GravHostNode *s_ght_nodes         = NULL;
+static size_t        s_ght_nodes_cap     = 0;
+static int           s_ght_valid         = 0;
+static long          s_ght_gen           = -1;
+static struct NODE    *s_ght_nodes_base  = NULL;
+static struct extNODE *s_ght_ext_base    = NULL;
+static GravHostTreeView s_ght_view       = {NULL, 0, 0, 0, 0};
+static long          s_ght_epoch_gen     = -1;
+static int           s_ght_epoch_walks   = 0;
+static long long     s_ght_epoch_cands   = 0;
+
+static KOKKOS_INLINE_FUNCTION void gpu_grav_host_pack_one_node(struct GravHostNode &dst,
+                                                               const struct NODE &nd,
+                                                               const struct extNODE &ex,
+                                                               int is_foreign,
+                                                               int foreign_slot,
+                                                               const int *f_tag,
+                                                               const int *f_type,
+                                                               const MyFloat *f_soft,
+                                                               const MyFloat *f_zeta,
+                                                               int f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                                               , const MyIDType *f_id
+#endif
+                                                               )
+{
+    dst.center[0]     = (double) nd.center[0];
+    dst.center[1]     = (double) nd.center[1];
+    dst.center[2]     = (double) nd.center[2];
+    dst.len           = (double) nd.len;
+    dst.s[0]          = (double) nd.u.d.s[0];
+    dst.s[1]          = (double) nd.u.d.s[1];
+    dst.s[2]          = (double) nd.u.d.s[2];
+    dst.mass          = (double) nd.u.d.mass;
+    dst.maxsoft       = (double) nd.maxsoft;
+    dst.vmax          = (double) ex.vmax;
+    dst.ti_current    = nd.Ti_current;
+    dst.ti_lastkicked = ex.Ti_lastkicked;
+    dst.nextnode      = nd.u.d.nextnode;
+    dst.sibling       = nd.u.d.sibling;
+    dst.bitflags      = nd.u.d.bitflags;
+    if(is_foreign && f_tag && foreign_slot >= 0 && foreign_slot < f_cap) {
+        dst.fl_tag  = f_tag[foreign_slot];
+        dst.fl_type = f_type[foreign_slot];
+        dst.fl_soft = (double) f_soft[foreign_slot];
+        dst.fl_zeta = (double) f_zeta[foreign_slot];
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+        dst.fl_id   = f_id ? f_id[foreign_slot] : (MyIDType) 0;
+#endif
+    } else {
+        dst.fl_tag  = 0;
+        dst.fl_type = -1;
+        dst.fl_soft = 0.0;
+        dst.fl_zeta = 0.0;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+        dst.fl_id   = (MyIDType) 0;
+#endif
+    }
+    dst.pad_    = 0;
+    dst.vs[0]   = (double) ex.vs[0];
+    dst.vs[1]   = (double) ex.vs[1];
+    dst.vs[2]   = (double) ex.vs[2];
+    dst.dp[0]   = (double) ex.dp[0];
+    dst.dp[1]   = (double) ex.dp[1];
+    dst.dp[2]   = (double) ex.dp[2];
+    dst.N_part  = nd.N_part;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    dst.gasmass = nd.gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {dst.stellar_lum[kf] = nd.stellar_lum[kf];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+        dst.chimes_stellar_lum_G0[kf]  = nd.chimes_stellar_lum_G0[kf];
+        dst.chimes_stellar_lum_ion[kf] = nd.chimes_stellar_lum_ion[kf];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    dst.rt_source_lum_s  = nd.rt_source_lum_s;
+    dst.rt_source_lum_vs = ex.rt_source_lum_vs;
+    dst.rt_source_lum_dp = ex.rt_source_lum_dp;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    dst.sink_lum      = nd.sink_lum;
+    dst.sink_lum_grad = nd.sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    dst.cr_injection = nd.cr_injection;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    dst.sink_mass = nd.sink_mass;
+    dst.sink_pos  = nd.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    dst.sink_vel  = nd.sink_vel;
+    dst.sink_dp   = ex.sink_dp;
+    dst.N_SINK    = nd.N_SINK;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    dst.sink_acc  = nd.sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    dst.MaxFeedbackVel = nd.MaxFeedbackVel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    dst.tidal_tensorps_prevstep = nd.tidal_tensorps_prevstep;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    dst.mass_dm = nd.mass_dm;
+    dst.s_dm    = nd.s_dm;
+    dst.vs_dm   = ex.vs_dm;
+    dst.dp_dm   = ex.dp_dm;
+#endif
+}
+
+extern "C" void grav_host_tree_invalidate(void)
+{
+    s_ght_valid = 0;
+    s_ght_gen   = -1;
+    s_ght_epoch_walks = 0;
+    s_ght_epoch_cands = 0;
+    s_ght_nodes_base = NULL;
+    s_ght_ext_base   = NULL;
+    s_ght_view  = {NULL, 0, 0, 0, 0};
+}
+
+extern "C" void grav_host_tree_free(void)
+{
+    grav_host_tree_invalidate();
+    s_ght_epoch_gen   = -1;
+    s_ght_epoch_walks = 0;
+    s_ght_epoch_cands = 0;
+    if(s_ght_nodes) {
+        bool drained = false;
+        try {
+            Kokkos::fence();
+            drained = true;
+        } catch(const std::exception &e) {
+            (void) topo_finalize_handle_exception("grav_host_tree_free_fence", e.what());
+        } catch(...) {
+            (void) topo_finalize_handle_exception("grav_host_tree_free_fence", "unknown");
+        }
+        if(drained) {
+            mbht_free_pinned(s_ght_nodes);
+            s_ght_nodes     = NULL;
+            s_ght_nodes_cap = 0;
+        }
+    }
+}
+
+extern "C" const struct GravHostTreeView *grav_host_tree_view_if_ready(void)
+{
+    if(!s_ght_valid || !s_ght_nodes || !Nodes_base || !Extnodes_base) {return NULL;}
+    if(s_ght_nodes_base != Nodes_base || s_ght_ext_base != Extnodes_base ||
+       s_ght_gen != force_treebuild_generation() ||
+       s_ght_view.tree_base != All.TreeNodeIndexBase ||
+       s_ght_view.max_nodes != MaxNodes ||
+       s_ght_view.num_local != Numnodestree ||
+       s_ght_view.num_foreign != Numforeignnodes)
+    {
+        return NULL;
+    }
+    return &s_ght_view;
+}
+
+extern "C" int grav_host_tree_is_active(void)
+{
+    return grav_host_tree_view_if_ready() != NULL ? 1 : 0;
+}
+
+extern "C" void grav_host_tree_ensure_built(int host_candidates)
+{
+    if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        return;
+    }
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    /* Position-dependent timestep dilation evaluates dilation at each incremental drift
+     * interval's node center of mass; keep nuclear zooms on the canonical incremental path. */
+    (void) host_candidates;
+    return;
+#endif
+    if(host_candidates < 32) {return;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return;}
+    if(grav_host_tree_view_if_ready() != NULL) {return;}
+    if(!Nodes_base || !Extnodes_base || Numnodestree <= 0 || MaxNodes <= 0 || Numforeignnodes < 0) {return;}
+
+    const long gen = force_treebuild_generation();
+    if(s_ght_epoch_gen != gen) {
+        s_ght_epoch_gen   = gen;
+        s_ght_epoch_walks = 0;
+        s_ght_epoch_cands = 0;
+    }
+    s_ght_epoch_walks++;
+    s_ght_epoch_cands += (long long) host_candidates;
+
+    /* On host-resident ATS storage (firebig/fire2ics post-ATS), build once per treebuild
+     * generation on any non-tiny host walk (>= 32 candidates; 1-target walks returned above).
+     * On device-resident HBM3e storage, only build when host-walk mode is explicitly forced
+     * (GravityHostWalkBelowActive > 200000, e.g. validation hostwalk runs) so default HBM3e
+     * suites (FIF/STARFORGE/m13) pay zero C2C pack overhead. */
+    if(gizmo_particle_storage_is_device_resident()) {
+        if(All.GravityHostWalkBelowActive <= 200000 || s_ght_epoch_walks < 2) {
+            return;
+        }
+    }
+
+    const int num_local   = Numnodestree;
+    const int num_foreign = Numforeignnodes;
+    const int max_nodes   = MaxNodes;
+    const int f_cap       = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+    const size_t total_nodes = (size_t) num_local + (size_t) num_foreign;
+    if(total_nodes == 0) {return;}
+
+    if(total_nodes > s_ght_nodes_cap || !s_ght_nodes) {
+        if(s_ght_nodes) {
+            try {
+                Kokkos::fence();
+            } catch(const std::exception &e) {
+                (void) topo_finalize_handle_exception("gpu_grav_host_tree_grow_fence", e.what());
+                grav_host_tree_invalidate();
+                return;
+            } catch(...) {
+                (void) topo_finalize_handle_exception("gpu_grav_host_tree_grow_fence", "unknown");
+                grav_host_tree_invalidate();
+                return;
+            }
+            mbht_free_pinned(s_ght_nodes);
+            s_ght_nodes     = NULL;
+            s_ght_nodes_cap = 0;
+        }
+        const size_t alloc_nodes = total_nodes + (total_nodes / 16);
+        const size_t nb = alloc_nodes * sizeof(GravHostNode);
+        s_ght_nodes = (GravHostNode *) mbht_alloc_pinned(nb, "grav_host_nodes");
+        if(!s_ght_nodes) {
+            s_ght_nodes = (GravHostNode *) mbht_alloc_pinned(total_nodes * sizeof(GravHostNode), "grav_host_nodes");
+            if(!s_ght_nodes) {return;}
+            s_ght_nodes_cap = total_nodes;
+        } else {
+            s_ght_nodes_cap = alloc_nodes;
+        }
+    }
+
+    GravHostNode *dst_nodes      = s_ght_nodes;
+    const struct NODE *src_nodes = Nodes_base;
+    const struct extNODE *src_ext = Extnodes_base;
+    const int *f_tag             = ForeignLeafTag;
+    const int *f_type            = ForeignLeafType;
+    const MyFloat *f_soft        = ForeignLeafSoft;
+    const MyFloat *f_zeta        = ForeignLeafZeta;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    const MyIDType *f_id         = ForeignLeafID;
+#endif
+
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_grav_host_pack_nodes",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, (int) total_nodes),
+                             KOKKOS_LAMBDA(const int slot) {
+            GravHostNode dst;
+            if(slot < num_local) {
+                gpu_grav_host_pack_one_node(dst, src_nodes[slot], src_ext[slot], 0, -1,
+                                            f_tag, f_type, f_soft, f_zeta, f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                            , f_id
+#endif
+                                            );
+            } else {
+                const int foff = slot - num_local;
+                const int idx  = max_nodes + foff;
+                gpu_grav_host_pack_one_node(dst, src_nodes[idx], src_ext[idx], 1, foff,
+                                            f_tag, f_type, f_soft, f_zeta, f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                            , f_id
+#endif
+                                            );
+            }
+            dst_nodes[slot] = dst;
+        });
+        exec_space.fence();
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_grav_host_tree_pack", e.what());
+        grav_host_tree_invalidate();
+        return;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_grav_host_tree_pack", "unknown");
+        grav_host_tree_invalidate();
+        return;
+    }
+    if(gizmo_gpu_check_last_error("gpu_grav_host_tree_pack", (int) total_nodes) != 0) {
+        grav_host_tree_invalidate();
+        return;
+    }
+
+    s_ght_nodes_base        = Nodes_base;
+    s_ght_ext_base          = Extnodes_base;
+    s_ght_gen               = gen;
+    s_ght_view.nodes        = s_ght_nodes;
+    s_ght_view.tree_base    = All.TreeNodeIndexBase;
+    s_ght_view.max_nodes    = max_nodes;
+    s_ght_view.num_local    = num_local;
+    s_ght_view.num_foreign  = num_foreign;
+    s_ght_valid             = 1;
+}
+
+static inline int grav_host_slot_for_node(int no)
+{
+    const int off = no - s_ght_view.tree_base;
+    if(off >= 0 && off < s_ght_view.num_local) {return off;}
+    const int foff = off - s_ght_view.max_nodes;
+    if(foff >= 0 && foff < s_ght_view.num_foreign) {return s_ght_view.num_local + foff;}
+    return -1;
+}
+
+extern "C" void grav_host_tree_set_nextnode(int no, int new_nextnode)
+{
+    if(grav_host_tree_view_if_ready() == NULL) {return;}
+    const int slot = grav_host_slot_for_node(no);
+    if(slot >= 0) {s_ght_nodes[slot].nextnode = new_nextnode;}
+}
+
+extern "C" void grav_host_tree_set_sibling(int no, int new_sibling)
+{
+    if(grav_host_tree_view_if_ready() == NULL) {return;}
+    const int slot = grav_host_slot_for_node(no);
+    if(slot >= 0) {s_ght_nodes[slot].sibling = new_sibling;}
+}
+
+extern "C" void grav_host_tree_set_bitflags(int no, unsigned int new_bitflags)
+{
+    if(grav_host_tree_view_if_ready() == NULL) {return;}
+    const int slot = grav_host_slot_for_node(no);
+    if(slot >= 0) {s_ght_nodes[slot].bitflags = new_bitflags;}
+}
+
+extern "C" void grav_host_tree_set_foreign_leaf_tag(int no, int new_tag)
+{
+    if(grav_host_tree_view_if_ready() == NULL) {return;}
+    const int slot = grav_host_slot_for_node(no);
+    if(slot >= 0) {s_ght_nodes[slot].fl_tag = new_tag;}
+}
+
+extern "C" void grav_host_tree_sync_node(int no)
+{
+    if(grav_host_tree_view_if_ready() == NULL || !Nodes || !Extnodes) {return;}
+    const int slot = grav_host_slot_for_node(no);
+    if(slot < 0) {return;}
+    const int is_foreign = (slot >= s_ght_view.num_local) ? 1 : 0;
+    const int foff       = is_foreign ? (slot - s_ght_view.num_local) : -1;
+    const int f_cap      = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+    GravHostNode dst;
+    gpu_grav_host_pack_one_node(dst, Nodes[no], Extnodes[no], is_foreign, foff,
+                                ForeignLeafTag, ForeignLeafType, ForeignLeafSoft, ForeignLeafZeta, f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                , ForeignLeafID
+#endif
+                                );
+    s_ght_nodes[slot] = dst;
+}
+
+extern "C" void grav_host_tree_sync_nodes(const int *nodes, int n)
+{
+    if(grav_host_tree_view_if_ready() == NULL || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
+    const int f_cap = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+    for(int k = 0; k < n; k++) {
+        const int no = nodes[k];
+        const int slot = grav_host_slot_for_node(no);
+        if(slot < 0) {continue;}
+        const int is_foreign = (slot >= s_ght_view.num_local) ? 1 : 0;
+        const int foff       = is_foreign ? (slot - s_ght_view.num_local) : -1;
+        GravHostNode dst;
+        gpu_grav_host_pack_one_node(dst, Nodes[no], Extnodes[no], is_foreign, foff,
+                                    ForeignLeafTag, ForeignLeafType, ForeignLeafSoft, ForeignLeafZeta, f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                    , ForeignLeafID
+#endif
+                                    );
+        s_ght_nodes[slot] = dst;
+    }
+}
+
+extern "C" void grav_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host)
+{
+    if(grav_host_tree_view_if_ready() == NULL || !node_list_dev || n <= 0) {return;}
+    if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        if(node_list_host) {grav_host_tree_sync_nodes(node_list_host, n);}
+        else {grav_host_tree_invalidate();}
+        return;
+    }
+
+    GlobFlag++;
+    const int sync_stamp         = GlobFlag;
+    const int tree_base          = s_ght_view.tree_base;
+    const int max_nodes          = s_ght_view.max_nodes;
+    const int num_local          = s_ght_view.num_local;
+    const int num_foreign        = s_ght_view.num_foreign;
+    const int f_cap              = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+    GravHostNode *dst_nodes      = s_ght_nodes;
+    const struct NODE *src_nodes = Nodes_base;
+    struct extNODE *src_ext      = Extnodes_base;
+    const int *f_tag             = ForeignLeafTag;
+    const int *f_type            = ForeignLeafType;
+    const MyFloat *f_soft        = ForeignLeafSoft;
+    const MyFloat *f_zeta        = ForeignLeafZeta;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    const MyIDType *f_id         = ForeignLeafID;
+#endif
+
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_grav_host_sync_nodes",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, n),
+                             KOKKOS_LAMBDA(const int k) {
+            const int off = node_list_dev[k] - tree_base;
+            int slot = -1, idx = -1, is_foreign = 0, foff = -1;
+            if(off >= 0 && off < num_local) {
+                slot = off; idx = off;
+            } else {
+                const int f = off - max_nodes;
+                if(f >= 0 && f < num_foreign) {
+                    slot = num_local + f; idx = off; is_foreign = 1; foff = f;
+                }
+            }
+            if(slot < 0) {return;}
+            if(Kokkos::atomic_exchange(&src_ext[idx].Flag, sync_stamp) == sync_stamp) {return;}
+            GravHostNode dst;
+            gpu_grav_host_pack_one_node(dst, src_nodes[idx], src_ext[idx], is_foreign, foff,
+                                        f_tag, f_type, f_soft, f_zeta, f_cap
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                        , f_id
+#endif
+                                        );
+            dst_nodes[slot] = dst;
+        });
+        exec_space.fence();
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_grav_host_sync_nodes", e.what());
+        if(node_list_host) {grav_host_tree_sync_nodes(node_list_host, n);}
+        else {grav_host_tree_invalidate();}
+        return;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_grav_host_sync_nodes", "unknown");
+        if(node_list_host) {grav_host_tree_sync_nodes(node_list_host, n);}
+        else {grav_host_tree_invalidate();}
+        return;
+    }
+    if(gizmo_gpu_check_last_error("gpu_grav_host_sync_nodes", n) != 0) {
+        if(node_list_host) {grav_host_tree_sync_nodes(node_list_host, n);}
+        else {grav_host_tree_invalidate();}
+    }
 }
 
 

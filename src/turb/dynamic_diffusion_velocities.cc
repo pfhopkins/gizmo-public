@@ -38,15 +38,7 @@ void dynamic_diff_vel_calc_initial_operations_preloop(void);
 void dynamic_diff_vel_calc_initial_operations_preloop(void)
 {
     /* Because of the smoothing operation, need to set bar quantity to current fluid value first */
-    for (int i : ActiveParticleList) {
-        if (P[i].Type == 0) {
-            CellP[i].Norm_hat = 0;
-            CellP[i].h_turb = P[i].Get_Particle_Size(); // All.cf_atime unnecessary, will multiply later
-            CellP[i].FilterWidth_bar = 0;
-            CellP[i].MaxDistance_for_grad = 0;
-            CellP[i].Velocity_bar = CellP[i].VelPred / All.TurbDynamicDiffSmoothing;
-        }
-    }
+    difffilter_vel_preloop_gpu_or_omp();
 }
 
 

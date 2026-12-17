@@ -2727,6 +2727,212 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *a
                            double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
                            const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
                            int64_t max_pairs, int *fit_sources);
+/* =========================================================================
+ * Persistent device scratch/query pool for ngl_build_impl() (GPU NGL builds).
+ *
+ * Eliminates per-call cudaMalloc/cudaFree (>32 MiB device_cache ceiling) for
+ * d_scratch, d_counts, d_radii, and d_source_pos across repeated sub-step NGL
+ * builds (turb256, FIF, STARFORGE, m13). Strictly capped at <= 262,144 active
+ * rows (~521 MiB/rank max) and guarded by gizmo_device_has_room(..., 0.35) +
+ * an in_use borrow guard so OOM trim never reclaims live buffers. Larger full-
+ * step spikes fall back transparently to transient device allocation.
+ * ========================================================================= */
+namespace {
+
+static constexpr size_t NGL_SCRATCH_POOL_MAX_ACTIVE = 262144ULL;
+static constexpr int NGL_SCRATCH_STRIDE = 512;
+static const std::string g_ngl_pool_fence_lbl("ngl_scratch_pool_trim");
+
+struct NglBuildScratchPool {
+    int    *scratch     = nullptr;
+    size_t  scratch_cap = 0;   /* ints */
+    int    *counts      = nullptr;
+    size_t  counts_cap  = 0;   /* ints */
+    double *radii       = nullptr;
+    size_t  radii_cap   = 0;   /* doubles */
+    double *src_pos     = nullptr;
+    size_t  src_pos_cap = 0;   /* doubles */
+    int     query_in_use   = 0;
+    int     scratch_in_use = 0;
+    int     acquiring      = 0;
+    int     closed         = 0;
+};
+
+static NglBuildScratchPool g_ngl_scratch_pool;
+
+static void ngl_scratch_pool_free_scratch_unfenced(void)
+{
+    if(g_ngl_scratch_pool.scratch) {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.scratch); g_ngl_scratch_pool.scratch = nullptr; g_ngl_scratch_pool.scratch_cap = 0;}
+    if(g_ngl_scratch_pool.counts)  {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.counts);  g_ngl_scratch_pool.counts  = nullptr; g_ngl_scratch_pool.counts_cap  = 0;}
+}
+
+static void ngl_scratch_pool_free_query_unfenced(void)
+{
+    if(g_ngl_scratch_pool.src_pos) {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.src_pos); g_ngl_scratch_pool.src_pos = nullptr; g_ngl_scratch_pool.src_pos_cap = 0;}
+    if(g_ngl_scratch_pool.radii)   {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.radii);   g_ngl_scratch_pool.radii   = nullptr; g_ngl_scratch_pool.radii_cap   = 0;}
+}
+
+static void ngl_scratch_pool_free_unfenced(void)
+{
+    ngl_scratch_pool_free_scratch_unfenced();
+    ngl_scratch_pool_free_query_unfenced();
+}
+
+static bool ngl_scratch_pool_ensure_query(size_t na, double **radii_out, double **src_pos_out)
+{
+    if(g_ngl_scratch_pool.closed || g_ngl_scratch_pool.query_in_use || na == 0 || na > NGL_SCRATCH_POOL_MAX_ACTIVE) {return false;}
+    struct AcqGuard {
+        int &f;
+        explicit AcqGuard(int &flag) : f(flag) {f = 1;}
+        ~AcqGuard() {f = 0;}
+    } acq(g_ngl_scratch_pool.acquiring);
+
+    const size_t want_r = na;
+    const size_t want_p = na * 3ULL;
+    size_t add_bytes = 0;
+    size_t grow_r = g_ngl_scratch_pool.radii_cap;
+    size_t grow_p = g_ngl_scratch_pool.src_pos_cap;
+    if(want_r > grow_r || !g_ngl_scratch_pool.radii) {
+        grow_r = (grow_r > 0 && want_r < grow_r * 2) ? (grow_r * 2) : want_r;
+        if(grow_r > NGL_SCRATCH_POOL_MAX_ACTIVE) {grow_r = NGL_SCRATCH_POOL_MAX_ACTIVE;}
+        add_bytes += grow_r * sizeof(double);
+    }
+    if(want_p > grow_p || !g_ngl_scratch_pool.src_pos) {
+        grow_p = (grow_p > 0 && want_p < grow_p * 2) ? (grow_p * 2) : want_p;
+        if(grow_p > NGL_SCRATCH_POOL_MAX_ACTIVE * 3ULL) {grow_p = NGL_SCRATCH_POOL_MAX_ACTIVE * 3ULL;}
+        add_bytes += grow_p * sizeof(double);
+    }
+    if(add_bytes > 0 && !gizmo_device_has_room(add_bytes, 0.35)) {return false;}
+
+    if(want_r > g_ngl_scratch_pool.radii_cap || !g_ngl_scratch_pool.radii) {
+        double *nr = (double *) gizmo_gpu_alloc_device(grow_r * sizeof(double), "ngl_pool_radii");
+        if(!nr && grow_r > want_r) {
+            grow_r = want_r;
+            nr = (double *) gizmo_gpu_alloc_device(grow_r * sizeof(double), "ngl_pool_radii");
+        }
+        if(!nr) {return false;}
+        if(g_ngl_scratch_pool.radii) {gizmo_gpu_free_device(g_ngl_scratch_pool.radii);}
+        g_ngl_scratch_pool.radii = nr;
+        g_ngl_scratch_pool.radii_cap = grow_r;
+    }
+    if(want_p > g_ngl_scratch_pool.src_pos_cap || !g_ngl_scratch_pool.src_pos) {
+        double *np = (double *) gizmo_gpu_alloc_device(grow_p * sizeof(double), "ngl_pool_src_pos");
+        if(!np && grow_p > want_p) {
+            grow_p = want_p;
+            np = (double *) gizmo_gpu_alloc_device(grow_p * sizeof(double), "ngl_pool_src_pos");
+        }
+        if(!np) {return false;}
+        if(g_ngl_scratch_pool.src_pos) {gizmo_gpu_free_device(g_ngl_scratch_pool.src_pos);}
+        g_ngl_scratch_pool.src_pos = np;
+        g_ngl_scratch_pool.src_pos_cap = grow_p;
+    }
+    *radii_out   = g_ngl_scratch_pool.radii;
+    *src_pos_out = g_ngl_scratch_pool.src_pos;
+    return true;
+}
+
+static bool ngl_scratch_pool_ensure_scratch(size_t na, int **scratch_out, int **counts_out)
+{
+    if(g_ngl_scratch_pool.closed || g_ngl_scratch_pool.scratch_in_use || na == 0 || na > NGL_SCRATCH_POOL_MAX_ACTIVE) {return false;}
+    struct AcqGuard {
+        int &f;
+        explicit AcqGuard(int &flag) : f(flag) {f = 1;}
+        ~AcqGuard() {f = 0;}
+    } acq(g_ngl_scratch_pool.acquiring);
+
+    const size_t want_s = na * (size_t) NGL_SCRATCH_STRIDE;
+    const size_t want_c = na;
+    size_t add_bytes = 0;
+    size_t grow_s = g_ngl_scratch_pool.scratch_cap;
+    size_t grow_c = g_ngl_scratch_pool.counts_cap;
+    if(want_s > grow_s || !g_ngl_scratch_pool.scratch) {
+        grow_s = (grow_s > 0 && want_s < grow_s * 2) ? (grow_s * 2) : want_s;
+        if(grow_s > NGL_SCRATCH_POOL_MAX_ACTIVE * (size_t) NGL_SCRATCH_STRIDE) {
+            grow_s = NGL_SCRATCH_POOL_MAX_ACTIVE * (size_t) NGL_SCRATCH_STRIDE;
+        }
+        add_bytes += grow_s * sizeof(int);
+    }
+    if(want_c > grow_c || !g_ngl_scratch_pool.counts) {
+        grow_c = (grow_c > 0 && want_c < grow_c * 2) ? (grow_c * 2) : want_c;
+        if(grow_c > NGL_SCRATCH_POOL_MAX_ACTIVE) {grow_c = NGL_SCRATCH_POOL_MAX_ACTIVE;}
+        add_bytes += grow_c * sizeof(int);
+    }
+    if(g_ngl_scratch_pool.scratch && g_ngl_scratch_pool.scratch_cap > want_s) {
+        /* If an oversized retained scratchpad sits in tight HBM, release it before borrowing so
+         * the smaller build uses exact-size scratch and leaves headroom for the CSR allocation. */
+        const size_t excess_bytes = (g_ngl_scratch_pool.scratch_cap - want_s) * sizeof(int);
+        if(!gizmo_device_has_room(excess_bytes, 0.35)) {
+            try { Kokkos::DefaultExecutionSpace().fence(g_ngl_pool_fence_lbl); } catch(...) { return false; }
+            ngl_scratch_pool_free_scratch_unfenced();
+            return false;
+        }
+    }
+    if(add_bytes > 0 && !gizmo_device_has_room(add_bytes, 0.35)) {
+        /* Free idle undersized scratch/counts before re-checking headroom so a retained
+         * smaller scratchpad never blocks a larger build that fits once reclaimed. */
+        if(g_ngl_scratch_pool.scratch || g_ngl_scratch_pool.counts) {
+            try { Kokkos::DefaultExecutionSpace().fence(g_ngl_pool_fence_lbl); } catch(...) { return false; }
+            ngl_scratch_pool_free_scratch_unfenced();
+            if(!gizmo_device_has_room(add_bytes, 0.35)) {return false;}
+        } else {
+            return false;
+        }
+    }
+
+    if(want_s > g_ngl_scratch_pool.scratch_cap || !g_ngl_scratch_pool.scratch) {
+        int *ns = (int *) gizmo_gpu_alloc_device(grow_s * sizeof(int), "ngl_pool_scratch");
+        if(!ns && grow_s > want_s) {
+            grow_s = want_s;
+            ns = (int *) gizmo_gpu_alloc_device(grow_s * sizeof(int), "ngl_pool_scratch");
+        }
+        if(!ns) {return false;}
+        if(g_ngl_scratch_pool.scratch) {gizmo_gpu_free_device(g_ngl_scratch_pool.scratch);}
+        g_ngl_scratch_pool.scratch = ns;
+        g_ngl_scratch_pool.scratch_cap = grow_s;
+    }
+    if(want_c > g_ngl_scratch_pool.counts_cap || !g_ngl_scratch_pool.counts) {
+        int *nc = (int *) gizmo_gpu_alloc_device(grow_c * sizeof(int), "ngl_pool_counts");
+        if(!nc && grow_c > want_c) {
+            grow_c = want_c;
+            nc = (int *) gizmo_gpu_alloc_device(grow_c * sizeof(int), "ngl_pool_counts");
+        }
+        if(!nc) {
+            ngl_scratch_pool_free_scratch_unfenced();
+            return false;
+        }
+        if(g_ngl_scratch_pool.counts) {gizmo_gpu_free_device(g_ngl_scratch_pool.counts);}
+        g_ngl_scratch_pool.counts = nc;
+        g_ngl_scratch_pool.counts_cap = grow_c;
+    }
+    *scratch_out = g_ngl_scratch_pool.scratch;
+    *counts_out  = g_ngl_scratch_pool.counts;
+    return true;
+}
+
+} /* anonymous namespace */
+
+extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
+{
+    if(g_ngl_scratch_pool.acquiring) {return 0;}
+    const bool trim_scratch = !g_ngl_scratch_pool.scratch_in_use && (g_ngl_scratch_pool.scratch || g_ngl_scratch_pool.counts);
+    const bool trim_query   = !g_ngl_scratch_pool.query_in_use   && (g_ngl_scratch_pool.radii   || g_ngl_scratch_pool.src_pos);
+    if(!trim_scratch && !trim_query) {return 0;}
+    try {
+        Kokkos::DefaultExecutionSpace().fence(g_ngl_pool_fence_lbl);
+    } catch(...) {
+        return 0;
+    }
+    if(trim_scratch) {ngl_scratch_pool_free_scratch_unfenced();}
+    if(trim_query)   {ngl_scratch_pool_free_query_unfenced();}
+    return 1;
+}
+
+extern "C" void gpu_ngb_build_scratch_release(void)
+{
+    g_ngl_scratch_pool.closed = 1;
+    ngl_scratch_pool_free_unfenced();
+}
+
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -3071,8 +3277,32 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     double *d_radii = nullptr;
     double *d_source_pos = nullptr;
     bool query_bufs_on_device = false;
+    bool query_bufs_pooled = false;
+    struct NglPoolBorrowGuard {
+        int &flag;
+        bool active;
+        explicit NglPoolBorrowGuard(int &f) : flag(f), active(false) {}
+        void engage() {if(!active) {flag = 1; active = true;}}
+        void release() {if(active) {flag = 0; active = false;}}
+        ~NglPoolBorrowGuard() {
+            if(active) {
+                try {
+                    Kokkos::fence("ngl_pool_borrow_recover");
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "gpu_ngb_list_build: pool borrow recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                release();
+            }
+        }
+    } query_pool_guard(g_ngl_scratch_pool.query_in_use),
+      scratch_pool_guard(g_ngl_scratch_pool.scratch_in_use);
     auto free_query_bufs = [&](double *&r, double *&sp) {
-        if(query_bufs_on_device) {
+        if(query_bufs_pooled) {
+            sp = nullptr;
+            r  = nullptr;
+        } else if(query_bufs_on_device) {
             if(sp) {gizmo_gpu_free_device_unfenced(sp); sp = nullptr;}
             if(r)  {gizmo_gpu_free_device_unfenced(r);  r  = nullptr;}
         } else {
@@ -3081,13 +3311,19 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
     };
     if(gpu_gather_queries) {
-        d_radii = (double *) ngl_alloc_device(radii_bytes, "ngl_pairs_radii_dev");
-        d_source_pos = d_radii ? (double *) ngl_alloc_device(srcpos_bytes, "ngl_pairs_source_pos_dev") : nullptr;
-        if(d_radii && d_source_pos) {
+        if(ngl_scratch_pool_ensure_query((size_t)((num_active > 0) ? num_active : 1), &d_radii, &d_source_pos)) {
+            query_pool_guard.engage();
             query_bufs_on_device = true;
+            query_bufs_pooled    = true;
         } else {
-            if(d_source_pos) {gizmo_gpu_free_device(d_source_pos); d_source_pos = nullptr;}
-            if(d_radii)      {gizmo_gpu_free_device(d_radii);      d_radii      = nullptr;}
+            d_radii = (double *) ngl_alloc_device(radii_bytes, "ngl_pairs_radii_dev");
+            d_source_pos = d_radii ? (double *) ngl_alloc_device(srcpos_bytes, "ngl_pairs_source_pos_dev") : nullptr;
+            if(d_radii && d_source_pos) {
+                query_bufs_on_device = true;
+            } else {
+                if(d_source_pos) {gizmo_gpu_free_device(d_source_pos); d_source_pos = nullptr;}
+                if(d_radii)      {gizmo_gpu_free_device(d_radii);      d_radii      = nullptr;}
+            }
         }
     }
     if(!query_bufs_on_device) {
@@ -3172,7 +3408,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * per call and 2 KB strided writes: use persistent per-thread dense std::vector<int>
      * buffers with an L1-hot stack staging buffer, then scatter into exact-size gnl->neighbors.
      * Produces the exact same CSR offsets and neighbor order as the GPU path. */
-    constexpr int NGL_SCRATCH_STRIDE = 512;
+    /* NGL_SCRATCH_STRIDE (= 512) defined at file scope above for both build and scratch pool. */
     size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
     if(gizmo_gpu_default_space_is_host()) {
         int n_threads = 1;
@@ -3347,23 +3583,35 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
      * gas-per-rank), wrapping to negative int -> ~UINT64_MAX after promotion to size_t. */
     size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
-    int *d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
-    if(!d_scratch) {
-        free_query_bufs(d_radii, d_source_pos);
-        ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes);
-        return;
-    }
-    size_t counts_bytes = na_safe * sizeof(int);
-    int *d_counts  = (int *) ngl_alloc_device(counts_bytes, "ngl_pairs_counts");
-    if(!d_counts) {
-        free_query_bufs(d_radii, d_source_pos);
-        ngl_build_leave_empty(gnl, num_active, NULL, NULL, d_scratch, NULL, "the per-active neighbour counts", counts_bytes);
-        return;
+    size_t counts_bytes  = na_safe * sizeof(int);
+    int *d_scratch = nullptr;
+    int *d_counts  = nullptr;
+    bool scratch_pooled = false;
+    if(ngl_scratch_pool_ensure_scratch(na_safe, &d_scratch, &d_counts)) {
+        scratch_pool_guard.engage();
+        scratch_pooled = true;
+    } else {
+        d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
+        if(!d_scratch) {
+            free_query_bufs(d_radii, d_source_pos);
+            ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes);
+            return;
+        }
+        d_counts  = (int *) ngl_alloc_device(counts_bytes, "ngl_pairs_counts");
+        if(!d_counts) {
+            free_query_bufs(d_radii, d_source_pos);
+            ngl_build_leave_empty(gnl, num_active, NULL, NULL, d_scratch, NULL, "the per-active neighbour counts", counts_bytes);
+            return;
+        }
     }
 
-    /* Drain any prior async GPU work before the passes below. */
-    Kokkos::fence();
-    /* Fused single pass: BVH walk + write neighbors into per-particle scratchpad */
+    /* Drain any prior async GPU work before the passes below. When query_bufs_on_device is
+     * true, ngb_gather_queries (parallel_reduce into host scalar bad_ti_cnt) already
+     * synchronized the default execution space immediately above. */
+    if(!query_bufs_on_device) {Kokkos::fence();}
+    /* Fused single pass: BVH walk + write neighbors into per-particle scratchpad.
+     * Submitted on the same default execution space as ngb_offsets_scan below; the scan's
+     * host scalar reduction synchronizes both passes without an extra mid-build fence. */
     {
         int *scratch = d_scratch;
         int *counts = d_counts;
@@ -3394,8 +3642,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         if(lanes_per_query > 1 && rows >= 1) {
             const int league = (num_active + rows - 1) / rows;
             Kokkos::parallel_for("ngb_fused_rows", Kokkos::TeamPolicy<>(league, rows, lanes_per_query), fused_rows);
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("ngb_fused_rows", num_active);
         } else {
             Kokkos::parallel_for("ngb_fused", num_active, KOKKOS_LAMBDA(int aa) {
                 double h_i = radii[aa] * sr_fac;
@@ -3404,8 +3650,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                                &scratch[(size_t)aa * NGL_SCRATCH_STRIDE], NGL_SCRATCH_STRIDE);
                 counts[aa] = cnt;
             });
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("ngb_fused", num_active);
         }
     }
 
@@ -3420,6 +3664,15 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 if(final) offsets[aa] = update;
                 update += v;
             }, total_ll);
+    }
+    if(gizmo_gpu_check_last_error("ngb_fused_and_scan", num_active) != 0) {
+        if(!scratch_pooled) {
+            gizmo_gpu_free_device_unfenced(d_counts);
+            gizmo_gpu_free_device_unfenced(d_scratch);
+        }
+        free_query_bufs(d_radii, d_source_pos);
+        ngl_leave_csr_empty(gnl, num_active);
+        return;
     }
     if(total_ll < 0 || (uint64_t)total_ll > (uint64_t)(SIZE_MAX / sizeof(int))) {
         fprintf(stderr,
@@ -3438,24 +3691,57 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         int k = 1;
         while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
         *fit_sources = k;
-        gizmo_gpu_free_device_unfenced(d_counts);
-        gizmo_gpu_free_device_unfenced(d_scratch);
+        if(!scratch_pooled) {
+            gizmo_gpu_free_device_unfenced(d_counts);
+            gizmo_gpu_free_device_unfenced(d_scratch);
+        }
+        scratch_pool_guard.release();
         free_query_bufs(d_radii, d_source_pos);
+        query_pool_guard.release();
         ngl_leave_csr_empty(gnl, num_active);
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
     }
 
-    /* Allocate CSR neighbors array (length is 64-bit; element type stays int) */
+    /* Allocate CSR neighbors array (length is 64-bit; element type stays int).
+     * If allocation fails while borrowing persistent scratch/query pools, release the
+     * borrowed pools (offsets[] and total are already finalized) and retry; on success,
+     * fill neighbors[] directly via the BVH search (reading P_shared directly if the
+     * pooled query buffers were also reclaimed). */
     size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
     gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+    bool direct_rewalk_csr = false;
+    if(!gnl->neighbors && (scratch_pooled || query_bufs_pooled)) {
+        if(scratch_pooled) {
+            scratch_pool_guard.release();
+            d_scratch = nullptr;
+            d_counts  = nullptr;
+            direct_rewalk_csr = true;
+        }
+        gpu_ngb_build_scratch_trim_if_idle();
+        gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+        if(!gnl->neighbors && query_bufs_pooled) {
+            query_pool_guard.release();
+            d_radii = nullptr;
+            d_source_pos = nullptr;
+            query_bufs_on_device = false;
+            query_bufs_pooled = false;
+            direct_rewalk_csr = true;
+            gpu_ngb_build_scratch_trim_if_idle();
+            gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+        }
+    }
     if(!gnl->neighbors) {
         free_query_bufs(d_radii, d_source_pos);
-        ngl_build_leave_empty(gnl, num_active, NULL, NULL, d_scratch, d_counts, "the CSR neighbour list", neighbors_bytes);
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL,
+                              scratch_pooled ? NULL : d_scratch,
+                              scratch_pooled ? NULL : d_counts,
+                              "the CSR neighbour list", neighbors_bytes);
         return;
     }
 
-    /* Compact: copy from per-particle scratchpad into dense CSR neighbors[]. */
+    /* Compact: copy from per-particle scratchpad into dense CSR neighbors[], or re-walk directly
+     * if the pooled scratchpad (and optionally query buffers) was reclaimed above for neighbors[]. */
     {
         int *scratch = d_scratch;
         int *counts = d_counts;
@@ -3466,17 +3752,30 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         double j_rad_scale = j_kernel_radius_scale;
         const double *radii = d_radii;
         const double *src_pos = d_source_pos;
+        const int *d_act_k = gnl->d_active;
+        const struct particle_data *P_dev_k = P_shared;
+        const mode_b_radius_policy_t pol_k = radius_policy;
         const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+        const bool rewalk_all = direct_rewalk_csr;
         Kokkos::parallel_for("ngb_compact", num_active, KOKKOS_LAMBDA(int aa) {
-            int n = counts[aa];
             int64_t dst = offsets[aa];
-            if(n <= NGL_SCRATCH_STRIDE) {
+            int n = rewalk_all ? (int)(offsets[aa + 1] - dst) : counts[aa];
+            if(!rewalk_all && n <= NGL_SCRATCH_STRIDE) {
                 size_t src = (size_t)aa * NGL_SCRATCH_STRIDE;
                 for(int k = 0; k < n; k++) neighbors[dst + k] = scratch[src + k];
-            } else {
-                /* Overflow path: re-walk BVH writing directly into neighbors[] */
-                double h_i = radii[aa] * sr_fac;
-                double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+            } else if(n > 0) {
+                /* Overflow or reclaimed-pool path: re-walk BVH writing directly into neighbors[] */
+                double h_i, pos_i[3];
+                if(radii && src_pos) {
+                    h_i = radii[aa] * sr_fac;
+                    pos_i[0] = src_pos[aa*3+0]; pos_i[1] = src_pos[aa*3+1]; pos_i[2] = src_pos[aa*3+2];
+                } else {
+                    const int i = d_act_k[aa];
+                    h_i = nlr_particle_symmetric_radius(P_dev_k[i], pol_k) * sr_fac;
+                    pos_i[0] = (double) P_dev_k[i].Pos[0];
+                    pos_i[1] = (double) P_dev_k[i].Pos[1];
+                    pos_i[2] = (double) P_dev_k[i].Pos[2];
+                }
                 sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n);
             }
         });
@@ -3484,9 +3783,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         gizmo_gpu_check_last_error("ngb_compact", num_active);
     }
 
-    /* Free temporaries (stream already fenced above). */
-    gizmo_gpu_free_device_unfenced(d_scratch);
-    gizmo_gpu_free_device_unfenced(d_counts);
+    /* Free temporaries (stream already fenced above) and release scratch borrow cleanly. */
+    if(!scratch_pooled) {
+        gizmo_gpu_free_device_unfenced(d_scratch);
+        gizmo_gpu_free_device_unfenced(d_counts);
+    }
+    scratch_pool_guard.release();
     }
 
 
@@ -3507,8 +3809,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         double *radii;
         double *src_pos;
         bool on_device;
+        bool pooled;
         void release() {
-            if(on_device) {
+            if(pooled) {
+                src_pos = NULL;
+                radii   = NULL;
+            } else if(on_device) {
                 if(src_pos) {gizmo_gpu_free_device_unfenced(src_pos); src_pos = NULL;}
                 if(radii)   {gizmo_gpu_free_device_unfenced(radii);   radii   = NULL;}
             } else {
@@ -3517,7 +3823,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             }
         }
         ~NglQueryStagingGuard() {release();}
-    } query_staging_guard{d_radii, d_source_pos, query_bufs_on_device};
+    } query_staging_guard{d_radii, d_source_pos, query_bufs_on_device, query_bufs_pooled};
     const integertime time1 = t_now;
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;
@@ -3582,12 +3888,29 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             ghost_write_detector_resnapshot_after_lazy_drift();
         }
         if(need_trim) {
-            ngl_trim_rows_to_exact(gnl, ngb_host, num_active, d_source_pos, d_radii, search_radius_factor,
+            std::vector<double> trim_r_host, trim_sp_host;
+            const double *trim_r  = d_radii;
+            const double *trim_sp = d_source_pos;
+            if(!trim_r || !trim_sp || query_bufs_on_device) {
+                trim_r_host.resize((size_t) num_active);
+                trim_sp_host.resize((size_t) num_active * 3ULL);
+                for(int aa = 0; aa < num_active; aa++) {
+                    const int i = active_indices_host[aa];
+                    trim_r_host[(size_t) aa] = nlr_particle_symmetric_radius(P[i], radius_policy);
+                    trim_sp_host[(size_t) aa * 3ULL + 0] = (double) P[i].Pos[0];
+                    trim_sp_host[(size_t) aa * 3ULL + 1] = (double) P[i].Pos[1];
+                    trim_sp_host[(size_t) aa * 3ULL + 2] = (double) P[i].Pos[2];
+                }
+                trim_r  = trim_r_host.data();
+                trim_sp = trim_sp_host.data();
+            }
+            ngl_trim_rows_to_exact(gnl, ngb_host, num_active, trim_sp, trim_r, search_radius_factor,
                                    search_mode, type_bitmask, radius_policy, j_kernel_radius_scale, P_shared,
                                    walk_ghosts ? ghost_base : num_total);
         }
     }
     query_staging_guard.release();
+    query_pool_guard.release();
 
     /* Release this call's own index now, so its fence and frees are charged to this
      * build (the release at scope exit then finds nothing to do). */

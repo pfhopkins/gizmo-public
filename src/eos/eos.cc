@@ -204,63 +204,32 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
     cell[i].Zeta_BulkViscosity = zeta_v;
 #endif
 #else
-    /* estimate local turbulent diffusion coefficient from velocity gradients using Smagorinsky mixing model:
-     we do this after slope-limiting to prevent the estimated velocity gradients from being unphysically large */
-    double h_turb = pp[i].Get_Particle_Size() * All.cf_atime; // physical
-    if(h_turb > 0)
-    {
-        // overall normalization //
-        double C_Smagorinsky_Lilly = 0.15; // this is the standard Smagorinsky-Lilly constant, calculated from Kolmogorov theory: should be 0.1-0.2 //
-        double turb_prefactor = 0.25 * All.TurbDiffusion_Coefficient * C_Smagorinsky_Lilly*C_Smagorinsky_Lilly * sqrt(2.0);
-        // then scale with inter-particle spacing //
-        turb_prefactor *= h_turb*h_turb;
-        // calculate frobenius norm of symmetric shear velocity gradient tensor //
-        double shear_factor = sqrt((1./2.)*((cell[i].Gradients.Velocity[1][0]+cell[i].Gradients.Velocity[0][1]) *
-                                            (cell[i].Gradients.Velocity[1][0]+cell[i].Gradients.Velocity[0][1]) +
-                                            (cell[i].Gradients.Velocity[2][0]+cell[i].Gradients.Velocity[0][2]) *
-                                            (cell[i].Gradients.Velocity[2][0]+cell[i].Gradients.Velocity[0][2]) +
-                                            (cell[i].Gradients.Velocity[2][1]+cell[i].Gradients.Velocity[1][2]) *
-                                            (cell[i].Gradients.Velocity[2][1]+cell[i].Gradients.Velocity[1][2])) +
-                                   (2./3.)*((cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[0][0] +
-                                             cell[i].Gradients.Velocity[1][1]*cell[i].Gradients.Velocity[1][1] +
-                                             cell[i].Gradients.Velocity[2][2]*cell[i].Gradients.Velocity[2][2]) -
-                                            (cell[i].Gradients.Velocity[1][1]*cell[i].Gradients.Velocity[2][2] +
-                                             cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[1][1] +
-                                             cell[i].Gradients.Velocity[0][0]*cell[i].Gradients.Velocity[2][2])));
-        // slope-limit and convert to physical units //
-        double shearfac_max = 0.5 * sqrt(cell[i].VelPred[0]*cell[i].VelPred[0]+cell[i].VelPred[1]*cell[i].VelPred[1]+cell[i].VelPred[2]*cell[i].VelPred[2]) / h_turb;
-        shear_factor = DMIN(shear_factor , shearfac_max * All.cf_atime) * All.cf_a2inv; // physical
-        int u, v; double trace = 0;
-        shearfac_max = 0.5 * sqrt(cell[i].Velocity_bar[0] * cell[i].Velocity_bar[0] + cell[i].Velocity_bar[1] * cell[i].Velocity_bar[1]+cell[i].Velocity_bar[2] * cell[i].Velocity_bar[2]) * All.cf_atime / h_turb;
-        for (u = 0; u < 3; u++) {
-            for (v = 0; v < 3; v++) {
-                if (cell[i].VelShear_bar[u][v] < 0) {cell[i].VelShear_bar[u][v] = DMAX(cell[i].VelShear_bar[u][v], -shearfac_max);}
-                else {cell[i].VelShear_bar[u][v] = DMIN(cell[i].VelShear_bar[u][v], shearfac_max);}
-                if (u == v) {trace += cell[i].VelShear_bar[u][u];}}}
-        /* If it was already trace-free, don't zero out the diagonal components */
-        if (trace != 0 && NUMDIMS > 1) {for (u = 0; u < NUMDIMS; u++) {cell[i].VelShear_bar[u][u] -= 1.0 / NUMDIMS * trace;}}
-        for (u = 0; u < 3; u++) { /* Don't want to recalculate these a bunch later on, so save them */
-            cell[i].Velocity_hat[u] *= All.TurbDynamicDiffSmoothing;
-            for (v = 0; v < 3; v++) {cell[i].MagShear_bar += cell[i].VelShear_bar[u][v] * cell[i].VelShear_bar[u][v];}}
-        cell[i].MagShear = sqrt(2.0) * shear_factor / All.cf_a2inv; // Don't want this physical
-        cell[i].MagShear_bar = DMIN(sqrt(2.0 * cell[i].MagShear_bar), shearfac_max); turb_prefactor /= 0.25;
-        // ok, combine to get the diffusion coefficient //
-        cell[i].TD_DiffCoeff = turb_prefactor * shear_factor; // physical
-    } else {
-        cell[i].TD_DiffCoeff = 0;
-    }
+    double td_diff = 0.0;
+    double *kappa_ptr = NULL, *eta_ptr = NULL, *zeta_ptr = NULL;
 #ifdef TURB_DIFF_ENERGY
-#if !defined(CONDUCTION_SPITZER)
-    cell[i].Kappa_Conduction = 0;
-#endif
-    cell[i].Kappa_Conduction += All.ConductionCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
+    double kappa_c = cell[i].Kappa_Conduction;
+    kappa_ptr = &kappa_c;
 #endif
 #ifdef TURB_DIFF_VELOCITY
-#if !defined(VISCOSITY_BRAGINSKII)
-    cell[i].Eta_ShearViscosity = 0; cell[i].Zeta_BulkViscosity = 0;
+    double eta_v = cell[i].Eta_ShearViscosity;
+    double zeta_v = cell[i].Zeta_BulkViscosity;
+    eta_ptr = &eta_v;
+    zeta_ptr = &zeta_v;
 #endif
-    cell[i].Eta_ShearViscosity += All.ShearViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
-    cell[i].Zeta_BulkViscosity += All.BulkViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
+    const Vec3<double> vel_pred = cell[i].VelPred;
+    const Vec3<double> vel_bar  = cell[i].Velocity_bar;
+    compute_turb_diff_dynamic_coeffs_impl(cell[i].Density, pp[i].Get_Particle_Size(), vel_pred, vel_bar,
+                                          cell[i].Gradients.Velocity,
+                                          cell[i].VelShear_bar, cell[i].Velocity_hat,
+                                          &cell[i].MagShear, &cell[i].MagShear_bar,
+                                          &td_diff, kappa_ptr, eta_ptr, zeta_ptr);
+    cell[i].TD_DiffCoeff = td_diff;
+#ifdef TURB_DIFF_ENERGY
+    cell[i].Kappa_Conduction = kappa_c;
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    cell[i].Eta_ShearViscosity = eta_v;
+    cell[i].Zeta_BulkViscosity = zeta_v;
 #endif
 #endif /* !TURB_DIFF_DYNAMIC */
 }

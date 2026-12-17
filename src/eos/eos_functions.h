@@ -1560,3 +1560,76 @@ static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
     (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
 }
 #endif
+
+#if defined(TURB_DIFFUSION) && defined(TURB_DIFF_DYNAMIC)
+static KOKKOS_INLINE_FUNCTION void compute_turb_diff_dynamic_coeffs_impl(
+    double density, double particle_size, const Vec3<double>& vel_pred, const Vec3<double>& vel_bar,
+    const Mat3<MyDouble>& grad_v,
+    Mat3<MyDouble>& vel_shear_bar_inout, Vec3<MyDouble>& vel_hat_inout,
+    MyDouble *mag_shear_out, MyDouble *mag_shear_bar_inout,
+    double *td_diff_out, double *kappa_cond_inout, double *eta_visc_inout, double *zeta_visc_inout)
+{
+    double td_diff = 0.0;
+    const double h_turb = particle_size * All.cf_atime;
+    if(h_turb > 0) {
+        const double C_Smagorinsky_Lilly = 0.15;
+        double turb_prefactor = 0.25 * All.TurbDiffusion_Coefficient * C_Smagorinsky_Lilly * C_Smagorinsky_Lilly * sqrt(2.0);
+        turb_prefactor *= h_turb * h_turb;
+        double shear_factor = sqrt((1. / 2.) * ((grad_v[1][0] + grad_v[0][1]) * (grad_v[1][0] + grad_v[0][1]) +
+                                                (grad_v[2][0] + grad_v[0][2]) * (grad_v[2][0] + grad_v[0][2]) +
+                                                (grad_v[2][1] + grad_v[1][2]) * (grad_v[2][1] + grad_v[1][2])) +
+                                   (2. / 3.) * ((grad_v[0][0] * grad_v[0][0] +
+                                                 grad_v[1][1] * grad_v[1][1] +
+                                                 grad_v[2][2] * grad_v[2][2]) -
+                                                (grad_v[1][1] * grad_v[2][2] +
+                                                 grad_v[0][0] * grad_v[1][1] +
+                                                 grad_v[0][0] * grad_v[2][2])));
+        double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
+        shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        double trace = 0.0;
+        shearfac_max = 0.5 * sqrt(vel_bar[0] * vel_bar[0] + vel_bar[1] * vel_bar[1] + vel_bar[2] * vel_bar[2]) * All.cf_atime / h_turb;
+        for(int u = 0; u < 3; u++) {
+            for(int v = 0; v < 3; v++) {
+                if(vel_shear_bar_inout[u][v] < 0) { vel_shear_bar_inout[u][v] = DMAX((double)vel_shear_bar_inout[u][v], -shearfac_max); }
+                else                              { vel_shear_bar_inout[u][v] = DMIN((double)vel_shear_bar_inout[u][v],  shearfac_max); }
+                if(u == v) { trace += vel_shear_bar_inout[u][u]; }
+            }
+        }
+        if(trace != 0 && NUMDIMS > 1) {
+            for(int u = 0; u < NUMDIMS; u++) { vel_shear_bar_inout[u][u] -= (1.0 / NUMDIMS) * trace; }
+        }
+        double mag_bar = (double)(*mag_shear_bar_inout);
+        for(int u = 0; u < 3; u++) {
+            vel_hat_inout[u] *= All.TurbDynamicDiffSmoothing;
+            for(int v = 0; v < 3; v++) {
+                mag_bar += (double)vel_shear_bar_inout[u][v] * (double)vel_shear_bar_inout[u][v];
+            }
+        }
+        *mag_shear_out       = sqrt(2.0) * shear_factor / All.cf_a2inv;
+        *mag_shear_bar_inout = DMIN(sqrt(2.0 * mag_bar), shearfac_max);
+        turb_prefactor /= 0.25;
+        td_diff = turb_prefactor * shear_factor;
+    }
+    if(td_diff_out != NULL) { *td_diff_out = td_diff; }
+    const double td_diff_stored = (double)(MyFloat)td_diff;
+#ifdef TURB_DIFF_ENERGY
+    if(kappa_cond_inout != NULL) {
+#if !defined(CONDUCTION_SPITZER)
+        *kappa_cond_inout = 0.0;
+#endif
+        *kappa_cond_inout += All.ConductionCoeff * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    if(eta_visc_inout != NULL && zeta_visc_inout != NULL) {
+#if !defined(VISCOSITY_BRAGINSKII)
+        *eta_visc_inout = 0.0;
+        *zeta_visc_inout = 0.0;
+#endif
+        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff_stored * density * All.cf_a3inv;
+        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+    (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
+}
+#endif

@@ -425,6 +425,7 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gradients_dev_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= gpu_ngb_build_scratch_trim_if_idle();
     trimmed |= gpu_gravtree_hbm_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= gx_device_receiver_trim_if_idle();

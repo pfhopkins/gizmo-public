@@ -64,7 +64,7 @@
  * coherent GPUs with device_reads_in_place()==1). Excludes only genuinely
  * host-only optional modules so every excluded config runs the untouched
  * host path with zero overhead. */
-#if !defined(KERNEL_CRK_FACES) && !defined(TURB_DIFF_DYNAMIC) \
+#if !defined(KERNEL_CRK_FACES) \
  && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && (defined(CHIMES) || defined(COOL_GRACKLE))) \
  && !defined(HYDRO_SPH) && !defined(MHD_BATTERY_MECHANISMS) \
  && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \

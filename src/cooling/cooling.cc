@@ -285,6 +285,11 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #endif
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#define COOLING_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
+#else
+#define COOLING_NOINLINE_FUNCTION KOKKOS_FUNCTION
+#endif
 struct CoolingShockDebit {
     double energy = 0.;
     double heating_rate_before_debit = 0.;
@@ -311,7 +316,7 @@ COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, dou
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-KOKKOS_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
+COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -2408,8 +2413,8 @@ struct CoolingCRHeatCache {
     double rt_ion_n_gamma[N_RT_FREQ_BINS];
 #endif
 };
-static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
-static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
 #endif
 
 /* returns new internal energy per unit mass.
@@ -2985,7 +2990,7 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 #endif // CHIMES / EOS_SUBSTELLAR_ISM
 
 #ifndef CHIMES
-static KOKKOS_FUNCTION
+static COOLING_NOINLINE_FUNCTION
 double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
 {
     double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
@@ -3028,7 +3033,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     return CoolingRate_cached(logT, rho, n_elec_guess, n_elec_eval, target, pp, cell, nullptr);
 }
 
-static KOKKOS_FUNCTION
+static COOLING_NOINLINE_FUNCTION
 double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
 {
     (void)cr_cache;
@@ -4151,7 +4156,7 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 }
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
-KOKKOS_FUNCTION
+COOLING_NOINLINE_FUNCTION
 static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt)
 {
     if(dtime_cgs <= 0) {return;}
@@ -4979,6 +4984,10 @@ static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_final
 extern void density_hbm_gas_mirror_release(void);
 extern void gx_device_receiver_release(void);
 extern "C" void gpu_let_install_ring_release(void);
+extern "C" void gpu_ngb_build_scratch_release(void);
+#ifdef TURB_DRIVING
+extern "C" void turb_driving_gpu_release(void);
+#endif
 void gizmo_kokkos_finalize(void)
 {
     /* Idempotent: safe even if an early exit reaches here before init or twice. */
@@ -5047,6 +5056,10 @@ void gizmo_kokkos_finalize(void)
     gpu_gravtree_tables_release();
     force_tree_release_retained();
     gpu_let_install_ring_release();
+    gpu_ngb_build_scratch_release();
+#ifdef TURB_DRIVING
+    turb_driving_gpu_release();
+#endif
     gpu_gravity_tree_release();
     gpu_leaf_mirror_release();
     gpu_morton_release();

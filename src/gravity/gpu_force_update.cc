@@ -662,6 +662,14 @@ extern "C" void gpu_force_update_tree(void)
                 mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev);
             }
         }
+        /* GravHostTreeView carries dp[] and bitflags for every kicked node (not only vmax raises). */
+        if(grav_host_tree_is_active() && num_active > 0) {
+            if(bring_chains_only && !flags_dev[1] && claim_list_dev && flags_dev[0] > 0) {
+                grav_host_tree_sync_nodes_from_device(claim_list_dev, flags_dev[0], claim_list_dev);
+            } else {
+                grav_host_tree_invalidate();
+            }
+        }
 
         /* The kernel clamps its writes to the DomainList slice, so a count past
          * that slice would hand the exchange indices it never wrote. One claim

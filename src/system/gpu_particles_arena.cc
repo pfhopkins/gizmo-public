@@ -1719,6 +1719,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= gpu_ngb_build_scratch_trim_if_idle();
         trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= gpu_hmax_gather_trim_if_idle();
     trimmed |= density_gpu_pools_trim_if_idle();
@@ -1824,6 +1825,7 @@ static int trim_device_pools_if_idle(void)
     trimmed |= transport_substep_kick_pool_trim_if_idle();
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= gpu_ngb_build_scratch_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= gpu_hmax_gather_trim_if_idle();
     trimmed |= density_gpu_pools_trim_if_idle();
@@ -1927,6 +1929,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_kick_pool_trim_if_idle();
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
+        (void) gpu_ngb_build_scratch_trim_if_idle();
             (void) gpu_pm_pool_trim_if_idle();
         (void) gpu_hmax_gather_trim_if_idle();
         (void) density_gpu_pools_trim_if_idle();
@@ -1953,6 +1956,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) transport_substep_kick_pool_trim_if_idle();
         (void) transport_substep_geom_pool_trim_if_idle();
         (void) gpu_let_install_ring_trim_if_idle();
+        (void) gpu_ngb_build_scratch_trim_if_idle();
         (void) gpu_pm_pool_trim_if_idle();
         (void) gpu_hmax_gather_trim_if_idle();
         (void) density_gpu_pools_trim_if_idle();

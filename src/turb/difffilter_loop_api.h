@@ -54,9 +54,17 @@ struct temporary_data_dyndiff {
  *   dddp[] (the caller's DynamicDiffDataPasser, length N_gas, indexed by
  *   particle index). Replaces dynamicdiff_evaluate_gpu().
  * -------------------------------------------------------------------------- */
+void difffilter_vel_preloop_gpu_or_omp(void);
 void difffilter_vel_calc_gpu_toplevel(void);
+struct temporary_data_dyndiff *dynamicdiff_alloc_passer(int n_gas, int *on_shared_out);
+void dynamicdiff_free_passer(struct temporary_data_dyndiff *ptr, int on_shared);
+void dynamicdiff_init_passer_gpu_or_omp(struct temporary_data_dyndiff *dddp, int dddp_on_shared);
+void dynamicdiff_postloop_solve_gpu_or_omp(int dynamic_iteration,
+                                           struct temporary_data_dyndiff *dddp,
+                                           int dddp_on_shared);
 void dynamicdiff_gpu_toplevel(int dynamic_iteration,
-                              struct temporary_data_dyndiff *dddp);
+                              struct temporary_data_dyndiff *dddp,
+                              int dddp_on_shared = 0);
 
 #endif /* TURB_DIFF_DYNAMIC */
 #endif /* DIFFFILTER_LOOP_API_H */

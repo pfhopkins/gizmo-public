@@ -409,5 +409,125 @@ int gpu_nextnode_thread(void);
 }
 #endif
 
+/* ============================================================================
+ * Compact read-only host-DRAM mirror of local + foreign LET gravity nodes for
+ * host gravity walks (force_treeevaluate + force_treeevaluate_ewald_correction)
+ * when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places canonical Nodes[]/Extnodes[]
+ * in device HBM. Zero allocation on CPU-only or host-placed GPU builds; lazily
+ * GPU-packed into GIZMO_KOKKOS_PINNED_HOST_SPACE (0 B device HBM, zero
+ * MPI_Allreduce on rank-local lazy path) and read without mutating canonical
+ * Nodes[]/Extnodes[] (read-only SSOT node_motion_prediction).
+ * ========================================================================== */
+struct alignas(64) GravHostNode {
+    /* Cache line 0 (64 B): hot opening-criterion geometry + monopole */
+    double center[3];
+    double len;
+    double s[3];
+    double mass;
+    /* Cache line 1 (64 B): traversal, drift clock, kick check, foreign-leaf identity */
+    double maxsoft;
+    double vmax;
+    integertime ti_current;
+    integertime ti_lastkicked;
+    int nextnode;
+    int sibling;
+    unsigned int bitflags;
+    int fl_tag;
+    int fl_type;
+    int pad_;
+    double fl_soft;
+    /* Cache line 2+: velocity/kick motion + optional physics payloads */
+    double fl_zeta;
+    double vs[3];
+    double dp[3];
+    long N_part;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    MyIDType fl_id;
+#endif
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    MyFloat gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    MyFloat stellar_lum[N_RT_FREQ_BINS];
+#ifdef CHIMES_STELLAR_FLUXES
+    double chimes_stellar_lum_G0[CHIMES_LOCAL_UV_NBINS];
+    double chimes_stellar_lum_ion[CHIMES_LOCAL_UV_NBINS];
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    Vec3<MyFloat>  rt_source_lum_s;
+    Vec3<MyFloat>  rt_source_lum_vs;
+    Vec3<MyDouble> rt_source_lum_dp;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    MyFloat       sink_lum;
+    Vec3<MyFloat> sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    MyFloat cr_injection;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    MyFloat       sink_mass;
+    Vec3<MyFloat> sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    Vec3<MyFloat>  sink_vel;
+    Vec3<MyDouble> sink_dp;
+    int            N_SINK;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    Vec3<MyFloat> sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    MyFloat MaxFeedbackVel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyFloat        mass_dm;
+    Vec3<MyFloat>  s_dm;
+    Vec3<MyFloat>  vs_dm;
+    Vec3<MyDouble> dp_dm;
+#endif
+};
+
+struct GravHostTreeView {
+    const GravHostNode *nodes;
+    int tree_base;
+    int max_nodes;
+    int num_local;
+    int num_foreign;
+};
+
+static inline const GravHostNode *grav_host_node_ptr(const GravHostTreeView *gv, int no)
+{
+    if(!gv || !gv->nodes) {return NULL;}
+    const int off = no - gv->tree_base;
+    if(off >= 0 && off < gv->num_local) {return &gv->nodes[off];}
+    const int foff = off - gv->max_nodes;
+    if(foff >= 0 && foff < gv->num_foreign) {return &gv->nodes[gv->num_local + foff];}
+    return NULL;
+}
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void grav_host_tree_ensure_built(int host_candidates);
+const struct GravHostTreeView *grav_host_tree_view_if_ready(void);
+int  grav_host_tree_is_active(void);
+void grav_host_tree_invalidate(void);
+void grav_host_tree_free(void);
+void grav_host_tree_sync_node(int no);
+void grav_host_tree_sync_nodes(const int *nodes, int n);
+void grav_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host);
+void grav_host_tree_set_nextnode(int no, int new_nextnode);
+void grav_host_tree_set_sibling(int no, int new_sibling);
+void grav_host_tree_set_bitflags(int no, unsigned int new_bitflags);
+void grav_host_tree_set_foreign_leaf_tag(int no, int new_tag);
+#ifdef __cplusplus
+}
+#endif
+
 
 #endif /* GIZMO_GPU_GRAVITY_TREE_H */

@@ -3152,6 +3152,85 @@ inline GravWalkLeafSource grav_walk_leaf_source(int i, const GravWalkLeafState &
  * the diagnostics it noted stand). On 1, ninter_out[m] holds each member's interaction count.
  * workspace is this thread's block of force_treewalk_workspace_bytes_per_thread(cap) bytes;
  * n_targets <= cap. */
+/* Read-only node geometry/velocity prediction from compact host-DRAM GravHostNode.
+ * Matches force_drift_node() and gpu_grav_node_motion_at() identically without
+ * mutating device-resident Nodes[]/Extnodes[], taking drift locks, or dirtying
+ * the device SoA mirror. Returns 0 on success, 1 if node_ti > ti_Current, or 2
+ * if a kicked node behind ti_Current violates Ti_lastkicked == Ti_current. */
+static inline int grav_host_predict_node(const GravHostNode &hn,
+                                         integertime ti_Current,
+                                         const DriftKickTableView &drift_tables,
+                                         integertime &last_ti,
+                                         double &last_dt_widen,
+                                         node_motion_prediction &m)
+{
+    for(int j = 0; j < 3; j++) {
+        m.s_[j]  = (MyFloat) hn.s[j];
+        m.vs_[j] = (MyFloat) hn.vs[j];
+        m.dp_[j] = 0;
+    }
+    m.len_  = (MyFloat) hn.len;
+    m.mass_ = hn.mass;
+    m.vmax_ = hn.vmax;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    for(int j = 0; j < 3; j++) {
+        m.rt_s_[j]  = hn.rt_source_lum_s[j];
+        m.rt_vs_[j] = hn.rt_source_lum_vs[j];
+        m.rt_dp_[j] = 0;
+    }
+    m.lum_tot_ = 0;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    for(int j = 0; j < 3; j++) {
+        m.s_dm_[j]  = hn.s_dm[j];
+        m.vs_dm_[j] = hn.vs_dm[j];
+        m.dp_dm_[j] = 0;
+    }
+    m.mass_dm_ = (double) hn.mass_dm;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    for(int j = 0; j < 3; j++) {
+        m.sink_pos_[j] = hn.sink_pos[j];
+        m.sink_vel_[j] = hn.sink_vel[j];
+        m.sink_dp_[j]  = 0;
+    }
+    m.sink_mass_ = (double) hn.sink_mass;
+#endif
+    const integertime node_ti = hn.ti_current;
+    if(node_ti == ti_Current) {return 0;}
+    if(node_ti > ti_Current)  {return 1;}
+
+    if(hn.bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) {
+        if(hn.ti_lastkicked != node_ti) {return 2;}
+        for(int j = 0; j < 3; j++) {m.dp_[j] = (MyDouble) hn.dp[j];}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        for(int j = 0; j < 3; j++) {m.rt_dp_[j] = hn.rt_source_lum_dp[j];}
+        {double l = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {l += (double) hn.stellar_lum[b];} m.lum_tot_ = l;}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        for(int j = 0; j < 3; j++) {m.dp_dm_[j] = hn.dp_dm[j];}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        for(int j = 0; j < 3; j++) {m.sink_dp_[j] = hn.sink_dp[j];}
+#endif
+        node_motion_fold_kick(m);
+    }
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    const double dilation = node_timestep_dilation_factor_at(Vec3<double>{(double) m.s_[0], (double) m.s_[1], (double) m.s_[2]});
+    double dt_drift, dt_widen;
+    node_motion_intervals(node_ti, ti_Current, dilation, &drift_tables, dt_drift, dt_widen);
+#else
+    if(node_ti != last_ti) {
+        last_ti = node_ti;
+        last_dt_widen = get_drift_factor_impl(node_ti, ti_Current, 1.0, &drift_tables);
+    }
+    const double dt_drift = last_dt_widen;
+    const double dt_widen = last_dt_widen;
+#endif
+    node_motion_advance(m, dt_drift, dt_widen);
+    return 0;
+}
+
 int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_out, void *workspace,
                        int *exportflag, int *exportnodecount, int *exportindex)
 {
@@ -3215,6 +3294,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     TreeLeafDirtyBatch dirty_leaves;
     int n_records = 0;
     const ModeBHostTreeView *hv_grav = mode_b_host_tree_view_if_ready();
+    const GravHostTreeView  *gv_grav = grav_host_tree_view_if_ready();
+    integertime ght_last_ti = -1;
+    double ght_last_dt_widen = 0.0;
     int shadow_n = 0;
     const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     const int *nextnode_host = (hv_grav && hv_grav->nextnode) ? hv_grav->nextnode : Nextnode;
@@ -3605,24 +3687,101 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 }
                 else /* we have an internal node the traversal accepted */
                 {
-                    struct NODE *nop = &Nodes[no];
-                    if(nop->Ti_current != ti_Current) {endrun(90001052);}   /* accepted during traversal, which drifted it */
+                    const GravHostNode *ghn = grav_host_node_ptr(gv_grav, no);
+                    node_motion_prediction ght_pred;
+                    struct NODE *nop = ghn ? NULL : &Nodes[no];
                     int in_foreign = (no >= treeBase + maxNodes && no < treeBase + maxNodes + maxForeignNodes);
-                    /* Foreign-leaf identity lookup (host sidecar; foreign_slot = no-(treeBase+maxNodes),
-                     * EXPLICIT and bounds-checked -- not the node index no-treeBase). */
                     int    fl_tag = 0, fl_type = -1;
                     double fl_zeta = 0.0, fl_soft = 0.0;
-                    if(in_foreign && ForeignLeafTag) {
-                        int fs = no - (treeBase + maxNodes);
-                        if(fs >= 0 && fs < AllocatedForeignNodes) {
-                            fl_tag  = ForeignLeafTag[fs];
-                            fl_type = ForeignLeafType[fs];
-                            fl_zeta = (double) ForeignLeafZeta[fs];
-                            fl_soft = (double) ForeignLeafSoft[fs];
+                    unsigned int node_bf = 0;
+                    Vec3<double> node_s;
+                    Vec3<double> node_vs_val{0, 0, 0};
+                    double node_maxsoft = 0.0;
+                    long node_npart = 0;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                    Vec3<double> node_rt_s{0, 0, 0};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                    Vec3<double> node_s_dm{0, 0, 0};
+                    double node_mass_dm = 0.0;
+#endif
+#ifdef SINK_CALC_DISTANCES
+                    double node_sink_mass = 0.0;
+                    Vec3<double> node_sink_pos{0, 0, 0};
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
+                    Vec3<double> node_sink_vel{0, 0, 0};
+#endif
+#endif
+                    if(ghn) {
+                        const int pred_rc = grav_host_predict_node(*ghn, ti_Current, drift_tables, ght_last_ti, ght_last_dt_widen, ght_pred);
+                        if(pred_rc == 1) {endrun(90001052);}
+                        else if(pred_rc == 2) {endrun(90001007);}
+                        fl_tag  = ghn->fl_tag;
+                        fl_type = ghn->fl_type;
+                        fl_zeta = ghn->fl_zeta;
+                        fl_soft = ghn->fl_soft;
+                        node_bf = ghn->bitflags;
+                        if(fl_tag != rec[irec].leaf_tag || grav_classify_node(in_foreign, fl_tag, ghn->nextnode, node_bf) != rec[irec].kind) {endrun(90001053);}
+                        mass         = ghn->mass;
+                        node_s       = Vec3<double>{(double) ght_pred.s_[0], (double) ght_pred.s_[1], (double) ght_pred.s_[2]};
+                        node_vs_val  = Vec3<double>{(double) ght_pred.vs_[0], (double) ght_pred.vs_[1], (double) ght_pred.vs_[2]};
+                        node_maxsoft = ghn->maxsoft;
+                        node_npart   = ghn->N_part;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                        node_rt_s    = Vec3<double>{(double) ght_pred.rt_s_[0], (double) ght_pred.rt_s_[1], (double) ght_pred.rt_s_[2]};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                        node_s_dm    = Vec3<double>{(double) ght_pred.s_dm_[0], (double) ght_pred.s_dm_[1], (double) ght_pred.s_dm_[2]};
+                        node_mass_dm = (double) ghn->mass_dm;
+#endif
+#ifdef SINK_CALC_DISTANCES
+                        node_sink_mass = (double) ghn->sink_mass;
+#ifdef SINK_NODE_MOTION_TRACKED
+                        node_sink_pos  = Vec3<double>{(double) ght_pred.sink_pos_[0], (double) ght_pred.sink_pos_[1], (double) ght_pred.sink_pos_[2]};
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
+                        node_sink_vel  = Vec3<double>{(double) ght_pred.sink_vel_[0], (double) ght_pred.sink_vel_[1], (double) ght_pred.sink_vel_[2]};
+#endif
+#else
+                        node_sink_pos  = ghn->sink_pos;
+#endif
+#endif
+                    } else {
+                        if(nop->Ti_current != ti_Current) {endrun(90001052);}   /* accepted during traversal, which drifted it */
+                        /* Foreign-leaf identity lookup (host sidecar; foreign_slot = no-(treeBase+maxNodes),
+                         * EXPLICIT and bounds-checked -- not the node index no-treeBase). */
+                        if(in_foreign && ForeignLeafTag) {
+                            int fs = no - (treeBase + maxNodes);
+                            if(fs >= 0 && fs < AllocatedForeignNodes) {
+                                fl_tag  = ForeignLeafTag[fs];
+                                fl_type = ForeignLeafType[fs];
+                                fl_zeta = (double) ForeignLeafZeta[fs];
+                                fl_soft = (double) ForeignLeafSoft[fs];
+                            }
                         }
+                        node_bf = nop->u.d.bitflags;
+                        if(fl_tag != rec[irec].leaf_tag || grav_classify_node(in_foreign, fl_tag, nop->u.d.nextnode, node_bf) != rec[irec].kind) {endrun(90001053);}
+                        mass         = nop->u.d.mass;
+                        node_s       = nop->u.d.s;
+                        node_maxsoft = nop->maxsoft;
+                        node_npart   = nop->N_part;
+#if defined(STELLAR_DILATION_LOCAL_FRAME) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE) || (defined(SINK_CALC_DISTANCES) && defined(SPECIAL_POINT_WEIGHTED_MOTION))
+                        node_vs_val  = Extnodes[no].vs;
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                        node_rt_s    = nop->rt_source_lum_s;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                        node_s_dm    = nop->s_dm;
+                        node_mass_dm = nop->mass_dm;
+#endif
+#ifdef SINK_CALC_DISTANCES
+                        node_sink_mass = nop->sink_mass;
+                        node_sink_pos  = nop->sink_pos;
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
+                        node_sink_vel  = nop->sink_vel;
+#endif
+#endif
                     }
-                    if(fl_tag != rec[irec].leaf_tag || grav_classify_node(in_foreign, fl_tag, nop->u.d.nextnode, nop->u.d.bitflags) != rec[irec].kind) {endrun(90001053);}
-                    mass = nop->u.d.mass;
 
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
                     /* Remove the sinks from this node for a star target: star-star pairs come exactly from
@@ -3632,21 +3791,21 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                        center of mass to that of what remains. Both terms are on the same clock, since
                        SINK_NODE_MOTION_TRACKED drifts sink_pos with sink_vel exactly as u.d.s is drifted
                        with vs. The traversal judged the opening criteria on this reduced mass too. */
-                    if((ptype == 5) && (nop->sink_mass > 0))
+                    if((ptype == 5) && (node_sink_mass > 0))
                     {
-                        double mass_nosink = mass - nop->sink_mass;
-                        dr = (nop->u.d.s * mass - nop->sink_pos * nop->sink_mass) / mass_nosink - pos;
+                        double mass_nosink = mass - node_sink_mass;
+                        dr = (node_s * mass - node_sink_pos * node_sink_mass) / mass_nosink - pos;
                         mass = mass_nosink;
                     }
-                    else {dr = nop->u.d.s - pos;}
+                    else {dr = node_s - pos;}
 #else
-                    dr = nop->u.d.s - pos;
+                    dr = node_s - pos;
 #endif
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
 
                     /* ok we will be using this node, can now set variables that depend on it */
-                    h_p = nop->maxsoft;
+                    h_p = node_maxsoft;
                     zeta_sec = 0; ptype_sec = -1; /* set secondary softening and zeta terms */
                     /* A tagged real foreign single-particle leaf is consumed with particle-leaf
                      * secondary semantics -- restore the Type + AGS_zeta the node moment cannot carry,
@@ -3654,38 +3813,39 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     if(fl_tag == 1) { grav_apply_foreign_leaf_identity(fl_tag, fl_type, fl_zeta, fl_soft, &ptype_sec, &zeta_sec, &h_p); }
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     {
-                        const unsigned int bf = nop->u.d.bitflags;
+                        const unsigned int bf = node_bf;
                         const bool local_pure_star = !(bf & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
                             (NODE_TYPE_PRESENCE(bf) == (1u << 4));
                         const bool pure_star_node = (ptype_sec < 0) &&
                             (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
                         src.is_stellar_source = (ptype == 4 && (ptype_sec == 4 || pure_star_node)) ? 1 : 0;
                         if(src.is_stellar_source) {
-                            src.stellar_velocity = Extnodes[no].vs;
+                            src.stellar_velocity = node_vs_val;
 #ifdef BOX_SHEARING
-                            NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, nop->u.d.s, src.stellar_velocity, -1);
+                            NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, node_s, src.stellar_velocity, -1);
 #endif
                         }
                     }
 #endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                    gasmass = nop->gasmass;
+                    gasmass = ghn ? ghn->gasmass : nop->gasmass;
 #endif
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
-                    r_source = grav_spherical_symmetry_r_from_center(nop->u.d.s[0],nop->u.d.s[1],nop->u.d.s[2],center[0],center[1],center[2]);
+                    r_source = grav_spherical_symmetry_r_from_center(node_s[0],node_s[1],node_s[2],center[0],center[1],center[2]);
 #endif
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
-                    dv = Extnodes[no].vs - vel;
+                    dv = node_vs_val - vel;
 #endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                     int k_gh = -1;   /* owner-side Hermite state of a foreign leaf, when one replaces the snapshot */
                     /* A foreign real leaf of a Hermite type, on a Hermite pass: take the owner-side state
                        (hermite_ghost_entry) in place of the imported snapshot. */
-                    if(fl_tag == 1 && HermiteGhostTab && ForeignLeafID && (HERMITE_INTEGRATION & (1 << fl_type)) && mass > 0)
+                    if(fl_tag == 1 && HermiteGhostTab && (ghn || ForeignLeafID) && (HERMITE_INTEGRATION & (1 << fl_type)) && mass > 0)
                     {
                         /* A miss is a source whose owner zeroed it since the tree build (a sink merged away or
                            swallowed: the table skips Mass <= 0). Keep the snapshot, as the device walk does. */
-                        k_gh = hermite_ghost_lookup(HermiteGhostTab, NHermiteGhost, ForeignLeafID[no - (treeBase + maxNodes)]);
+                        const MyIDType fl_lookup_id = ghn ? ghn->fl_id : ForeignLeafID[no - (treeBase + maxNodes)];
+                        k_gh = hermite_ghost_lookup(HermiteGhostTab, NHermiteGhost, fl_lookup_id);
                         if(k_gh >= 0)
                         {
                             dr = HermiteGhostTab[k_gh].pos - pos;
@@ -3706,49 +3866,52 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-                    cr_injection = nop->cr_injection;
+                    cr_injection = ghn ? ghn->cr_injection : nop->cr_injection;
 #endif
 
 #ifdef RT_USE_GRAVTREE
                     if(valid_gas_particle_for_rt)    /* we have a (valid) gas particle as target */
                     {
-                        int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {mass_stellarlum[kf] = nop->stellar_lum[kf];}
+                        int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {mass_stellarlum[kf] = ghn ? ghn->stellar_lum[kf] : nop->stellar_lum[kf];}
 #ifdef CHIMES_STELLAR_FLUXES
                         for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++)
                         {
-                            chimes_mass_stellarlum_G0[kf] = nop->chimes_stellar_lum_G0[kf];
-                            chimes_mass_stellarlum_ion[kf] = nop->chimes_stellar_lum_ion[kf];
+                            chimes_mass_stellarlum_G0[kf] = ghn ? ghn->chimes_stellar_lum_G0[kf] : nop->chimes_stellar_lum_G0[kf];
+                            chimes_mass_stellarlum_ion[kf] = ghn ? ghn->chimes_stellar_lum_ion[kf] : nop->chimes_stellar_lum_ion[kf];
                         }
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-                        d_stellarlum = nop->rt_source_lum_s - pos;
+                        d_stellarlum = node_rt_s - pos;
                         GRAVITY_NEAREST_XYZ(d_stellarlum[0],d_stellarlum[1],d_stellarlum[2],-1);
 #else
                         d_stellarlum = dr;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                        mass_sinklumwt_forradfb = sink_fb_angleweight(nop->sink_lum, nop->sink_lum_grad, d_stellarlum[0],d_stellarlum[1],d_stellarlum[2]);
+                        {
+                            Vec3<double> sink_lum_grad_val = ghn ? ghn->sink_lum_grad : nop->sink_lum_grad;
+                            mass_sinklumwt_forradfb = sink_fb_angleweight(ghn ? ghn->sink_lum : nop->sink_lum, sink_lum_grad_val, d_stellarlum[0],d_stellarlum[1],d_stellarlum[2]);
+                        }
 #endif
                     }
 #endif // RT_USE_GRAVTREE
 
 #ifdef DM_SCALARFIELD_SCREENING
-                    if(ptype != 0) {d_dm = nop->s_dm - pos; mass_dm = nop->mass_dm;} else {d_dm = {}; mass_dm = 0;} /* we have a dark matter particle as target */
+                    if(ptype != 0) {d_dm = node_s_dm - pos; mass_dm = node_mass_dm;} else {d_dm = {}; mass_dm = 0;} /* we have a dark matter particle as target */
 #endif
 #if defined(SINK_DYNFRICTION_FROMTREE)
-                    m_j_eff_for_df = (nop->u.d.mass) / (nop->N_part);
+                    m_j_eff_for_df = (ghn ? ghn->mass : (double) nop->u.d.mass) / node_npart;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-                    j_zeta_tidal_tensorps_prevstep=nop->tidal_tensorps_prevstep;
+                    j_zeta_tidal_tensorps_prevstep = ghn ? ghn->tidal_tensorps_prevstep : nop->tidal_tensorps_prevstep;
 #endif
 
 #ifdef SINK_CALC_DISTANCES // NOTE: moved this to AFTER the checks for node opening, because we only want to record BH positions from the nodes that actually get used for the force calculation - MYG
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
-                    grav_sink_prox_node_specialweighted(r2, Extnodes[no].vs, ptype, sink_prox);
+                    grav_sink_prox_node_specialweighted(r2, node_vs_val, ptype, sink_prox);
 #endif
-                    if(nop->sink_mass > 0)        /* found a node with non-zero BH mass */
+                    if(node_sink_mass > 0)        /* found a node with non-zero BH mass */
                     {
-                        Vec3<double> sink_dr = nop->sink_pos - pos;  /* SHEA:  now using sink_pos instead of center */
+                        Vec3<double> sink_dr = node_sink_pos - pos;  /* SHEA:  now using sink_pos instead of center */
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                         if(k_gh >= 0) {sink_dr = HermiteGhostTab[k_gh].pos - pos;}   /* the singleton sink IS the leaf: same state as the force */
 #endif
@@ -3757,21 +3920,21 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #if defined(SINGLE_STAR_TIMESTEPPING)
                         prox_target.vel = vel;
 #endif
-                        grav_sink_prox_node_src_t prox_src = {}; prox_src.sink_mass = nop->sink_mass;
+                        grav_sink_prox_node_src_t prox_src = {}; prox_src.sink_mass = node_sink_mass;
 #if defined(SINGLE_STAR_FIND_BINARIES)
-                        prox_src.n_sink = (int)nop->N_SINK;
+                        prox_src.n_sink = (int)(ghn ? ghn->N_SINK : nop->N_SINK);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
-                        prox_src.motion.vel = nop->sink_vel;
+                        prox_src.motion.vel = node_sink_vel;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                         if(k_gh >= 0) {prox_src.motion.vel = HermiteGhostTab[k_gh].vel;}
 #endif
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-                        prox_src.motion.acc = nop->sink_acc;
+                        prox_src.motion.acc = ghn ? ghn->sink_acc : nop->sink_acc;
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-                        prox_src.motion.max_feedback_vel = nop->MaxFeedbackVel;
+                        prox_src.motion.max_feedback_vel = ghn ? ghn->MaxFeedbackVel : nop->MaxFeedbackVel;
 #endif
                         grav_sink_prox_node_accumulate(r2, sink_dr, prox_src, prox_target, sink_prox);
                     }
@@ -4004,30 +4167,35 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
-            nop = &Nodes[no];
+            const GravHostNode *ghn = grav_host_node_ptr(gv_grav, no);
+            nop = ghn ? NULL : &Nodes[no];
             int in_foreign = (no >= treeBase + maxNodes && no < treeBase + maxNodes + maxForeignNodes);
             /* Foreign-leaf identity lookup (host sidecar; foreign_slot = no-(treeBase+maxNodes),
              * EXPLICIT and bounds-checked -- not the node index no-treeBase). Only the tag is
              * needed here; the evaluation reads the identity fields again. */
             int fl_tag = 0;
-            if(in_foreign && ForeignLeafTag) {
+            if(ghn) {
+                fl_tag = ghn->fl_tag;
+            } else if(in_foreign && ForeignLeafTag) {
                 int fs = no - (treeBase + maxNodes);
                 if(fs >= 0 && fs < AllocatedForeignNodes) {fl_tag = ForeignLeafTag[fs];}
             }
 
-            const double node_mass = nop->u.d.mass;
+            const double node_mass        = ghn ? ghn->mass     : (double) nop->u.d.mass;
+            const int node_sibling        = ghn ? ghn->sibling  : nop->u.d.sibling;
+            const int node_nextnode       = ghn ? ghn->nextnode : nop->u.d.nextnode;
+            const unsigned int node_bf    = ghn ? ghn->bitflags : nop->u.d.bitflags;
             if(node_mass <= 0) /* nothing in the node */
             {
-                no = nop->u.d.sibling;
+                no = node_sibling;
                 continue;
             }
             /* Classify BEFORE anything that could descend.  The wire tag is the authority on
              * whether this node's children were shipped; both the single-particle branch just
              * below and the acceptance predicate further down consult this one answer, so no
              * path can follow nextnode on a node whose children the sender never sent. */
-            grav_node_kind_t node_kind = grav_classify_node(in_foreign, fl_tag, nop->u.d.nextnode, nop->u.d.bitflags);
+            grav_node_kind_t node_kind = grav_classify_node(in_foreign, fl_tag, node_nextnode, node_bf);
             const int node_is_terminal = grav_node_is_terminal(node_kind);
-            const int node_sibling = nop->u.d.sibling;
             for(int w = 0; w < mask_words; w++) {accept_mask[w] = 0; opened_mask[w] = 0;}
             int any_accept = 0, any_open = 0;
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
@@ -4035,12 +4203,13 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                supplies every star-star pair exactly. Nodes made entirely of stars therefore have
                nothing left for such a target; it is done with this node before the drift and the
                opening criteria below, whatever the packet's other members do with it. */
-            const int node_is_pure_star = ((nop->sink_mass > 0) && (node_mass - nop->sink_mass <= 0));
+            const double node_sink_mass_t = ghn ? (double) ghn->sink_mass : (double) nop->sink_mass;
+            const int node_is_pure_star = ((node_sink_mass_t > 0) && (node_mass - node_sink_mass_t <= 0));
 #else
             const int node_is_pure_star = 0;
 #endif
             //if(nop->N_part <= 1)
-            if(!(nop->u.d.bitflags & (1 << BITFLAG_MULTIPLEPARTICLES)))
+            if(!(node_bf & (1 << BITFLAG_MULTIPLEPARTICLES)))
             {
                 if(node_mass) /* open cell: descend to the particle this node holds */
                 {
@@ -4062,12 +4231,46 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             if(node_is_pure_star && open_of(m).ptype == 5) {resume_at = node_sibling;} else {n_descending++;}
                         }
                         if(n_descending == 0) {no = node_sibling; continue;}   /* the members sat out re-join there, at the loop head */
-                        no = nop->u.d.nextnode;
+                        no = node_nextnode;
                         continue;
                     }
                 }
             }
-            tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
+            Vec3<double> node_s_t;
+            double node_len_t, node_center0, node_center1, node_center2, node_maxsoft_t;
+#ifdef SINGLE_STAR_DIRECT_GRAVITY
+            Vec3<double> node_sink_pos_t{0, 0, 0};
+#endif
+            if(ghn) {
+                node_motion_prediction ght_pred;
+                const int pred_rc = grav_host_predict_node(*ghn, ti_Current, drift_tables, ght_last_ti, ght_last_dt_widen, ght_pred);
+                if(pred_rc == 1) {endrun(90001052);}
+                else if(pred_rc == 2) {endrun(90001007);}
+                node_s_t       = Vec3<double>{(double) ght_pred.s_[0], (double) ght_pred.s_[1], (double) ght_pred.s_[2]};
+                node_len_t     = (double) ght_pred.len_;
+                node_center0   = ghn->center[0];
+                node_center1   = ghn->center[1];
+                node_center2   = ghn->center[2];
+                node_maxsoft_t = ghn->maxsoft;
+#ifdef SINGLE_STAR_DIRECT_GRAVITY
+#ifdef SINK_NODE_MOTION_TRACKED
+                node_sink_pos_t = Vec3<double>{(double) ght_pred.sink_pos_[0], (double) ght_pred.sink_pos_[1], (double) ght_pred.sink_pos_[2]};
+#else
+                node_sink_pos_t = ghn->sink_pos;
+#endif
+#endif
+            } else {
+                tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
+                node_s_t       = nop->u.d.s;
+                node_len_t     = (double) nop->len;
+                node_center0   = (double) nop->center[0];
+                node_center1   = (double) nop->center[1];
+                node_center2   = (double) nop->center[2];
+                node_maxsoft_t = (double) nop->maxsoft;
+#ifdef SINGLE_STAR_DIRECT_GRAVITY
+                node_sink_pos_t = nop->sink_pos;
+#endif
+            }
 
             for(int m = 0; m < n_members; m++)
             {
@@ -4084,15 +4287,15 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                    the subtraction is exact); this sits after force_drift_node so both terms are on the
                    same clock, and mass is reduced before the opening criteria below so they judge the
                    node on the mass actually being used. Pure-star nodes were already skipped above. */
-                if((ptype == 5) && (nop->sink_mass > 0))
+                if((ptype == 5) && (node_sink_mass_t > 0))
                 {
-                    double mass_nosink = mass - nop->sink_mass;
-                    dr = (nop->u.d.s * mass - nop->sink_pos * nop->sink_mass) / mass_nosink - pos;
+                    double mass_nosink = mass - node_sink_mass_t;
+                    dr = (node_s_t * mass - node_sink_pos_t * node_sink_mass_t) / mass_nosink - pos;
                     mass = mass_nosink;
                 }
-                else {dr = nop->u.d.s - pos;}
+                else {dr = node_s_t - pos;}
 #else
-                dr = nop->u.d.s - pos;
+                dr = node_s_t - pos;
 #endif
                 GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                 double r2 = dr.norm_sq();
@@ -4101,22 +4304,22 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                  * foreign-multipole policy; the predicate is foreign-blind geometry. PM short-range
                  * cull, neighbour sphere-box / softening-open, the angular and relative opening
                  * criteria, and the sink-direct gate all live in the predicate. */
-                double cen0 = nop->center[0] - pos[0];
-                double cen1 = nop->center[1] - pos[1];
-                double cen2 = nop->center[2] - pos[2];
+                double cen0 = node_center0 - pos[0];
+                double cen1 = node_center1 - pos[1];
+                double cen2 = node_center2 - pos[2];
 #ifdef PMGRID
                 double pred_rcut = open.rcut, pred_rcut2 = open.rcut2;
 #else
                 double pred_rcut = 0.0, pred_rcut2 = 0.0;
 #endif
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
-                int pred_n_sink = (int)nop->N_SINK;
+                int pred_n_sink = (int)(ghn ? ghn->N_SINK : nop->N_SINK);
 #else
                 int pred_n_sink = 0;
 #endif
                 gravtree_open_t pred = gravtree_open_decision_from_distances(
                     r2, cen0, cen1, cen2, soft, h, aold, ptype,
-                    nop->len, mass, nop->maxsoft,
+                    node_len_t, mass, node_maxsoft_t,
                     pred_rcut, pred_rcut2, pred_n_sink, pred_is_first_step);
                 /* Foreign LET policy (mirrors the GPU walk exactly).  A terminal foreign node --
                  * a tagged single-particle leaf, or an aggregate the sender shipped multipole-only --
@@ -4137,7 +4340,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                                               || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE))
                 {
                     notes.count++;
-                    if(!notes.have_example) {notes.have_example = 1; notes.node = no; notes.id = (unsigned long long) P[members[m].target].ID; notes.ptype = ptype; notes.len = (double) nop->len; notes.mass = (double) nop->u.d.mass;}
+                    if(!notes.have_example) {notes.have_example = 1; notes.node = no; notes.id = (unsigned long long) P[members[m].target].ID; notes.ptype = ptype; notes.len = node_len_t; notes.mass = node_mass;}
                     if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED)
                     {
                         int dup = 0;
@@ -4165,17 +4368,15 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     if(resume_at != GRAV_WALK_MEMBER_IN_PLAY || GRAV_WALK_MASK_TEST(opened_mask, m)) {continue;}
                     resume_at = node_sibling;
                 }
-                no = nop->u.d.nextnode;
+                no = node_nextnode;
                 continue;
             }
+            no = node_sibling;
+            continue;
         } /* ok we've completed all the opening criteria -- we will keep this node or particle as-is */
 
-        /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
-        if(no < treeSlots) {
-            no = nextnode_host[no];
-        } else {
-            no = nop->u.d.sibling;
-        }
+        /* advance for particle leaves (internal nodes advanced above via node_sibling/node_nextnode) */
+        no = nextnode_host[no];
 
     } // closes the traversal
 #undef GRAV_WALK_MASK_SET
@@ -4313,6 +4514,9 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     const auto *host_tree = mode_b_host_tree_view_if_ready();
+    const GravHostTreeView *gv_ewald = grav_host_tree_view_if_ready();
+    integertime ew_last_ti = -1;
+    double ew_last_dt_widen = 0.0;
     const int *nextnode_host = host_tree && host_tree->nextnode ? host_tree->nextnode : Nextnode;
     struct NODE *nop = 0;
     int signx, signy, signz, nexp, openflag, task, no, cost;
@@ -4340,6 +4544,8 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
              * terminal-node contract (see let_data.h).  A particle leaf never reaches the branches
              * that read it, so a local node is the right default. */
             grav_node_kind_t node_kind = GRAV_NODE_LOCAL;
+            double ew_len = 0.0, ew_center[3] = {0.0, 0.0, 0.0};
+            int ew_nextnode = -1, ew_sibling = -1;
             if(no >= All.TreeParticleSlots && no < All.TreeNodeIndexBase) {/* An index between the particle slots and the node base belongs to neither, so the tree is
              * malformed; stop rather than read a side array or Nodes[] out of bounds. */
                 endrun(90001024); no = -1; continue;}
@@ -4401,7 +4607,9 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     continue;
                 }
 
-                nop = &Nodes[no];
+                const GravHostNode *ghn = grav_host_node_ptr(gv_ewald, no);
+                nop = ghn ? NULL : &Nodes[no];
+                unsigned int ew_bf = 0;
                 /* The wire tag is the authority on whether this node's children were shipped.  Read
                  * it here, before either descent below, so neither can follow a continuation pointer
                  * into children that were never sent.  Only the tag is needed: the Ewald correction
@@ -4411,30 +4619,56 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     int in_foreign = (no >= All.TreeNodeIndexBase + MaxNodes &&
                                       no <  All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes);
                     int fl_tag = 0;
-                    if(in_foreign && ForeignLeafTag)
-                    {
-                        int fs = no - (All.TreeNodeIndexBase + MaxNodes);
-                        if(fs >= 0 && fs < AllocatedForeignNodes) {fl_tag = ForeignLeafTag[fs];}
+                    if(ghn) {
+                        fl_tag = ghn->fl_tag;
+                        ew_nextnode = ghn->nextnode;
+                        ew_sibling  = ghn->sibling;
+                        ew_bf       = ghn->bitflags;
+                    } else {
+                        if(in_foreign && ForeignLeafTag)
+                        {
+                            int fs = no - (All.TreeNodeIndexBase + MaxNodes);
+                            if(fs >= 0 && fs < AllocatedForeignNodes) {fl_tag = ForeignLeafTag[fs];}
+                        }
+                        ew_nextnode = nop->u.d.nextnode;
+                        ew_sibling  = nop->u.d.sibling;
+                        ew_bf       = nop->u.d.bitflags;
                     }
-                    node_kind = grav_classify_node(in_foreign, fl_tag, nop->u.d.nextnode, nop->u.d.bitflags);
+                    node_kind = grav_classify_node(in_foreign, fl_tag, ew_nextnode, ew_bf);
                 }
 
                 //if(nop->N_part <= 1) /* open cell */
-                if(!(nop->u.d.bitflags & (1 << BITFLAG_MULTIPLEPARTICLES)))
+                if(!(ew_bf & (1 << BITFLAG_MULTIPLEPARTICLES)))
                 {
                     /* Only a local node, or a foreign one shipped WITH its children, has anything
                      * below it.  A terminal foreign node holds a single particle whose multipole is
                      * that particle exactly, so fall through and use it where it stands. */
                     if(node_kind == GRAV_NODE_LOCAL || node_kind == GRAV_NODE_FOREIGN_OPENABLE)
                     {
-                        no = nop->u.d.nextnode;
+                        no = ew_nextnode;
                         continue;
                     }
                 }
-                tree_node_bring_current(no, All.Ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
-
-                mass = nop->u.d.mass;
-                dr = nop->u.d.s - pos;
+                if(ghn) {
+                    node_motion_prediction ew_pred;
+                    const int pred_rc = grav_host_predict_node(*ghn, ti_Current, drift_tables, ew_last_ti, ew_last_dt_widen, ew_pred);
+                    if(pred_rc == 1) {endrun(90001052);}
+                    else if(pred_rc == 2) {endrun(90001007);}
+                    mass         = ghn->mass;
+                    dr           = Vec3<double>{(double) ew_pred.s_[0], (double) ew_pred.s_[1], (double) ew_pred.s_[2]} - pos;
+                    ew_len       = (double) ew_pred.len_;
+                    ew_center[0] = ghn->center[0];
+                    ew_center[1] = ghn->center[1];
+                    ew_center[2] = ghn->center[2];
+                } else {
+                    tree_node_bring_current(no, All.Ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
+                    mass         = nop->u.d.mass;
+                    dr           = nop->u.d.s - pos;
+                    ew_len       = (double) nop->len;
+                    ew_center[0] = (double) nop->center[0];
+                    ew_center[1] = (double) nop->center[1];
+                    ew_center[2] = (double) nop->center[2];
+                }
             }
             GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
 
@@ -4447,7 +4681,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                 if(r2 <= 0) {r2=MIN_REAL_NUMBER;}
                 if(All.ErrTolTheta)    /* check Barnes-Hut opening criterion */
                 {
-                    if(nop->len * nop->len > r2 * All.ErrTolTheta * All.ErrTolTheta)
+                    if(ew_len * ew_len > r2 * All.ErrTolTheta * All.ErrTolTheta)
                     {
                         openflag = 1;
                     }
@@ -4458,17 +4692,17 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     if(!(All.Ti_Current == 0 && RestartFlag != 1))
 #endif
                     {
-                        if(mass * nop->len * nop->len > r2 * r2 * aold)
+                        if(mass * ew_len * ew_len > r2 * r2 * aold)
                         {
                             openflag = 1;
                         }
                         else
                         {
-                            if(GRAVITY_NGB_PERIODIC_BOX_LONG_X(nop->center[0] - pos[0], nop->center[1] - pos[1], nop->center[2] - pos[2], -1) < 0.60 * nop->len)
+                            if(GRAVITY_NGB_PERIODIC_BOX_LONG_X(ew_center[0] - pos[0], ew_center[1] - pos[1], ew_center[2] - pos[2], -1) < 0.60 * ew_len)
                             {
-                                if(GRAVITY_NGB_PERIODIC_BOX_LONG_Y(nop->center[0] - pos[0], nop->center[1] - pos[1], nop->center[2] - pos[2], -1) < 0.60 * nop->len)
+                                if(GRAVITY_NGB_PERIODIC_BOX_LONG_Y(ew_center[0] - pos[0], ew_center[1] - pos[1], ew_center[2] - pos[2], -1) < 0.60 * ew_len)
                                 {
-                                    if(GRAVITY_NGB_PERIODIC_BOX_LONG_Z(nop->center[0] - pos[0], nop->center[1] - pos[1], nop->center[2] - pos[2], -1) < 0.60 * nop->len)
+                                    if(GRAVITY_NGB_PERIODIC_BOX_LONG_Z(ew_center[0] - pos[0], ew_center[1] - pos[1], ew_center[2] - pos[2], -1) < 0.60 * ew_len)
                                     {
                                         openflag = 1;
                                     }
@@ -4486,12 +4720,12 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     int must_refine = 0;
                     for(int kdim = 0; kdim < 3 && !must_refine; kdim++)
                     {
-                        u = nop->center[kdim] - pos[kdim];
+                        u = ew_center[kdim] - pos[kdim];
                         if(u > boxhalf) {u -= boxsize;}
                         if(u < -boxhalf) {u += boxsize;}
-                        if(fabs(u) > 0.5 * (boxsize - nop->len)) {must_refine = 1;}
+                        if(fabs(u) > 0.5 * (boxsize - ew_len)) {must_refine = 1;}
                     }
-                    if(!must_refine && nop->len > 0.20 * boxsize) {must_refine = 1;} /* cell is too large */
+                    if(!must_refine && ew_len > 0.20 * boxsize) {must_refine = 1;} /* cell is too large */
 
                     if(must_refine)
                     {
@@ -4501,18 +4735,18 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                          * carries the structure this walk resolves, so record it -- the count is
                          * reported once and drained after the walk (gravtree.cc), for the same
                          * reason as the primary walk's, this one being threaded over targets too. */
-                        if(!grav_node_is_terminal(node_kind)) {no = nop->u.d.nextnode; continue;}
+                        if(!grav_node_is_terminal(node_kind)) {no = ew_nextnode; continue;}
                         if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE)
                         {
                             gravity_note_incomplete_import(no, (unsigned long long) P[target].ID, P[target].Type,
-                                                           (double) nop->len, (double) nop->u.d.mass);
+                                                           ew_len, mass);
                             if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED) {gravity_note_incomplete_import_nodes(&no, 1, 0);}
                             else {gravity_note_unshippable_import(1);}
                         }
                     }
                 }
 
-                no = nop->u.d.sibling;    /* ok, node can be used */
+                no = ew_sibling;    /* ok, node can be used */
             }
             
             /* compute the Ewald correction force */
