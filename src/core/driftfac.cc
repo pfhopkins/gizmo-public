@@ -62,12 +62,20 @@ void init_drift_table(void)
   DriftTable_logTimeBegin = log(All.TimeBegin);
   DriftTable_logTimeMax = log(All.TimeMax);
 
+  /* Integrate each log-spaced interval before accumulating it. A single panel
+     across the full range can miss the steep early-time contribution, making
+     differences between independently integrated cumulative entries inaccurate. */
+  const double dlog_a = (DriftTable_logTimeMax - DriftTable_logTimeBegin) / DRIFT_TABLE_LENGTH;
+  double a0 = exp(DriftTable_logTimeBegin);
+  double drift = 0, gravkick = 0;
   for(i = 0; i < DRIFT_TABLE_LENGTH; i++)
     {
-      double a0 = exp(DriftTable_logTimeBegin);
-      double a1 = exp(DriftTable_logTimeBegin + ((DriftTable_logTimeMax - DriftTable_logTimeBegin) / DRIFT_TABLE_LENGTH) * (i + 1));
-      DriftTable[i]   = gizmo_gl20_integrate(&drift_integ,   a0, a1, NULL);
-      GravKickTable[i] = gizmo_gl20_integrate(&gravkick_integ, a0, a1, NULL);
+      const double a1 = exp(DriftTable_logTimeBegin + dlog_a * (i + 1));
+      drift += gizmo_gl20_integrate(&drift_integ, a0, a1, NULL);
+      gravkick += gizmo_gl20_integrate(&gravkick_integ, a0, a1, NULL);
+      DriftTable[i] = drift;
+      GravKickTable[i] = gravkick;
+      a0 = a1;
     }
 }
 
