@@ -36,7 +36,7 @@ HII_REGION_NAME = "HII_region"
 # Mass-weighted temperature of the photoionized gas (HII fraction above T_HII_ION_MIN) at TimeMax, measured with the
 # references below, +-10%. Cloudy with the same blackbody gives 7100-7200 K at n_H = 1e3 where GIZMO gives 6730 K: the
 # band-averaged photoheating is 3.0 eV per recombination against Cloudy's 4.5 eV, partly offset by weaker metal cooling.
-T_HII_REFERENCE = {"HII_region": 6520.0, "HII_region_subcycle": 6520.0, "HII_region_simple": 6210.0}
+T_HII_REFERENCE = {"HII_region": 6570.0, "HII_region_subcycle": 6570.0, "HII_region_simple": 6210.0}
 T_HII_WINDOW = 0.10
 T_HII_ION_MIN = 0.9
 
@@ -46,17 +46,22 @@ T_HII_ION_MIN = 0.9
 T_WARM_REC = 5000.0
 WARM_REC_MIN = 0.9
 
+# Median dust temperature of the neutral gas must stay below this. That dust sits near radiative equilibrium with the
+# background and the star's attenuated light (tens of K), well below both the ~310 K gas and the gas floor MinGasTemp
+# (500 K), which does not apply to dust. Builds without RT_INFRARED write no dust temperature and skip the check.
+T_DUST_NEUTRAL_MAX = 100.0
+
 # Size, ionized mass and radial momentum of the HII region at TimeMax, measured with the STARFORGE HII-front defaults
 # (case-B interpolation, front line masking, H2 photoionization, no per-kick optical-depth cap) and the Mach-5 ambient
-# (MinGasTemp 500). Repeat runs agree bit for bit; 4 and 48 ranks x 2 threads agree to 0.03% (HII_region) and 0.2%
-# (HII_region_simple). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the ionizing photon rate. Against a 1D spherical
-# calculation with the same physics and reduced speed of light, HII_region_simple has 0.97 of its shell radius, 0.80 of
-# its ionized mass and 0.87 of its radial momentum.
+# (MinGasTemp 500, which floors the gas only). Repeat runs agree bit for bit; 2 and 4 ranks x 2 threads agree to 0.25%
+# (HII_region), 4 and 48 ranks x 2 threads to 0.2% (HII_region_simple). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the
+# ionizing photon rate. Against a 1D spherical calculation with the same physics and reduced speed of light,
+# HII_region_simple has 0.97 of its shell radius, 0.80 of its ionized mass and 0.87 of its radial momentum.
 # HII_region_subcycle's baseline is the HII_region build and parameter file.
 HII_REGION_REFERENCE = {
     #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
-    "HII_region":        (6.97, 864.0, 2.53e4),
-    "HII_region_subcycle": (6.97, 864.0, 2.53e4),
+    "HII_region":        (6.79, 766.0, 2.15e4),
+    "HII_region_subcycle": (6.79, 766.0, 2.15e4),
     "HII_region_simple": (6.49, 720.0, 1.74e4),
 }
 HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order
@@ -213,6 +218,20 @@ def assert_warm_recombination(profiles):
     assert share >= WARM_REC_MIN, \
         f"only {share:.1%} of the recombinations are in gas above {T_WARM_REC:.0f} K (need {WARM_REC_MIN:.0%})"
     return share
+
+
+def assert_neutral_dust_temperature(snap_file):
+    with h5py.File(snap_file, "r") as F:
+        g = F["PartType0"]
+        if "Dust_Temperature" not in g:
+            return None
+        neutral = g["HII"][:] < 0.05
+        Td = np.median(g["Dust_Temperature"][:][neutral])
+        T_gas = np.median(g["Temperature"][:][neutral])
+    print(f"neutral gas: median dust temperature {Td:.4g} K, median gas temperature {T_gas:.4g} K")
+    assert Td < T_DUST_NEUTRAL_MAX, \
+        f"median dust temperature of the neutral gas {Td:.4g} K (gas {T_gas:.4g} K), need < {T_DUST_NEUTRAL_MAX:g} K"
+    return Td
 
 
 def hii_region_size_mass_momentum(snap_file):
@@ -424,8 +443,8 @@ def make_ifront_evolution_plot(all_evo, test_dir):
 # Build + run + check driver
 # --------------------------------------------------------------------------------------
 def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_config_flags=()):
-    """Build+run one variant, validate the final snapshot, compute profiles, assert the
-    HII-region temperature and warm recombination, and emit the per-snapshot T(r) plot plus the I-front-position-
+    """Build+run one variant, validate the final snapshot, compute profiles, assert the neutral gas's dust temperature,
+    the HII-region temperature and warm recombination, and emit the per-snapshot T(r) plot plus the I-front-position-
     vs-time plot for this variant. Returns (profiles, label, ifront_evolution), where
     ifront_evolution is the (times, radii) tuple from compute_ifront_evolution."""
     prepare_inputs(test_dir, test_name)
@@ -434,6 +453,7 @@ def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_confi
     assert_final_time(final_snap, test_name)
     with h5py.File(final_snap, "r") as F:
         assert "PartType5" in F, "Star particle missing from final snapshot"
+    assert_neutral_dust_temperature(final_snap)
 
     profiles = compute_profiles(final_snap)
     assert_hii_temperature(profiles, test_name)
