@@ -741,6 +741,14 @@ void rt_exchange_bookings_begin(void)
 void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE) {rt_exchange_book(j, key.data, dE);}
 void rt_exchange_book(int j, const MyDouble *key, const double *dE)
 {
+#ifndef _OPENMP /* one thread: the loop order is already fixed, apply at once */
+    double open_j = TimeBinActive[P[j].TimeBin] ? RT_EXCHANGE_OPEN_FRAC : 0;
+    for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].dRad_E_gamma_Exch[k] -= dE[k]; CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * dE[k];}
+#if defined(RT_INFRARED)
+    CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= dE[N_RT_FREQ_BINS]; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * dE[N_RT_FREQ_BINS];
+#endif
+    return;
+#endif
 #ifdef _OPENMP
     int t = omp_get_thread_num();
 #else
@@ -778,6 +786,10 @@ struct metal_diffusion_booking {int j; double key[3]; double dZ[METAL_DIFFUSION_
 static std::vector<std::vector<metal_diffusion_booking>> metal_diffusion_bookings;
 static inline void metal_diffusion_book(int j, const Vec3<MyDouble>& key, const double *dZ)
 {
+#ifndef _OPENMP /* one thread: the loop order is already fixed, apply at once */
+    for(int k=0;k<METAL_DIFFUSION_NSPEC;k++) {CellP[j].Dyield_pending[k] -= dZ[k];}
+    return;
+#endif
 #ifdef _OPENMP
     int t = omp_get_thread_num();
 #else
