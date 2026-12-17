@@ -72,3 +72,10 @@ while still retiring (it ends with ~0.3% fewer cells). Note the purely kinetic m
 10.5-11% between these runs, so they are deliberately not the ones bounded; they are also the most
 sensitive to domain decomposition (the retirement block fraction moved 7.9% -> 17.4% between 8 and
 48 ranks on identical physics).
+
+`test_shu_jets_mhd_from_zero_field` runs the radiative jets setup with `MAGNETIC` added and no field in the ICs, to
+t = 3e-3, and requires the gas E_mag/E_th to stay below 1e-8 in every snapshot. Nothing in this problem can raise the
+field by orders of magnitude from the floor that spawned cells carry. Spawned cells are launched supersonically, so the
+faces they share with the envelope are mostly vacuum-trapped (no fluxes); a face-normal field kept on those faces is the
+only coupling across them and amplified the field from ~1e-11 to 1e-5 of the thermal energy within ~1 kyr of jet launch.
+With B_n = 0 on trapped faces touching a spawned cell the ratio stays at ~1e-11.

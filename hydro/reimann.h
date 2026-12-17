@@ -54,6 +54,7 @@ struct Riemann_outputs
 #endif
 #ifdef MAGNETIC
     MyDouble Face_MagneticPressure; /* side-symmetric face magnetic pressure for the MFM entropic energy switch */
+    int vacuum_trapped; /* HLLD returned the vacuum solution: no fluxes across the face */
 #endif
 #ifdef SAVE_FACE_VFIELD
     Vec3<MyDouble> Face_Vel;
@@ -1095,6 +1096,7 @@ void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_ou
 {
     double v_frame = 0; /* frame velocity (in the direction of its normal): this will be used below! */
     double SMALL_NUMBER = 1.0e-11;
+    Riemann_out->vacuum_trapped = 0;
 
     /* first, correct the reconstructed B-field to mean value (required by div.B criterion across shocks) */
     /* begin by computing the fast magnetosonic wave speeds */
@@ -1237,8 +1239,10 @@ void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_ou
         /* ok, we are supersonically separating, the only safe thing to do is to assign no fluxes of conserved quantities.
            The face-normal magnetic field is NOT zeroed: across a vacuum the density vanishes but B_n is continuous into the
            neighbour, so the face keeps the normal field computed above. Zeroing it booked B_n=0 on the face, an implicit
-           divergence that does not exist, feeding the Powell/Dedner sources and the moving-face induction term. */
+           divergence that does not exist, feeding the Powell/Dedner sources and the moving-face induction term. The exception,
+           faces touching a spawned cell, is applied by the caller (hydro_core_meshless.h). */
         P_M = MIN_REAL_NUMBER; S_M = v_frame = 0; // vanishing //
+        Riemann_out->vacuum_trapped = 1;
 #ifdef DIVBCLEANING_DEDNER
         Riemann_out->phi_normal_mean = Riemann_out->phi_normal_db = 0; // vanishing
 #endif

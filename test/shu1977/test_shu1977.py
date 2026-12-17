@@ -162,6 +162,48 @@ def test_shu1977_sink_veto_inactive_sink(num_mpi_ranks, num_omp_threads):
     assert all(x >= 2.8 * soft * (1 - 1e-6) for x in dist), f"sinks formed within the softening of a sink: {dist}"
 
 
+@pytest.mark.parametrize("num_mpi_ranks", (2,))
+@pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
+def test_shu1977_capture_ignores_cell_size(num_mpi_ranks, num_omp_threads):
+    """A bound gas cell inside the sink radius is captured however large the cell is compared with the sink.
+
+    A requirement that the captured cell be smaller than the sink makes the capture density proportional to the cell mass,
+    so accretion depends on resolution by construction. A 0.1 Msun sink with capture radius (SofteningBndry) 5e-4 pc is
+    put 0.25 capture radii from a cell at r ~ 0.02 pc from the collapse centre, where cells are ~2.2e-3 pc across (4x the
+    capture radius). That cell starts at rest, well inside the sink's escape speed (0.9 km/s against c_s ~ 0.2 km/s), and
+    no other cell centre is within the capture radius: it alone must be captured within the first few sink steps."""
+    from gizmo.test import download_test_files
+
+    r_capture, sink_mass = 5e-4, 0.1
+    cwd = os.getcwd()
+    os.chdir("test/shu1977")
+    try:
+        download_test_files("shu1977")
+    finally:
+        os.chdir(cwd)
+    with h5py.File("test/shu1977/shu1977_ics.hdf5", "r") as f:
+        x = f["PartType0/Coordinates"][:]
+        m = f["PartType0/Masses"][:]
+        rho = f["PartType0/Density"][:]
+        ids = f["PartType0/ParticleIDs"][:]
+    centre = np.average(x, weights=m, axis=0)
+    k = int(np.argmin(np.linalg.norm(x - (centre + [0.02, 0.0, 0.0]), axis=1)))
+    cell_size = (m[k] / rho[k]) ** (1. / 3.)
+    assert cell_size > 3 * r_capture, f"target cell is {cell_size:.3g} pc, not much larger than the capture radius"
+    sink_pos = x[k] + [0.25 * r_capture, 0.0, 0.0]
+    others = np.delete(np.linalg.norm(x - sink_pos, axis=1), k)
+    assert others.min() > r_capture, "another cell centre lies inside the capture radius: the setup no longer isolates one cell"
+    _make_sinkveto_ics("test/shu1977/shu1977_ics.hdf5", "test/shu1977/shu1977_capture_ics.hdf5", sink_pos, sink_mass)
+    build_and_run_test("shu1977", num_mpi_ranks, num_omp_threads,
+                       param_overrides={"InitCondFile": "shu1977_capture_ics", "SofteningBndry": r_capture,
+                                        "OutputDir": "output_capture", "TimeMax": 2e-5, "TimeBetSnapshot": 1e-5,
+                                        "TimeBetStatistics": 1e-5})
+    captured = set(int(i) for i in np.load("test/shu1977/output_capture/sink_events/accretion.npy")["gas_id"])
+    assert int(ids[k]) in captured, (
+        f"the bound cell {int(ids[k])} ({cell_size:.3g} pc across, 0.25 capture radii from the sink) was not captured "
+        f"by t = 2e-5; captured: {sorted(captured)[:10]}")
+
+
 def test_shu1977_capture_rank_invariance():
     """The same collapse on 2 and on 4 MPI ranks must capture the same gas cells at the same times.
 

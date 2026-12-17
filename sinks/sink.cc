@@ -129,7 +129,8 @@ int sink_check_boundedness(int j, double vrel, double vesc, double dr_code, doub
 #endif
     if(gas_density > 0)
     {
-        if((P[j].Get_Particle_Size() > sink_radius*1.396263) && (P[j].Type == 0)) {return 0;} // particle volume should be less than sink volume, enforcing a minimum spatial resolution around the sink
+        /* no minimum-resolution requirement on the captured cell: requiring its volume to be below the sink's made the capture
+           density threshold proportional to the cell mass, so accretion depended on resolution by construction */
 #ifdef SINK_OPACITY_LIMIT_THERMODYNAMICS // the run follows gas to the opacity limit (same condition as sink formation in sfr_eff.cc)
         /* At the bottom of an optically thick core (n_H > 1e13 cm^-3) the gas sound speed of several km/s can exceed the softened
            escape speed, so nothing would be accretable and the sink could not grow: use at least the unsoftened escape speed of the

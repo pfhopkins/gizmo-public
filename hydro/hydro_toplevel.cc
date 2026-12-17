@@ -86,6 +86,16 @@
 
 static double fac_mu, fac_vsic_fix;
 #ifdef MAGNETIC
+static inline int is_spawned_cell(int i) /* jet/wind or ejecta cell */
+{
+#ifdef SINK_WIND_SPAWN
+    return (P[i].ID == All.SpawnedWindCellID) || (P[i].ID == All.SpawnedWindCellID + 1);
+#else
+    return 0;
+#endif
+}
+#endif
+#ifdef MAGNETIC
 static double fac_magnetic_pressure;
 #endif
 
@@ -177,6 +187,9 @@ struct INPUT_STRUCT_NAME
     MyCommFloat DrkernNgbFactor;
 #ifdef EOS_ANEOS
     MyFloat Temperature; /* orders the two sides of a face in the MFM entropic energy switch */
+#endif
+#ifdef MAGNETIC
+    int IsSpawnedCell;
 #endif
 #ifdef HYDRO_SPH
     MyFloat DrkernHydroSumFactor;
@@ -434,6 +447,9 @@ static inline void particle2in_hydra(struct INPUT_STRUCT_NAME *in, int i, int lo
     in->DrkernNgbFactor = P[i].DrkernNgbFactor;
 #ifdef EOS_ANEOS
     in->Temperature = CellP[i].Temperature;
+#endif
+#ifdef MAGNETIC
+    in->IsSpawnedCell = is_spawned_cell(i);
 #endif
 #ifdef HYDRO_SPH
     in->DrkernHydroSumFactor = CellP[i].DrkernHydroSumFactor;
