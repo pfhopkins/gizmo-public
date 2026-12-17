@@ -197,7 +197,9 @@ static inline struct DriftKickTableView drift_kick_table_view_host(void)
 
 /* The one interpolator. Returns the time integral over [time0, time1] with no
    dilation applied; callers multiply in the factor for the particle or node
-   they are drifting. */
+   they are drifting. table[k] is the cumulative integral at u = k + 1.
+   Only the first interval starts at the implicit zero; the second must
+   interpolate between table[0] and table[1] to stay continuous. */
 KOKKOS_INLINE_FUNCTION
 double drift_kick_table_factor(const double *table, integertime time0, integertime time1,
                                const struct DriftKickTableView *view)
@@ -217,7 +219,7 @@ double drift_kick_table_factor(const double *table, integertime time0, integerti
     if(i1 >= DRIFT_TABLE_LENGTH)
         i1 = DRIFT_TABLE_LENGTH - 1;
 
-    if(i1 <= 1)
+    if(i1 <= 0)
         df1 = u1 * table[0];
     else
         df1 = table[i1 - 1] + (table[i1] - table[i1 - 1]) * (u1 - i1);
@@ -230,7 +232,7 @@ double drift_kick_table_factor(const double *table, integertime time0, integerti
     if(i2 >= DRIFT_TABLE_LENGTH)
         i2 = DRIFT_TABLE_LENGTH - 1;
 
-    if(i2 <= 1)
+    if(i2 <= 0)
         df2 = u2 * table[0];
     else
         df2 = table[i2 - 1] + (table[i2] - table[i2 - 1]) * (u2 - i2);
