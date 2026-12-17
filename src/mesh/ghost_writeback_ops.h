@@ -64,6 +64,11 @@ namespace gw_detail {
  * MAX field (the `if constexpr` false branch is discarded). */
 constexpr bool gw_is_wakeup_member(decltype(particle_data::wakeup) particle_data::* m) { return m == &particle_data::wakeup; }
 template <typename MP> constexpr bool gw_is_wakeup_member(MP) { return false; }
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+/* likewise true only for &gas_cell_data::MetalExchangeNumPairs: a count that arrives from another rank records its cell as touched */
+constexpr bool gw_is_metal_pair_count(decltype(gas_cell_data::MetalExchangeNumPairs) gas_cell_data::* m) { return m == &gas_cell_data::MetalExchangeNumPairs; }
+template <typename MP> constexpr bool gw_is_metal_pair_count(MP) { return false; }
+#endif
 
 /* ParticleMinOp<FieldT, MemPtr> — generic min-reduce reverse-comm for any
  * scalar field on particle_data.
@@ -372,6 +377,9 @@ struct GasAddOp {
     static void apply_fn(void *vctx, const void *in_delta) {
         (void)vctx;
         const Delta *d = static_cast<const Delta*>(in_delta);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        if constexpr (gw_is_metal_pair_count(MemPtr)) {if(CellP[d->home_index].*MemPtr == 0) {metal_exchange_record_touched(d->home_index);}}
+#endif
         CellP[d->home_index].*MemPtr += d->delta;
     }
 

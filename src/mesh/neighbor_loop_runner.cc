@@ -93,6 +93,12 @@
 #ifdef GALSF_FB_THERMAL
 #include "../galaxy_sf/thermal_fb_loop.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+#include "../galaxy_sf/photoion_per_direction.h"
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#include "../galaxy_sf/sfr_collect_gas_loop.h"
+#endif
 
 #ifdef HYDRO_VOLUME_CORRECTIONS
 #include "../hydro/cellcorrections_loop.h"
@@ -108,6 +114,9 @@
 
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 #include "../galaxy_sf/radfb_rp_loop.h"
+#endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+#include "../galaxy_sf/stella_radpressure_loop.h"
 #endif
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 #include "../galaxy_sf/dm_dispersion_loop.h"
@@ -12026,6 +12035,14 @@ template void run_neighbor_loop_iterative<MechFBSpec>(const neighbor_loop_args_i
 template void run_neighbor_loop<ThermalFBSpec>(const neighbor_loop_args&);
 #endif
 
+/* single-star gas collection: three one-way Specs over the new stars, evaluated where the donors live.
+ * See galaxy_sf/sfr_collect_gas_loop.h. */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+template void run_neighbor_loop<SscCountSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<SscRequestSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<SscGrantSpec>(const neighbor_loop_args&);
+#endif
+
 /* Cellcorrections corridor: CellcorrectionsSpec — first-pass
  * volume corrections (Volume_1 = sum_j Volume_0[j]^2 wk(r, h_j)).
  * NotIterative GasOnly Spec, no j-side writes, no ghost-writeback;
@@ -12076,6 +12093,10 @@ template void run_neighbor_loop<HydroForceSpec>(const neighbor_loop_args&);
  * galaxy_sf/radfb_rp_loop.{h,cc}. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 template void run_neighbor_loop_iterative<RadFBRPSpec>(const neighbor_loop_args_iterative&);
+#endif
+/* StellaRadpSpec: radiation pressure of single stars, three passes (weights, Sum|q|, kicks); galaxy_sf/stella_radpressure_loop.h */
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+template void run_neighbor_loop_iterative<StellaRadpSpec>(const neighbor_loop_args_iterative&);
 #endif
 
 /* DMDispersionSpec — DM velocity dispersion runner port.
@@ -12147,6 +12168,10 @@ template void run_neighbor_loop<DynDiffSpec>(const neighbor_loop_args&);
  * sidm/dm_fuzzy_loop.{h,cc}. */
 #ifdef DM_FUZZY
 template void run_neighbor_loop<DMGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* one-way star -> gas: i-side reduce; the second also marks the cells */
+template void run_neighbor_loop<PiHistSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<PiMarkSpec>(const neighbor_loop_args&);
 #endif
 
 /* grain_physics: GrainBackrxSpec + GrainRTGasSpec + GrainRTGrainSpec.

@@ -3,7 +3,7 @@
  * GPU gravity walk (mode=0 primary-tree path).  Core walk with
  * PMGRID, ADAPTIVE_GRAVSOFT_FORALL, SYMMETRIZE, EVALPOTENTIAL, plus
  * RT cluster payloads (RT_USE_GRAVTREE, GALSF_FB_FIRE_RT_LONGRANGE,
- * CHIMES_STELLAR_FLUXES, RT_USE_TREECOL_FOR_NH).
+ * CHIMES_STELLAR_FLUXES, RT_USE_TREECOL_FOR_NH, GALSF_RESOLVEDISM_TREECOL_PIXELS).
  *
  * rt_get_source_luminosity() is not GPU-callable; it is pre-computed on CPU
  * for all local particles into a SharedSpace array (d_src_lum) before kernel
@@ -61,6 +61,7 @@
 #include "gravtree_ewald.h"         /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
 #include "gravtree_moment_kernel.h" /* the node-motion arithmetic the drift runs, for predicting a node on read */
 #include "pm_highres_region.h"      /* pmforce_is_particle_high_res SSOT (device-callable) */
+#include "gravtree_treecol_pixels.h"
 /* gravtree_moment_sources.h (the SSOT source-input fill helper) is included further
  * below, AFTER the device-callable source cores, so that in this DEVICE_TU the helper
  * binds its RT/sink/CR calls to the inline device bodies rather than the proto.h host
@@ -1158,6 +1159,9 @@ struct gpu_grav_member_optional_sums_t {
 #ifdef RT_USE_TREECOL_FOR_NH
     double treecol_angular_bins[RT_USE_TREECOL_FOR_NH];
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double treecol_pixel_column[TREECOL_PIXELS_N];
+#endif
 #ifdef SINK_COMPTON_HEATING
     double incident_flux_agn;
 #endif
@@ -1213,6 +1217,9 @@ KOKKOS_INLINE_FUNCTION void gpu_grav_member_sums_combine(gpu_grav_member_sums_t 
 #ifdef RT_USE_TREECOL_FOR_NH
     for(int k = 0; k < RT_USE_TREECOL_FOR_NH; k++) {a.treecol_angular_bins[k] += b.treecol_angular_bins[k];}
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    for(int k = 0; k < TREECOL_PIXELS_N; k++) {a.treecol_pixel_column[k] += b.treecol_pixel_column[k];}
+#endif
 #ifdef SINK_COMPTON_HEATING
     a.incident_flux_agn += b.incident_flux_agn;
 #endif
@@ -1246,6 +1253,9 @@ KOKKOS_INLINE_FUNCTION void gpu_grav_member_sums_combine(gpu_grav_member_sums_t 
 struct gpu_grav_src_payload_t {
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     double gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double dustmass;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
     Vec3<double> d_dm;   /* displacement to the DM mass centre (= the total CoM only for a pure-DM leaf) */
@@ -1332,6 +1342,9 @@ gpu_grav_member_optional_sums_init(gpu_grav_member_optional_sums_t &optional)
 #endif
 #ifdef RT_USE_TREECOL_FOR_NH
     {int kb; for(kb=0; kb<RT_USE_TREECOL_FOR_NH; kb++) {optional.treecol_angular_bins[kb]=0.0;}}
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {optional.treecol_pixel_column[kp] = 0;}
 #endif
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
     optional.m_enc_in_rcrit = 0.0;
@@ -1754,6 +1767,9 @@ gpu_grav_evaluate_pair(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
         grav_treecol_accumulate(src.dr, r, fac_accel, pl.gasmass, src.mass, angular_bin_size, optional_sums.treecol_angular_bins);
     }
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    if(in.open.ptype == 0) {treecol_pixels_accumulate(optional_sums.treecol_pixel_column, src.dr, r, DMAX(in.tgt.h, src.h_p), pl.dustmass);}
+#endif
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
     /* per-interaction mass accumulation: each visited node contributes its multipole mass when within Rcrit */
     if(r < in.r_for_total_menclosed) {optional_sums.m_enc_in_rcrit += src.mass;}
@@ -1938,6 +1954,9 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
      * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
     if(src.ptype_sec == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
 #endif
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    pl.dustmass = (in.open.ptype == 0) ? treecol_pixels_dust_mass(no, src.mass, P_dev, ctx.CellP_dev) : 0;
 #endif
 #ifdef RT_USE_GRAVTREE
     /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT
@@ -2134,6 +2153,9 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     pl.gasmass = tree_soa->gasmass[idx];
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    pl.dustmass = tree_soa->dustmass[idx];
+#endif
 #ifdef RT_USE_GRAVTREE
     /* Load node stellar luminosity only for valid gas targets (mirrors forcetree.cc; the RT
      * accumulation is gated the same way). */
@@ -2244,6 +2266,9 @@ gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
 #endif
 #ifdef RT_USE_TREECOL_FOR_NH
     {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P_dev[target].ColumnDensityBins[k] = optional.treecol_angular_bins[k];}}
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    if(in.open.ptype == 0) {for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {ctx.CellP_dev[target].TreeColDustColumn[kp] = (float) optional.treecol_pixel_column[kp];}}
 #endif
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
     P_dev[target].MencInRcrit = optional.m_enc_in_rcrit;
@@ -4430,6 +4455,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
              * but kept explicit for correctness on non-UVM targets. */
 #ifdef RT_USE_TREECOL_FOR_NH
             {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P[i].ColumnDensityBins[k] = P_dev[i].ColumnDensityBins[k];}}
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            if(P[i].Type == 0) {for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {CellP[i].TreeColDustColumn[kp] = CellP_dev[i].TreeColDustColumn[kp];}}
 #endif
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
             P[i].MencInRcrit = P_dev[i].MencInRcrit;

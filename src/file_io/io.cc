@@ -49,6 +49,12 @@ static int block_written_in_snapshot(enum iofields blocknr)
     if(All.SnapFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
        || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+       || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+       || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
+#endif
 #endif
        )) {return 0;}
 #endif
@@ -137,6 +143,9 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:snapshot_buffer");   /* collective decision; not every caller polls after savepositions */
             return;
         }
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+        ledger_output(); /* one row per snapshot written; the ledger's only reduction */
+#endif
         if(!(CommBuffer = mymalloc("CommBuffer", bytes)))
         {
             printf("failed to allocate memory for `CommBuffer' (%g MB).\n", bytes / (1024.0 * 1024.0));
@@ -1533,6 +1542,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type) {struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); *ip_int++ = (int) r.event_bits; n++;}
+            break;
+#endif
         case IO_STAGE_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; pindex++)
@@ -1555,11 +1570,25 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *fp++ = (MyOutputFloat) ((CellP[pindex].PhotoionizedUntil > All.Ti_Photoion) ? 1 : 0);
+                    n++;
+                }
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
@@ -1568,6 +1597,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+                    if(blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE) {v = r.last_wind_log_age;}
+                    if(blocknr == IO_SINGLE_STAR_BIRTH_MASS) {v = r.M_birth;}
 #endif
                     *fp++ = (MyOutputFloat) v;
                     n++;
@@ -1980,6 +2013,18 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < TREECOL_PIXELS_N; k++) {fp[k] = (MyOutputFloat) CellP[pindex].TreeColDustColumn[k];}
+                    fp += TREECOL_PIXELS_N;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             for(n = 0; n < pc; pindex++)
@@ -2338,6 +2383,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             bytes_per_blockelement = sizeof(int);
             break;
 
@@ -2407,11 +2455,18 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -2516,6 +2571,12 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
                 bytes_per_blockelement = (3*N_RT_FREQ_BINS) * sizeof(MyInputFloat);
             else
                 bytes_per_blockelement = (3*N_RT_FREQ_BINS) * sizeof(MyOutputFloat);
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            bytes_per_blockelement = TREECOL_PIXELS_N * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
 #endif
             break;
 
@@ -2715,6 +2776,9 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             typekey = 0;		/* native int */
             break;
 
@@ -2840,11 +2904,21 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
 #endif
         case IO_STAGE_PROTOSTAR:
@@ -2934,6 +3008,12 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_CBE_RAD_MOMENTS:
 #if defined(CBE_INTEGRATOR_RADIATION)
             values=CBE_INTEGRATOR_RADIATION_IO_VALUES;
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            values = TREECOL_PIXELS_N;
 #endif
             break;
 
@@ -3158,6 +3238,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
+        case IO_TREECOL_DUST_COLUMN:
         case IO_EDDINGTON_TENSOR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_U:
@@ -3339,11 +3420,23 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 0; i < 6; i++) {if(i != 5) {typelist[i] = 0;}}
             return npart_in_file[5];
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(i = 1; i < 6; i++) {typelist[i] = 0;}
+            return ngas;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return nstars;
@@ -3919,11 +4012,22 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            return 1;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
             return 1;
             break;
@@ -4024,6 +4128,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_PARTVEL:
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            return 1;
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
             return 1;
 #endif
             break;
@@ -4447,6 +4557,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_ZAMS_MASS:
             strncpy(label, "PSMS", 4);
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strncpy(label, "PION", 4);
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strncpy(label, "SSMD", 4);
@@ -4458,6 +4573,19 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strncpy(label, "SSRB", 4);
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+            strncpy(label, "SSEB", 4);
+            break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strncpy(label, "SSWA", 4);
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strncpy(label, "SSMB", 4);
+            break;
+#endif
+#endif
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -4532,6 +4660,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             break;
         case IO_RAD_ACCEL:
             strncpy(label, "RADA", 4);
+            break;
+        case IO_TREECOL_DUST_COLUMN:
+            strncpy(label, "TCDC", 4);
             break;
         case IO_EDDINGTON_TENSOR:
             strncpy(label, "ET", 4);
@@ -4959,6 +5090,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_AGE_PROTOSTAR:
             strcpy(buf, "ProtoStellarAge");
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strcpy(buf, "Photoionized");
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strcpy(buf, "SingleStarDrawnMass");
@@ -4970,6 +5106,19 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strcpy(buf, "SingleStarBirthDensity");
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+            strcpy(buf, "SingleStarEventBits");
+            break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strcpy(buf, "SingleStarLastWindLogAge");
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strcpy(buf, "SingleStarBirthMass");
+            break;
+#endif
+#endif
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -5026,6 +5175,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
 #endif
         case IO_PRESSURE:
             strcpy(buf, "Pressure");
+            break;
+        case IO_TREECOL_DUST_COLUMN:
+            strcpy(buf, "TreeColDustColumn");
             break;
         case IO_EDDINGTON_TENSOR:
             strcpy(buf, "EddingtonTensor");
@@ -5941,7 +6093,7 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.CosmicRay_SNeFraction); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "HIIRegion_fLum_Coupled", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.HIIRegion_fLum_Coupled); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif

@@ -1,0 +1,38 @@
+# KETJU (MSTAR chain regularisation, KETJU_REGULARIZATION): included by src/Makefile when the flag is set.
+# MSTAR is a separate library (ketju-integrator, C++/Kokkos, GPLv3), installed beforehand with scripts/get_ketju.sh and never
+# fetched by make. The script builds the newest commit of KETJU_BRANCH against this SYSTYPE's Kokkos and records the commit in
+# ketju.stamp; the run log prints it. The default install directory is named by the branch and the Kokkos install.
+# Set KETJU_PATH in your SYSTYPE block, the environment or on the make line to use another install (a relative path counts from src/).
+KETJU_REPO   ?= https://github.com/Ulli1991/ketju-integrator.git
+KETJU_BRANCH ?= main
+KETJU_PREFIX ?= $(HOME)/.ketju
+KETJU_KOKKOS := $(or $(strip $(KOKKOS_PATH)),$(patsubst -I%/include,%,$(firstword $(filter -I%,$(KOKKOS_CPPFLAGS)))))
+ifeq ($(strip $(KETJU_PATH)),)
+KETJU_PATH := $(KETJU_PREFIX)/$(KETJU_BRANCH)-kokkos-$(shell printf '%s' '$(KETJU_KOKKOS)' | cksum | cut -d' ' -f1)
+endif
+override KETJU_PATH := $(abspath $(KETJU_PATH))
+KETJU_LIB := $(firstword $(wildcard $(KETJU_PATH)/lib/libmstar.a $(KETJU_PATH)/lib64/libmstar.a))
+KETJU_OK  := $(and $(wildcard $(KETJU_PATH)/include/mstar/mstar.hpp),$(wildcard $(KETJU_PATH)/include/ketju_integrator/ketju_integrator.h),$(KETJU_LIB))
+KETJU_COMMIT := $(or $(shell sed -n 's/^commit: //p' $(KETJU_PATH)/ketju.stamp 2> /dev/null | head -1),unknown)
+ifneq ($(filter ketju-path,$(MAKECMDGOALS)),)
+# what scripts/get_ketju.sh asks: where the install goes, and the compiler and Kokkos to build it with
+ketju-path:
+	@echo "KETJU_PATH='$(KETJU_PATH)'"; echo "KETJU_REPO='$(KETJU_REPO)'"; echo "KETJU_BRANCH='$(KETJU_BRANCH)'"
+	@echo "KETJU_KOKKOS='$(KETJU_KOKKOS)'"; echo "KETJU_CXX='$(firstword $(GPU_CC))'"; echo "KETJU_OK='$(if $(KETJU_OK),1,0)'"
+else ifeq ($(filter clean,$(MAKECMDGOALS)),)
+$(if $(KETJU_OK),,$(error KETJU_REGULARIZATION: no MSTAR install (include/mstar/mstar.hpp, include/ketju_integrator/ketju_integrator.h, lib/libmstar.a) at KETJU_PATH=$(KETJU_PATH); run scripts/get_ketju.sh))
+endif
+OBJS += gravity/ketju/ketju_mstar_kokkos.o gravity/ketju/ketju_params.o gravity/ketju/ketju_coupling.o
+INCL += gravity/ketju/ketju_mstar_kokkos.h gravity/ketju/ketju_precompiler_logic.h gravity/ketju/ketju_proto.h \
+        gravity/ketju/ketju_global_fields.h gravity/ketju/ketju_particle_fields.h
+CFLAGS += -I$(KETJU_PATH)/include
+# which install the objects were built with, rewritten only when the path, the library or the commit changes: file times do not show
+# a switch to an older install
+KETJU_USED := gravity/ketju/ketju_install_used.txt
+ifeq ($(filter clean ketju-path,$(MAKECMDGOALS)),)
+$(shell u="$(KETJU_PATH) $$(cksum < $(KETJU_LIB)) $(KETJU_COMMIT)"; [ "$$u" = "$$(cat $(KETJU_USED) 2> /dev/null)" ] || echo "$$u" > $(KETJU_USED))
+endif
+$(filter gravity/ketju/%,$(OBJS)): $(KETJU_USED)
+$(KETJU_USED): ;
+gravity/ketju/ketju_mstar_kokkos.o: CFLAGS += -DKETJU_MSTAR_COMMIT='"$(KETJU_COMMIT)"'
+LIBS += $(KETJU_LIB) $(KOKKOS_LDFLAGS) $(KOKKOS_LIBS_PATH) $(KOKKOS_LIBS)

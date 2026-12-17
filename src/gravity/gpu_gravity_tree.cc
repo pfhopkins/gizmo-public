@@ -225,6 +225,9 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     PLACE_WALK(gasmass, MyGravFloat, n);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    PLACE_WALK(dustmass, MyGravFloat, n);
+#endif
 #ifdef RT_USE_GRAVTREE
     PLACE_WALK(stellar_lum, MyGravFloat, (size_t) n * (size_t) N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
@@ -523,6 +526,9 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     GIZMO_SOA_COPY(gasmass, n_old);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    GIZMO_SOA_COPY(dustmass, n_old);
+#endif
 #ifdef RT_USE_GRAVTREE
     GIZMO_SOA_COPY(stellar_lum, (long) n_old * N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
@@ -667,6 +673,9 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     push_rng(soa_.gasmass, sizeof(MyGravFloat), start_slot, count);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    push_rng(soa_.dustmass, sizeof(MyGravFloat), start_slot, count);
 #endif
 #ifdef RT_USE_GRAVTREE
     push_rng(soa_.stellar_lum, (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat), start_slot, count);

@@ -41,7 +41,7 @@ static struct MechFBTouchedList mechfb_get_persistent_home_touched(void);
  * ========================================================================== */
 int mechfb_compute_num_modes(void) {
     int num_modes = 3;
-#if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     num_modes = 4;
 #if defined(GALSF_FB_FIRE_RPROCESS)
     num_modes = 5;
@@ -109,7 +109,7 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
                  * coupling pass will use: SNe if any this step, else stellar mass loss. A star with both shares
                  * these weights between them; separate ones would cost a neighbour pass per channel. */
                 int channel = 0;
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
                 channel = (P[i].SNe_ThisTimeStep > 0) ? 0 : ((P[i].MassReturn_ThisTimeStep > 0) ? 1 : -1);
 #endif
                 if (channel >= 0) {
@@ -139,6 +139,9 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
     loc->KernelRadius = fb.KernelRadius;
     loc->V_i = fb.V_i;
     loc->SNe_v_ejecta = fb.SNe_v_ejecta;
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    loc->m_ia_convert = (loop_iteration == 0 && fb.Msne > 0) ? single_star_type_ia_converted_gas(i) : 0;
+#endif
     loc->TimeBin = P[i].TimeBin;  /* source TimeBin -- for downstream wakeup-mark encoding */
     for (int k = 0; k < AREA_WEIGHTED_SUM_ELEMENTS; ++k) loc->Area_weighted_sum[k] = fb.Area_weighted_sum[k];
 #ifdef METALS
@@ -541,6 +544,10 @@ static void mechfb_gas_delta_zero(struct MechFBGasDelta *d) {
     d->TE_injected = 0;
     for (int k = 0; k < 3; ++k) d->p_injected[k] = 0;
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) d->Z_injected[k] = 0;
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    d->m_ia_converted = 0;
+    for (int k = 0; k < NUM_METAL_SPECIES; ++k) d->Z_ia_converted[k] = 0;
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     d->Mass_Where_Dust_Shocked = 0;
 #endif
@@ -563,6 +570,10 @@ static void mechfb_gas_delta_add(struct MechFBGasDelta *dst,
     dst->TE_injected += src->TE_injected;
     for (int k = 0; k < 3; ++k) dst->p_injected[k] += src->p_injected[k];
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) dst->Z_injected[k] += src->Z_injected[k];
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    dst->m_ia_converted += src->m_ia_converted;
+    for (int k = 0; k < NUM_METAL_SPECIES; ++k) dst->Z_ia_converted[k] += src->Z_ia_converted[k];
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     dst->Mass_Where_Dust_Shocked += src->Mass_Where_Dust_Shocked;
 #endif

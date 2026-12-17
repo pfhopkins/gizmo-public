@@ -53,7 +53,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite or negative */
 static void stella_stars_check(void)
 {
-    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
+    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, BAD_BIRTH_MASS, NCOUNT};
     long long n[NCOUNT] = {0}; n[NO_DRAWN] = stella_no_drawn_mass; n[BAD_DRAWN] = stella_bad_drawn_mass;
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4) {continue;}
@@ -68,6 +68,10 @@ static void stella_stars_check(void)
         }
         if(!isfinite(Zb)) {n[BAD_Z]++;} else if(Zb < 0 || (Zb == 0 && RestartFlag == 0)) {n[LOW_Z]++;} /* a snapshot may hold a star born in metal-free gas */
         if(!isfinite(P[i].Mass) || P[i].Mass <= 0) {n[BAD_MASS]++;} /* a massless star would be taken for one still collecting its gas */
+#ifdef GALSF_RESOLVEDISM_WINDS
+        const double Mb = SingleStars.M_birth[single_star_slot(P[i].StarIdx)]; /* 0 = not in the file */
+        if(Mb != 0 && !(isfinite(Mb) && Mb >= (1 - 1.e-6) * P[i].Mass * UNIT_MASS_IN_SOLAR)) {n[BAD_BIRTH_MASS]++;} /* 1e-6: the file may hold single precision */
+#endif
     }
     MPI_Allreduce(MPI_IN_PLACE, n, NCOUNT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {
@@ -80,6 +84,7 @@ static void stella_stars_check(void)
         if(n[LOW_Z]) {printf("Single stars: %lld have a SingleStarBirthMetallicity %s\n", n[LOW_Z], RestartFlag == 0 ? "of zero or below" : "below zero");}
         if(n[BAD_MASS]) {printf("Single stars: %lld have a mass of zero or below, or not finite\n", n[BAD_MASS]);}
         if(n[BAD_DRAWN]) {printf("Single stars: %lld Type 4 particles have a SingleStarDrawnMass that is not finite or negative\n", n[BAD_DRAWN]);}
+        if(n[BAD_BIRTH_MASS]) {printf("Single stars: %lld have a SingleStarBirthMass below their mass, or not finite\n", n[BAD_BIRTH_MASS]);}
         fflush(stdout);
     }
     if(n[BAD_AGE]) {endrun(91603);}
@@ -89,6 +94,7 @@ static void stella_stars_check(void)
     if(n[LOW_A]) {endrun(91608);}
     if(n[BAD_MASS]) {endrun(91609);}
     if(n[BAD_DRAWN]) {endrun(91611);}
+    if(n[BAD_BIRTH_MASS]) {endrun(91612);}
 }
 #endif
 
@@ -540,14 +546,14 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CHILD_ID:		// particle child ID //
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+            if(RestartFlag == 2 || (RestartFlag == 0 && KEEP_CHILD_IDS_FROM_FILE)) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
 #ifdef SUBFIND_HBT
             if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
 #endif
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+            if(RestartFlag == 2 || (RestartFlag == 0 && KEEP_CHILD_IDS_FROM_FILE)) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
 #ifdef SUBFIND_HBT
             if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
 #endif
@@ -664,6 +670,17 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_SINGLE_STAR_BIRTH_DENSITY: /* fills an existing record */
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive; 3 (past death at the start) holds for the run of a snapshot, a fresh start decides it again */
+            for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2 || (v == 3 && RestartFlag != 0)) ? (uint8_t) v : 0;}}
+            break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE: /* both fill an existing record; absent = 0: single_star_wind_state_at_start */
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {((blocknr == IO_SINGLE_STAR_BIRTH_MASS) ? SingleStars.M_birth : SingleStars.last_wind_log_age)[single_star_slot(P[offset + n].StarIdx)] = (blocknr == IO_SINGLE_STAR_BIRTH_MASS || isfinite(v)) ? v : 0;}}
+            break;
+#endif
+#endif
 #endif
 #endif
         case IO_AGE:		/* Age of stars */
@@ -1320,6 +1337,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_HALL:
         case IO_SOFT:
         case IO_SHOCKMACHNUM:
+        case IO_TREECOL_DUST_COLUMN:
             break;
 
         case IO_HERMITE_POS:
@@ -1747,6 +1765,12 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_SINGLE_STAR_DRAWN_MASS && blocknr != IO_SINGLE_STAR_BIRTH_Z /* initial conditions may carry single stars */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                    && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+                   && blocknr != IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+                   && blocknr != IO_SINGLE_STAR_LAST_WIND_LOG_AGE && blocknr != IO_SINGLE_STAR_BIRTH_MASS
+#endif
+#endif
 #endif
                    && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
 #endif
@@ -1755,14 +1779,23 @@ int read_file(char *fname, int readTask, int lastTask)
 
 
             if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+            if(blocknr == IO_PHOTOIONIZED) {continue;} /* output only: the first solve marks the cells */
+#endif
 #ifdef GALSF_RESOLVEDISM
             if(All.ICFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+               || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+               || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
+#endif
 #endif
                )) {continue;}
 #endif
-            if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
+            if(RestartFlag == 0 && !KEEP_CHILD_IDS_FROM_FILE && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}
 #endif
@@ -1830,6 +1863,10 @@ int read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 2 && blocknr == IO_HII) {continue;}
             if(RestartFlag == 2 && blocknr == IO_HeI) {continue;}
             if(RestartFlag == 2 && blocknr == IO_HeII) {continue;}
+#endif
+
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            if(RestartFlag == 2 && All.ICFormat != 1 && blocknr == IO_TREECOL_DUST_COLUMN) {continue;} /* Format 1 must consume the record; the first gravity walk recomputes it */
 #endif
 
 #if defined(IO_MOLECFRAC_NOT_IN_ICFILE)

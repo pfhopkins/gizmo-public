@@ -13,6 +13,8 @@
 
 struct single_star_records SingleStars;
 static int *single_star_free_slots = NULL, single_star_n_free = 0; /* stack of unused slots */
+static unsigned long long single_star_version = 1; /* counts the records of massive stars given out and returned */
+unsigned long long single_star_records_version(void) {return single_star_version;}
 static int single_star_no_memory = 0; /* an enlargement failed and the stop is pending: not tried again for every further star */
 
 /* bytes per slot: every field, the used flag and the free-list entry */
@@ -33,6 +35,14 @@ static void *ssr_enlarged(const void *p, size_t elem, int n_old, int n_new)
     if(p && n_old > 0) {memcpy(q, p, (size_t)n_old * elem);}
     memset((char *)q + (size_t)n_old * elem, 0, (size_t)(n_new - n_old) * elem);
     return q;
+}
+
+/* the columns kernels read, where they find them (All is mirrored to the device) */
+static void ssr_publish(void)
+{
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    All.SingleStarRecDev.M_drawn = SingleStars.M_drawn; All.SingleStarRecDev.Z_birth = SingleStars.Z_birth;
+#endif
 }
 
 static void ssr_free_arrays(struct single_star_records *t, int *slots)
@@ -62,7 +72,7 @@ int single_star_record_resize(int capacity)
         single_star_no_memory = 1; endrun(7821); return 0;
     }
     ssr_free_arrays(&SingleStars, single_star_free_slots);
-    SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots;
+    SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots; ssr_publish();
     for(int s = capacity - 1; s >= n_old; s--) {single_star_free_slots[single_star_n_free++] = s;}
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long)(capacity - n_old) * (long long)ssr_slot_bytes());
     return 1;
@@ -72,7 +82,7 @@ void single_star_records_free_all(void)
 {
     ssr_free_arrays(&SingleStars, single_star_free_slots);
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -(long long)SingleStars.capacity * (long long)ssr_slot_bytes());
-    memset(&SingleStars, 0, sizeof(SingleStars)); single_star_free_slots = NULL; single_star_n_free = 0;
+    single_star_version++; memset(&SingleStars, 0, sizeof(SingleStars)); single_star_free_slots = NULL; single_star_n_free = 0; ssr_publish();
 }
 
 int single_star_record_reset(int capacity)
@@ -83,7 +93,7 @@ int single_star_record_reset(int capacity)
 
 void single_star_record_rebuild_free_list(void)
 {
-    single_star_n_free = 0; SingleStars.n_used = 0;
+    single_star_n_free = 0; SingleStars.n_used = 0; single_star_version++;
     for(int s = SingleStars.capacity - 1; s >= 0; s--) {if(SingleStars.used[s]) {SingleStars.n_used++;} else {single_star_free_slots[single_star_n_free++] = s;}}
 }
 
@@ -95,7 +105,7 @@ int single_star_record_new(const struct single_star_record *r)
         if(!single_star_record_resize(next_cap)) {return 0;}
     }
     int s = single_star_free_slots[--single_star_n_free];
-    SingleStars.used[s] = 1; SingleStars.n_used++;
+    SingleStars.used[s] = 1; SingleStars.n_used++; if(!(r->M_drawn < SINGLE_STAR_MASSIVE)) {single_star_version++;}
 #define SSR_SET(type, name, comment) SingleStars.name[s] = r->name;
     GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_SET)
 #undef SSR_SET
@@ -106,7 +116,7 @@ void single_star_record_free(int star_idx)
 {
     int s = single_star_slot(star_idx);
     if(star_idx <= 0 || s >= SingleStars.capacity || !SingleStars.used[s]) {return;}
-    SingleStars.used[s] = 0; SingleStars.n_used--;
+    SingleStars.used[s] = 0; SingleStars.n_used--; if(!(SingleStars.M_drawn[s] < SINGLE_STAR_MASSIVE)) {single_star_version++;}
     single_star_free_slots[single_star_n_free++] = s;
 }
 

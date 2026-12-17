@@ -17,6 +17,9 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#include "../galaxy_sf/single_star_imf.h"
+#endif
 
 
 /*! \file begrun.c
@@ -165,6 +168,9 @@ void begrun(void)
 
 #ifdef COOLING
   InitCool();
+#ifdef SGCHEM
+  if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
+#endif
 #endif
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
   InitCool_dm();
@@ -304,8 +310,17 @@ void begrun(void)
     if(gizmo_poll_controlled_stop()) return;
 #endif
 
+#ifdef KETJU_REGULARIZATION
+    kj_mstar_startup(); /* the installed MSTAR library: commit in the log, checked before any work is done */
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
 #ifdef TURB_DRIVING
     init_turb();
+#endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+    ledger_init();
+    if(gizmo_poll_controlled_stop()) return;
 #endif
 
 #if defined(DM_SIDM)
@@ -324,6 +339,10 @@ void begrun(void)
     {
       init();			/* ... read in initial model */
       if(gizmo_poll_controlled_stop()) return; /* initial conditions refused while being set up (e.g. a CompositionType naming no material) */
+#ifdef TEST_KETJU_MSTAR_PAIR
+      ketju_test_mstar_pair();
+      if(gizmo_poll_controlled_stop()) return;
+#endif
     }
   else
     {
@@ -336,7 +355,7 @@ void begrun(void)
 				   copied in the way below.
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
-
+      check_child_identities(); /* star-forming builds: (ID, child number) unique, old-rule state converted if asked; empty otherwise */
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
@@ -401,6 +420,10 @@ void begrun(void)
       All.TurbDynamicDiffIterations = all.TurbDynamicDiffIterations;
       All.TurbDynamicDiffMax = all.TurbDynamicDiffMax;
       All.TurbDynamicDiffSmoothing = all.TurbDynamicDiffSmoothing;
+#endif
+#ifdef KETJU_REGULARIZATION
+      All.KetjuIntegrationTolerance = all.KetjuIntegrationTolerance;
+      All.KetjuMaxStepCount = all.KetjuMaxStepCount;
 #endif
 #ifdef NUCLEAR_NETWORK
       All.NuclearBurningFloor_T = all.NuclearBurningFloor_T;
@@ -493,6 +516,16 @@ void begrun(void)
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
         All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+        All.MaxStellarTimestep = all.MaxStellarTimestep;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+        All.FacSfThreshMJ = all.FacSfThreshMJ;
+        All.SFCooldownFreeFallFraction = all.SFCooldownFreeFallFraction;
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        All.nHcutoffSF = all.nHcutoffSF;
+#endif
+#endif
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -558,8 +591,11 @@ void begrun(void)
 #if defined(GALSF) && defined(GALSF_FB_FIRE_RT_LOCALRP)
         All.RP_Local_Momentum_Renormalization = all.RP_Local_Momentum_Renormalization;
 #endif
-#if defined(GALSF) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#if defined(GALSF) && (defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
         All.HIIRegion_fLum_Coupled = all.HIIRegion_fLum_Coupled;
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        All.PhotoionMaxSearchRadius = all.PhotoionMaxSearchRadius; All.PhotoionMaxTimestep = all.PhotoionMaxTimestep;
 #endif
 #ifdef RT_LEBRON
         All.PhotonMomentum_Coupled_Fraction = all.PhotonMomentum_Coupled_Fraction;
@@ -760,6 +796,9 @@ void begrun(void)
 
 
   if(All.ComovingIntegrationOn) {init_drift_table();}
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+  single_star_feedback_start(); /* stars past their death in the initial conditions; main() polls for its stop */
+#endif
 
   if(RestartFlag == 2)
     { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
@@ -1153,8 +1192,16 @@ void open_outputfiles(void)
     fprintf(FdBalance, "FoF & subfind  = '%c' / '%c'\n", CPU_Symbol[CPU_FOF], CPU_SymbolImbalance[CPU_FOF]);
     fprintf(FdBalance, "Grain/PIC part = '%c' / '%c'\n", CPU_Symbol[CPU_DRAGFORCE], CPU_SymbolImbalance[CPU_DRAGFORCE]);
     fprintf(FdBalance, "Mech/Thermal FB= '%c' / '%c'\n", CPU_Symbol[CPU_SNIIHEATING], CPU_SymbolImbalance[CPU_SNIIHEATING]);
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+    fprintf(FdBalance, "Photoion fronts= '%c' / '%c'\n", CPU_Symbol[CPU_PHOTOION_PER_DIRECTION], CPU_SymbolImbalance[CPU_PHOTOION_PER_DIRECTION]);
+#else
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE)
+    fprintf(FdBalance, "Stella radp    = '%c' / '%c'\n", CPU_Symbol[CPU_STELLA_RADPRESSURE], CPU_SymbolImbalance[CPU_STELLA_RADPRESSURE]);
+#else
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
+#endif
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
     fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
     fprintf(FdBalance, "Transport-ghost= '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_GHOST], CPU_SymbolImbalance[CPU_TRANSPORT_GHOST]);
@@ -1210,6 +1257,16 @@ void open_outputfiles(void)
     }
 #endif
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "HIIheating.txt");
+    if(!(FdHIIHeating = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
+    else if(RestartFlag == 0) {
+        fprintf(FdHIIHeating,"%s Cells ionised by single stars, per direction [GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION], one row per step with sources. Columns represent: \n",prefix_char);
+        fprintf(FdHIIHeating,"%s   (1) time [code] (2) ionising stars (3) their photon rate [1/s] (4) ionised cells (5) their mass [Msun] (6) their mass-weighted distance from their star [physical kpc] \n",prefix_char);
+        fprintf(FdHIIHeating,"%s   (7) recombination rate of the ionised cells / photon rate (8, 9) smallest and largest such ratio of a single star (10) search passes \n",prefix_char);
+    }
+#endif
+
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "HIIheating.txt");
     if(!(FdHIIHeating = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
@@ -1237,6 +1294,9 @@ void open_outputfiles(void)
         fprintf(FdSNeFBLogFile,"%s   (6) Mean timestep of active particles [code units] \n",prefix_char);
         fprintf(FdSNeFBLogFile,"%s   (7) Mean event rates of active particles [code units] \n",prefix_char);
     }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+    single_star_events_open();
+#endif
 #endif
 
 #if defined(RT_CHEM_PHOTOION) && defined(OUTPUT_ADDITIONAL_RUNINFO)
@@ -1759,6 +1819,12 @@ void read_parameter_file(char *fname)
       id[nt++] = REAL;
 #endif
 
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        strcpy(tag[nt], "TreeColShieldingLength");
+        addr[nt] = &All.TreeColShieldingLength;
+        id[nt++] = REAL;
+#endif
+
 #ifdef DEVELOPER_MODE
         strcpy(tag[nt], "ErrTolIntAccuracy");
         addr[nt] = &All.ErrTolIntAccuracy;
@@ -2030,7 +2096,7 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 #endif
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
         strcpy(tag[nt], "HIIRegion_fLum_Coupled");
         addr[nt] = &All.HIIRegion_fLum_Coupled;
         id[nt++] = REAL;
@@ -2293,6 +2359,19 @@ void read_parameter_file(char *fname)
         addr[nt] = All.StellarTablesFile;
         strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        strcpy(tag[nt], "PhotoionMaxSearchRadius");
+        addr[nt] = &All.PhotoionMaxSearchRadius;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "PhotoionMaxTimestep");
+        addr[nt] = &All.PhotoionMaxTimestep;
+        id[nt++] = REAL;
+#endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+        strcpy(tag[nt], "MaxStellarTimestep");
+        addr[nt] = &All.MaxStellarTimestep;
+        id[nt++] = REAL;
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -2629,6 +2708,33 @@ void read_parameter_file(char *fname)
 
       strcpy(tag[nt], "TempClouds");
       addr[nt] = &All.TempClouds;
+      id[nt++] = REAL;
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+      strcpy(tag[nt], "IMFSampleMinMass");
+      addr[nt] = &All.IMFSampleMinMass;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "IMFSampleMaxMass");
+      addr[nt] = &All.IMFSampleMaxMass;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "SingleStarsRNGRealisation");
+      addr[nt] = &All.SingleStarsRNGRealisation;
+      id[nt++] = INT;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+      strcpy(tag[nt], "FacSfThreshMJ");
+      addr[nt] = &All.FacSfThreshMJ;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "SFCooldownFreeFallFraction");
+      addr[nt] = &All.SFCooldownFreeFallFraction;
+      id[nt++] = REAL;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+      strcpy(tag[nt], "nHcutoffSF");
+      addr[nt] = &All.nHcutoffSF;
       id[nt++] = REAL;
 #endif
 
@@ -3197,6 +3303,10 @@ void read_parameter_file(char *fname)
 #endif
 #endif  // CHIMES
 
+#ifdef KETJU_REGULARIZATION
+      nt = ketju_register_params(tag, addr, id, nt, MAXTAGS, REAL, INT);
+#endif
+
         if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
 
         if((fd = fopen(fname, "r")))
@@ -3333,6 +3443,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("WorkingMemoryPoolSize",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: the size of the working memory pool will be worked out from what this run needs, once its particle count is known. Set it here only to override that.\n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("ICFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 ICs format (=%d) - change this if needed for your ICs (many codes generate ICs in the old GADGET unformatted binary format, which requires value=1 here) \n",tag[i],alternate_tag[i],All.ICFormat); continue;}
                 if(strcmp("NumFilesWrittenInParallel",tag[i])==0) {*((int *)addr[i]) = NTask; printf("Tag %s (%s) not set in parameter file: defaulting to the number of MPI ranks, so every rank writes or reads its restart file at once (=%d) \n",tag[i],alternate_tag[i],All.NumFilesWrittenInParallel); continue;}
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                if(strcmp("TreeColShieldingLength",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to columns as far as the tree walk reaches (=%g) \n",tag[i],alternate_tag[i],*((double *)addr[i])); continue;}
+#endif
                 if(strcmp("NumFilesPerSnapshot",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to single-file snapshots (=%d) \n",tag[i],alternate_tag[i],All.NumFilesPerSnapshot); continue;}
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
@@ -3501,7 +3614,11 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
                 if(strcmp("WindMomentumLoading",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.RP_Local_Momentum_Renormalization); continue;}
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+                if(strcmp("PhotoionMaxSearchRadius",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s not set in parameter file: defaulting to %g physical kpc \n",tag[i],All.PhotoionMaxSearchRadius); continue;}
+                if(strcmp("PhotoionMaxTimestep",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to %g yr (no limit) \n",tag[i],All.PhotoionMaxTimestep); continue;}
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
                 if(strcmp("HIIRegion_fLum_Coupled",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.HIIRegion_fLum_Coupled); continue;}
 #endif
 #ifdef RT_LEBRON
@@ -3525,6 +3642,14 @@ void read_parameter_file(char *fname)
                 if(strcmp("CosmicRayDiffusionCoeff",tag[i])==0) {*((double *)addr[i])=690.; printf("Tag %s (%s) not set in parameter file: defaulting to observationally-favored diffusivity ~3e29, assuming units kpc/h and km/s (=%g) \n",tag[i],alternate_tag[i],All.CosmicRayDiffusionCoeff); continue;}
 #endif
                 if(strcmp("CosmicRay_SNeFraction",tag[i])==0) {*((double *)addr[i])=0.1; printf("Tag %s (%s) not set in parameter file: defaulting to observationally-favored ~10 percent conversion to CRs (=%g) \n",tag[i],alternate_tag[i],All.CosmicRay_SNeFraction); continue;}
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                if(strcmp("SingleStarsRNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to realisation 0\n",tag[i]); continue;}
+                if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MIN; printf("Tag %s not set in parameter file: defaulting to the hydrogen-burning limit (%g Msun)\n",tag[i],SINGLE_STAR_IMF_MASS_MIN); continue;}
+                if(strcmp("IMFSampleMaxMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MAX_DEFAULT; printf("Tag %s not set in parameter file: defaulting to %g Msun\n",tag[i],SINGLE_STAR_IMF_MASS_MAX_DEFAULT); continue;}
+#endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+                if(strcmp("MaxStellarTimestep",tag[i])==0) {*((double *)addr[i])=50000.; printf("Tag %s not set in parameter file: defaulting to 50 kyr\n",tag[i]); continue;}
 #endif
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
                 if(strcmp("SfEffPerFreeFall",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to scaling-default of unity (=%g) \n",tag[i],alternate_tag[i],All.MaxSfrTimescale); continue;}
@@ -3628,13 +3753,25 @@ void read_parameter_file(char *fname)
                 if(strcmp("NuclearBurningFloor_rho",tag[i])==0) {*((double *)addr[i])=0; continue;} /* default: no density floor */
                 if(strcmp("NuclearNSE_T_threshold",tag[i])==0) {*((double *)addr[i])=6.0e9; continue;} /* default: 6 GK */
 #endif
+#ifdef KETJU_REGULARIZATION
+                if(ketju_param_default(tag[i])) {continue;}
+#endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;
             }
         }
 
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        if(!(All.IMFSampleMinMass >= SINGLE_STAR_IMF_MASS_MIN) || !(All.IMFSampleMinMass < All.IMFSampleMaxMass) || !isfinite(All.IMFSampleMaxMass)) { /* checked once: the draws and the sub-event count use these values */
+            printf("ERROR: the sampled IMF needs %g <= IMFSampleMinMass < IMFSampleMaxMass [Msun], both finite; IMFSampleMinMass = %g, IMFSampleMaxMass = %g\n",
+                   SINGLE_STAR_IMF_MASS_MIN, All.IMFSampleMinMass, All.IMFSampleMaxMass);
+            errorFlag = 1;}
+#endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        if(!(All.PhotoionMaxSearchRadius > 0)) {printf("ERROR. PhotoionMaxSearchRadius must be positive (physical kpc): it is the limit of every source's search sphere.\n"); errorFlag = 1;}
 #endif
 
         if(All.OutputListOn && errorFlag == 0) {errorFlag += read_outputlist(All.OutputListFilename);} else {All.OutputListLength = 0;}
@@ -3812,6 +3949,9 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
+#ifdef KETJU_REGULARIZATION
+    ketju_check_params();
+#endif
 #ifdef CBE_INTEGRATOR_DUST
     if(!(All.Grain_Size_Min > 0) || !(All.Grain_Internal_Density > 0))
     {
@@ -3885,6 +4025,16 @@ void read_parameter_file(char *fname)
         if(ThisTask==0) {printf("TreeUpdateHostBelowActive must be >= 0 (0 = no count-based host routing, positive = rank-local force-update count below which the host tree update is used)\n");} endrun(1);
     }
     gizmo_gpu_offload_report();
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+    if(!(isfinite(All.MaxStellarTimestep) && All.MaxStellarTimestep >= 0)) {if(ThisTask==0) {printf("MaxStellarTimestep must be finite and >=0 [yr] (0 = no limit)\n");} endrun(1);}
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    if(!(isfinite(All.FacSfThreshMJ) && All.FacSfThreshMJ > 0)) {if(ThisTask==0) {printf("FacSfThreshMJ must be finite and >0\n");} endrun(1);}
+    if(!(isfinite(All.SFCooldownFreeFallFraction) && All.SFCooldownFreeFallFraction >= 0)) {if(ThisTask==0) {printf("SFCooldownFreeFallFraction must be finite and >=0 (0 = no cool-down)\n");} endrun(1);}
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+    if(!(isfinite(All.nHcutoffSF) && All.nHcutoffSF > 0)) {if(ThisTask==0) {printf("nHcutoffSF must be finite and >0 [cm^-3]\n");} endrun(1);}
+#endif
+#endif
     if((All.ErrTolForceAcc<=0)||(All.ErrTolForceAcc>=0.01))
     {
         if(ThisTask==0) {printf("ErrTolForceAcc must be >0 and <0.01 to ensure stability \n");} endrun(1);
@@ -4117,6 +4267,10 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       All.Timebase_interval *= 2.0;
       ti_end /= 2;
       All.Ti_Current /= 2;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+      All.Ti_Photoion /= 2;
+      for(i = 0; i < N_gas; i++) {CellP[i].PhotoionizedUntil = CellP[i].PhotoionizedUntil / 2 + (CellP[i].PhotoionizedUntil & 1);} /* rounded up: a valid mark stays valid */
+#endif
 #ifdef PMGRID
       All.PM_Ti_begstep /= 2;
       All.PM_Ti_endstep /= 2;

@@ -81,7 +81,7 @@ int density_isactive(int n)
     {
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
         if(P[n].SNe_ThisTimeStep>0) return 1;
-#if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
         if(P[n].MassReturn_ThisTimeStep>0) return 1;
 #ifdef GALSF_FB_FIRE_RPROCESS
         if(P[n].RProcessEvent_ThisTimeStep>0) return 1;
@@ -92,6 +92,9 @@ int density_isactive(int n)
 #endif
 #endif
 
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+        if(stella_radp_star_shines(n)) return 1; /* its radiation pressure needs a fresh kernel, comoving or not */
+#endif
 #if defined(GALSF)
         if(P[n].DensityAroundParticle <= 0) return 1;
         if(host_all->ComovingIntegrationOn == 0)
@@ -177,7 +180,7 @@ std::vector<int> density_build_active_list(void)
     std::vector<int> active_list_concat;
     if (n_act <= 0) { return active_list_concat; }
 
-#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE) /* stella_radp_star_shines reads the stellar tables on the host */
     if (gizmo_particle_storage_is_device_resident()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)
         && !g_density_act_in_use)
@@ -263,7 +266,7 @@ std::vector<int> density_build_active_list(void)
                         if (is_galsf_stellar_candidate_type(kp[n].Type, k_comoving) && (kp[n].Mass > 0)) {
   #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
                             if (kp[n].SNe_ThisTimeStep > 0) { act = 1; break; }
-    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
                             if (kp[n].MassReturn_ThisTimeStep > 0) { act = 1; break; }
       #ifdef GALSF_FB_FIRE_RPROCESS
                             if (kp[n].RProcessEvent_ThisTimeStep > 0) { act = 1; break; }

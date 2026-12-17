@@ -1,0 +1,24 @@
+%---- turb_diff_metals: ICs written by make_turb_diff_metals_ics.py (the test generates them)
+InitCondFile                turb_diff_metals_ics
+OutputDir                   output
+ICFormat                    3
+SnapFormat                  3
+SnapshotFileBase            snapshot
+TimeBegin                   0
+TimeMax                     0.0125          % ~12 Myr
+TimeOfFirstSnapshot         0
+TimeBetSnapshot             0.003125
+TimeBetStatistics           0.05
+MaxSizeTimestep             0.003125        % = TimeBetSnapshot: snapshots fall on full synchronisation points
+MinSizeTimestep             1e-12
+UnitLength_in_cm            3.085678e21     % 1 kpc
+UnitMass_in_g               1.989e43        % 1e10 Msun
+UnitVelocity_in_cm_per_s    1.0e5           % 1 km/s
+ComovingIntegrationOn       0
+BoxSize                     0.5
+DesNumNgb                   32
+TurbDiffusionCoefficient    3.0
+NeighborLoopModeBThresholdSum 0             % Mode A: neighbours on other ranks are imported as ghosts
+NeighborLoopModeBThresholdMax 0
+MaxMemSize                  2000
+PartAllocFactor             3.0

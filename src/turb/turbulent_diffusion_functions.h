@@ -5,11 +5,15 @@
  * the flag is off the function compiles to a no-op.
  *
  * Writes out.Dyield[k] (i-side, per-thread accumulator, no atomic needed).
- * j-side writes have been removed — they were gated on the legacy
+ * By default j-side writes have been removed — they were gated on the legacy
  * j_is_active_for_fluxes flag which is always 0 in modern GIZMO.
  * Each side applies the exchange for its own step: the limiters bound the amount
  * over the pair step dt_pair = max(dt_i, dt_j), and cell i receives the fraction
  * dt_i/dt_pair of it.
+ * With METALS_EXACT_PAIRWISE_EXCHANGE the shorter step owns the pair (equal steps: half each), computes it over
+ * its own step and also writes -exchange to CellP[j].Dyield. One factor on the whole pair then keeps every debit
+ * within holding / N of the cell that gives, N = pair evaluations that can touch that cell in this pass (counted
+ * in the gradient pass), so the summed debits of a pass never exceed what a cell holds.
  *
  * Requires allvars.h, kernel.h, hydro_structs.h, hydro_pair_types.h.
  *
@@ -39,6 +43,12 @@ void turb_diff_metals_compute_pair(
 {
 #ifdef TURB_DIFF_METALS
     if(!((local.Mass>0) && (Pj.Mass>0) && ((local.TD_DiffCoeff>MIN_REAL_NUMBER) || (CPj.TD_DiffCoeff>MIN_REAL_NUMBER)))) { return; }
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* the time bin decides, since it decides who is active: the physical steps can be ordered the other way (timestep dilation, truncated first steps) */
+    if(!PAIR_EXCHANGE_I_OWNS(local.TimeBin, (int)Pj.TimeBin) && !PAIR_EXCHANGE_SPLIT(local.TimeBin, (int)Pj.TimeBin)) { return; } /* j owns the pair and does it at its own step */
+    const double owner_share = PAIR_EXCHANGE_I_OWNS(local.TimeBin, (int)Pj.TimeBin) ? 1.0 : 0.5;
+    dt_pair = dt_i; /* the owner's step */
+#endif
 
     double wt_i = 0.5, wt_j = 0.5;
     double diffusion_wt = wt_i*local.TD_DiffCoeff + wt_j*CPj.TD_DiffCoeff;
@@ -55,11 +65,16 @@ void turb_diff_metals_compute_pair(
     const double rinv2 = rinv * rinv;
     const double min_mass = DMIN(local.Mass, Pj.Mass);
     const double neg_diff_dt = -diffusion_wt * dt_pair;
+#ifndef METALS_EXACT_PAIRWISE_EXCHANGE
     const double dt_fraction_i = dt_i / dt_pair; /* cell i receives the amount for its own step */
+#endif
 #ifndef HYDRO_SPH
     const double abs_mdot_dt = fabs(mdot_estimated) * dt_pair;
 #endif
     const double f_direct_geom = Face_Area_Norm * rinv * inv_a;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    double exchange[NUM_METAL_SPECIES] = {0}; /* this evaluation's exchange into i, bounded and applied to both cells after the loop */
+#endif
 
 #if defined(TURB_DIFF_METALS_LOWORDER)
     /* With LOWORDER, grad_ij = grad_direct = d_scalar * dp * rinv^2, so grad_dot_x_ij == d_scalar
@@ -93,8 +108,12 @@ void turb_diff_metals_compute_pair(
             /* only cell i is updated, with its own step's share of the pair exchange; j takes its share when it is active.
                So across timebins metal mass is conserved to integration accuracy, as momentum and energy are; only total mass
                has machinery that makes it exact (the MFV mass flux, where the endpoint with the shorter step owns the pair and
-               updates both sides). An opt-in exact form for metals along those lines is described in GitHub issue #35. */
+               updates both sides). METALS_EXACT_PAIRWISE_EXCHANGE does the same for metals (GitHub issue #35). */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+            exchange[k_species] = owner_share * cmag;
+#else
             out.Dyield[k_species] += cmag * dt_fraction_i;
+#endif
         }
     }
 #else
@@ -139,10 +158,31 @@ void turb_diff_metals_compute_pair(
             const double dmet = (-d_scalar) * abs_mdot_dt;
             cmag = MINMOD(dmet, cmag);
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+            exchange[k_species] = owner_share * cmag;
+#else
             out.Dyield[k_species] += cmag * dt_fraction_i;
+#endif
         }
     }
 #endif /* TURB_DIFF_METALS_LOWORDER */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* debit bound: a cell gives at most (its holding) / N per evaluation; one factor for all species keeps the total
+       metallicity the sum of its species */
+    double scale = 1;
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {
+        const double a = exchange[k];
+        if(a == 0) {continue;}
+        const double hold = (a > 0) ? Pj.Mass*Pj.Metallicity[k] : local.Mass*local.Metallicity[k]; /* a > 0: j gives */
+        const double n_pairs = (a > 0) ? (double)CPj.MetalExchangeNumPairs : (double)local.MetalExchangeNumPairs;
+        const double lim = (1. - 1.e-12) * DMAX(hold, 0) / DMAX(n_pairs, 1.); /* margin for the round-off of the sum */
+        if(fabs(a) * scale > lim) {scale = lim / fabs(a);}
+    }
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {
+        const double a = exchange[k] * scale;
+        if(a != 0) {out.Dyield[k] += a; HYDRO_ATOMIC_ADD(const_cast<MyFloat *>(&CPj.Dyield[k]), (MyFloat)(-a));}
+    }
+#endif
 #endif /* TURB_DIFF_METALS */
 }
 

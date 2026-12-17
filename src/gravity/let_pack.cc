@@ -62,6 +62,7 @@
 #include "gravtree_opening.h"   /* shared opening predicate (cell/AABB variant) */
 #include "gravtree_moment_kernel.h"  /* shared node-moment CONSTRUCTION SSOT (add_particle/finalize) */
 #include "gravtree_moment_sources.h" /* shared per-particle RT/sink/CR source-input gates */
+#include "gravtree_treecol_pixels.h"
 
 #include "gpu_pseudo_update.h"  /* gpu_mirror_publish_imported_batch, gpu_set_soa_nextnode */
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
@@ -1645,6 +1646,9 @@ static void let_wire_moment_ref(struct LETNodeWire *w, moment_node_ref<MyFloat> 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     ref.gasmass  = &w->node.gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    ref.dustmass  = &w->node.dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     ref.stellar_lum = &w->node.stellar_lum[0];
 #ifdef CHIMES_STELLAR_FLUXES
@@ -1714,6 +1718,9 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
     src.force_softening   = ForceSoftening_KernelRadius(p_idx);
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
     src.sink_mass_reservoir = (double) pa->Sink_Mass_Reservoir;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    src.dustmass = treecol_pixels_dust_mass(p_idx, pa->Mass, P, CellP);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
     src.acc_prevstep[0] = (double) pa->Acc_Total_PrevStep[0];
@@ -6343,6 +6350,9 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
         src.mass = pa_gravitates ? motion.mass_ : 0.0;
 #else
         src.mass = motion.mass_;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        src.dustmass = treecol_pixels_dust_mass(p_idx, motion.mass_, P, CellP);
 #endif
     }
     struct LETNodeWire w;

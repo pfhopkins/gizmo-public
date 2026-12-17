@@ -15,6 +15,7 @@
 #include "../core/proto.h"
 #include "../core/gizmo_fatal.h"
 #include "stellar_evolution_tables.h"
+#include "single_star_imf.h"
 
 /* Single-star stellar-evolution tables (stella-tables, github.com/Ulli1991/stella-tables): lifetimes, tracks, band
    luminosities, winds, yields, remnants. Installed outside the repository by scripts/get_stella_tables.sh (a pinned stella-tables
@@ -60,11 +61,14 @@ struct StellarTablesView stellar_tables_host_view(void)
     v.type_ia_yields = T.type_ia_yields; v.remnant_type = T.remnant_type;
     v.v_wind = T.v_wind; v.log_L_LW = T.log_L_LW; v.log_L_FUV_total = T.log_L_FUV_total; v.log_L_FUV_M1 = T.log_L_FUV_M1; v.log_L_NUV = T.log_L_NUV;
     v.log_L_OPT_NIR = T.log_L_OPT_NIR; v.log_L_bol = T.log_L_bol; v.log_Q_ion = T.log_Q_ion; v.log_L_ion_tot = T.log_L_ion_tot; v.log_L_ion_H0 = T.log_L_ion_H0;
-    v.log_L_ion_He0 = T.log_L_ion_He0; v.log_L_ion_He1 = T.log_L_ion_He1; v.log_L_ion_He2 = T.log_L_ion_He2;
+    v.log_L_ion_He0 = T.log_L_ion_He0; v.log_L_ion_He1 = T.log_L_ion_He1; v.log_L_ion_He2 = T.log_L_ion_He2; v.log_Q_ion_H0 = T.log_Q_ion_H0; v.log_Q_ion_He0 = T.log_Q_ion_He0; v.log_Q_He1 = T.log_Q_He1;
     v.surface_abundances = T.surface_abundances; v.elem_ej_wind_cumulative = T.elem_ej_wind_cumulative;
     return v;
 }
 static struct StellarTablesView stbl_host; /* set once the tables are loaded */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+static void stellar_ia_fdead_init(void);
+#endif
 
 /* ========================================================================
  *  Loading: world rank 0 reads; 1D/2D tables are broadcast to every rank, the 3D/4D tables to one rank per node,
@@ -137,8 +141,8 @@ static void stellar_tables_device_build(void)
     d.elem_ej_SN_mass = stbl_to_device(h.elem_ej_SN_mass, n2d * STBL_NELEM, "stbl_ej_SN"); d.elem_ej_AGB_mass = stbl_to_device(h.elem_ej_AGB_mass, n2d * STBL_NELEM, "stbl_ej_AGB");
     d.elem_ej_wind_total = stbl_to_device(h.elem_ej_wind_total, n2d * STBL_NELEM, "stbl_wind_total");
     d.type_ia_yields = stbl_to_device(h.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM, "stbl_ia_yields");
-    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2};
-    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2};
+    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2, &h.log_Q_ion_H0, &h.log_Q_ion_He0, &h.log_Q_He1};
+    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2, &d.log_Q_ion_H0, &d.log_Q_ion_He0, &d.log_Q_He1};
     for(size_t k = 0; k < sizeof(src3) / sizeof(src3[0]); k++) {*dst3[k] = stbl_to_device(*src3[k], n3d, "stbl_3d");}
     d.surface_abundances = stbl_to_device(h.surface_abundances, n4d, "stbl_surface_abundances");
     d.elem_ej_wind_cumulative = stbl_to_device(h.elem_ej_wind_cumulative, n4d, "stbl_wind_cumulative");
@@ -167,10 +171,10 @@ void stellar_evolution_tables_free(void)
 void stellar_evolution_tables_load(void)
 {
     const size_t n2d = (size_t)STBL_NZ * STBL_NM, n3d = n2d * STBL_NAGE, n4d = n3d * STBL_NELEM;
-    enum {N3 = 13};
-    float **f3[N3] = {&StellarTbl.v_wind, &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_NUV, &StellarTbl.log_L_OPT_NIR, &StellarTbl.log_L_bol, &StellarTbl.log_Q_ion, &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0, &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2
+    enum {N3 = 16};
+    float **f3[N3] = {&StellarTbl.v_wind, &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_NUV, &StellarTbl.log_L_OPT_NIR, &StellarTbl.log_L_bol, &StellarTbl.log_Q_ion, &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0, &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2, &StellarTbl.log_Q_ion_H0, &StellarTbl.log_Q_ion_He0, &StellarTbl.log_Q_He1
     };
-    const char *n3[N3] = {"v_wind", "log_L_LW", "log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol", "log_Q_ion", "log_L_ion_tot", "log_L_ion_H0", "log_L_ion_He0", "log_L_ion_He1", "log_L_ion_He2"
+    const char *n3[N3] = {"v_wind", "log_L_LW", "log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol", "log_Q_ion", "log_L_ion_tot", "log_L_ion_H0", "log_L_ion_He0", "log_L_ion_He1", "log_L_ion_He2", "log_Q_ion_H0", "log_Q_ion_He0", "log_Q_He1"
     };
     const size_t nfloat = N3 * n3d + 2 * n4d;
 
@@ -229,12 +233,21 @@ void stellar_evolution_tables_load(void)
         err |= stbl_read(f, "lifetime_yr", H5T_NATIVE_DOUBLE, StellarTbl.lifetime_yr, STBL_NZ, STBL_NM);
         err |= stbl_read(f, "remnant_mass", H5T_NATIVE_DOUBLE, StellarTbl.remnant_mass, STBL_NZ, STBL_NM);
         err |= stbl_read(f, "remnant_type", H5T_NATIVE_INT, StellarTbl.remnant_type, STBL_NZ, STBL_NM);
+        for(int k = 0; !err && k < STBL_NZ * STBL_NM; k++) {if(StellarTbl.remnant_type[k] < REM_WD || StellarTbl.remnant_type[k] > REM_DBH) {printf("ERROR: stellar evolution table: remnant_type %d at grid star %d is none of 0 to 6\n", StellarTbl.remnant_type[k], k); err = 1;}}
         err |= stbl_read(f, "t_PMS", H5T_NATIVE_DOUBLE, StellarTbl.t_PMS, STBL_NZ, STBL_NM);
         for(int k = 0; k < N3; k++) {err |= stbl_read(f, n3[k], H5T_NATIVE_FLOAT, *f3[k], STBL_NZ, STBL_NM, STBL_NAGE);}
         err |= stbl_read(f, "surface_abundances", H5T_NATIVE_FLOAT, StellarTbl.surface_abundances, STBL_NZ, STBL_NM, STBL_NAGE, STBL_NELEM);
         err |= stbl_read(f, "elem_ej_SN_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_SN_mass, STBL_NZ, STBL_NM, STBL_NELEM);
         err |= stbl_read(f, "elem_ej_AGB_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_AGB_mass, STBL_NZ, STBL_NM, STBL_NELEM);
         err |= stbl_read(f, "type_ia_yields", H5T_NATIVE_DOUBLE, StellarTbl.type_ia_yields, STBL_NZ, STBL_NELEM);
+#ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
+        static const char *en[7] = {NULL, "E_ECSN_erg", "E_CCSN_erg", "E_FSN_erg", "E_PPISN_erg", "E_PISN_erg", "E_DBH_erg"};
+        for(int k = 1; k < 7; k++) {
+            hid_t a = H5Aopen_name(f, en[k]); StellarTbl.sn_energy_erg[k] = -1;
+            if(a < 0 || H5Aread(a, H5T_NATIVE_DOUBLE, &StellarTbl.sn_energy_erg[k]) < 0 || !(StellarTbl.sn_energy_erg[k] >= 0)) {printf("ERROR: stellar evolution table: attribute '%s' missing or negative\n", en[k]); err = 1;}
+            if(a >= 0) {H5Aclose(a);}
+        }
+#endif
         H5Fclose(f);
         }
         hid_t w = H5Fopen(wind.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -244,6 +257,11 @@ void stellar_evolution_tables_load(void)
             err |= stbl_read(w, "elem_ej_wind_total", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_wind_total, STBL_NZ, STBL_NM, STBL_NELEM);
             H5Fclose(w);
         }
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        if(!err && !(All.IMFSampleMaxMass <= StellarTbl.M[STBL_NM - 1])) { /* lookups clamp to the grid: a heavier star would be read as the top grid star */
+            printf("ERROR: IMFSampleMaxMass = %g Msun is above the largest initial mass of the stellar tables, %g Msun (M_init in %s)\n", All.IMFSampleMaxMass, StellarTbl.M[STBL_NM - 1], All.StellarTablesFile);
+            err = 1;}
+#endif
     }
     MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
     if(err) {gizmo_request_controlled_stop(7802, "stellar evolution tables: not read (the lines above say which file or dataset)", __FILE__, __LINE__, __FUNCTION__); return;}
@@ -260,6 +278,9 @@ void stellar_evolution_tables_load(void)
     MPI_Win_unlock_all(stbl_win);
     StellarTbl.loaded = 1;
     stbl_host = stellar_tables_host_view();
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    stellar_ia_fdead_init();
+#endif
     stellar_tables_device_build();
     if(ThisTask == 0) {printf("Stellar evolution tables: %d Z x %d M x %d ages, %.0f MB per node\n", STBL_NZ, STBL_NM, STBL_NAGE, nfloat * sizeof(float) / 1e6);}
 }
@@ -364,6 +385,42 @@ double stellar_type_ia_yield(double logZ, int elem)
     return stbl_type_ia_yield(stbl_host, logZ, elem);
 }
 
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+/* f_dead(t, Z) on the metallicities of the tables and a grid of log age: the mass fraction of the sampled IMF in stars that leave a
+   white dwarf and are older than their death at t */
+#define IA_FDEAD_NT 381
+static const double ia_fdead_logt0 = 6.5, ia_fdead_dlogt = 0.01; /* log10 yr: 3.2 Myr to 20 Gyr */
+static double ia_fdead[STBL_NZ][IA_FDEAD_NT];
+static void stellar_ia_fdead_init(void)
+{
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    const double m_min = All.IMFSampleMinMass, m_max = All.IMFSampleMaxMass;
+#else
+    const double m_min = SINGLE_STAR_IMF_MASS_MIN, m_max = SINGLE_STAR_IMF_MASS_MAX_DEFAULT;
+#endif
+    const int nm = 20000; const double l0 = log10(m_min), dl = (log10(m_max) - l0) / nm, total = single_star_imf_cumulative(m_max) - single_star_imf_cumulative(m_min);
+    for(int iz = 0; iz < STBL_NZ; iz++) {
+        double *f = ia_fdead[iz]; const double logZ = StellarTbl.log_Z[iz];
+        for(int it = 0; it < IA_FDEAD_NT; it++) {f[it] = 0;}
+        for(int im = 0; im < nm; im++) {
+            const double logM = l0 + (im + 0.5) * dl;
+            if(stellar_remnant_type(logM, logZ) != REM_WD) {continue;}
+            const double x = (log10(stellar_t_PMS(logM, logZ) + stellar_lifetime(logM, logZ)) - ia_fdead_logt0) / ia_fdead_dlogt;
+            if(x > IA_FDEAD_NT - 1) {continue;} /* lives longer than the grid */
+            f[(x > 0) ? (int)ceil(x) : 0] += (single_star_imf_cumulative(pow(10., l0 + (im + 1) * dl)) - single_star_imf_cumulative(pow(10., l0 + im * dl))) / total;
+        }
+        for(int it = 1; it < IA_FDEAD_NT; it++) {f[it] += f[it - 1];}
+    }
+}
+
+double stellar_ia_fdead(double t_yr, double logZ)
+{
+    int iz; double fz; stbl_idx_bsearch(StellarTbl.log_Z, STBL_NZ, logZ, &iz, &fz);
+    const double x = DMAX(0., DMIN((log10(t_yr) - ia_fdead_logt0) / ia_fdead_dlogt, IA_FDEAD_NT - 1.)); const int it = IMIN((int)x, IA_FDEAD_NT - 2); const double ft = x - it;
+    return (1 - fz) * ((1 - ft) * ia_fdead[iz][it] + ft * ia_fdead[iz][it + 1]) + fz * ((1 - ft) * ia_fdead[iz + 1][it] + ft * ia_fdead[iz + 1][it + 1]);
+}
+#endif
+
 /* Absolute element ejecta tables [Msun] — X_init baked in by table builder.
  * These are the runtime quantities for SN/AGB metal injection. */
 double stellar_elem_ej_SN(double logM, double logZ, int elem)
@@ -378,7 +435,7 @@ double stellar_elem_ej_AGB(double logM, double logZ, int elem)
     return stbl_interp2d_rt_aware(stbl_host, StellarTbl.elem_ej_AGB_mass, logM, logZ, elem);
 }
 
-double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k) {return stbl_death_ejecta(stbl_host, logM, logZ, M_death, m_k);}
+double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k, int winds_returned) {return stbl_death_ejecta(stbl_host, logM, logZ, M_death, m_k, winds_returned);}
 
 /* Cumulative wind ejecta of element `elem` [Msun] from birth up to log_age, ramping to elem_ej_wind_total at death (each corner
    phase-matched with GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP, at the star's age without it). */

@@ -43,6 +43,13 @@ void add_turb_accel(void);
 void turb_accel_refresh_for_new_step(int i, integertime ti_previous_step_start);
 void log_turb_temp(void);
 uint64_t particle_event_rng_key(int i);
+uint64_t single_star_draw_rng_key(int i);
+int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned);
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+void single_star_attach_to_new_star(int i_star, int i, double M_drawn);
+double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_gas_collection);
+#endif
+double single_star_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
@@ -71,6 +78,18 @@ void update_tag_anchor_refinement_center(void);
 #endif
 int merge_particles_ij(int i, int j, double target_share = -1);
 int split_particle_i(int i, int n_particles_split, double r_near);
+#ifdef GALSF /* star-forming builds: child numbers unique within an ID however many children, checked at start-up */
+void assign_child_identity(int i, int j);
+void report_child_identity_top_bit(void);
+void check_child_identities(void);
+#else /* other builds keep trunk's child numbers and have no start-up check */
+inline void check_child_identities(void) {}
+#endif
+#ifdef KEEP_CHILD_IDS_IN_ICS
+#define KEEP_CHILD_IDS_FROM_FILE 1 /* a fresh start reads child numbers and generations from the file */
+#else
+#define KEEP_CHILD_IDS_FROM_FILE 0
+#endif
 void do_first_halfstep_kick(void);
 void do_second_halfstep_kick(void);
 /* routine to invert square matrices of side Ndims x Ndims, used in a number of places in code for e.g. gradients, etc.
@@ -885,7 +904,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
 int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out);
 int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out);
-int gpu_pm_kick_run(int n_part, double dt_gravkick);
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
 
@@ -1402,6 +1421,19 @@ double return_probability_of_this_forming_sink_from_seed_model(int i);
 
 void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 double mechanical_fb_calculate_eventrates(int i, double dt);
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+double single_star_eventrates(int i, double dt);
+void single_star_events_open(void);
+void single_star_feedback_start(void);
+int single_star_is_alive(int i);
+void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
+void single_star_feedback_prepare(const int *list, int n);
+void single_star_feedback_finish(int loop_ran);
+void single_star_deaths_reduce(const double *loc_diag, double *glob_diag);
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+double single_star_type_ia_converted_gas(int i);
+#endif
+#endif
 double Z_for_stellar_evol(int i);
 #ifdef METALS
 void get_jet_yields(double *yields, int i);
@@ -1578,6 +1610,10 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pv
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
 void radiation_pressure_winds_consolidated(void);
 #endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+void stella_radiation_pressure(void);
+int stella_radp_star_shines(int i);
+#endif
 
 #if defined(SINK_PARTICLES)
 #endif
@@ -1666,6 +1702,11 @@ long long gravity_unshippable_import_count(void);
 int gravity_incomplete_import_example(char *buf, int buflen);
 void gravity_clear_incomplete_import(void);
 void hydro_force(void);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
+int metal_exchange_take_touched(const int **list);
+void metal_exchange_release_touched(void);
+#endif
 void init(void);
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1753,6 +1794,9 @@ void run(void);
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
 void        gizmo_collect_controlled_stop(void);
+#ifdef KETJU_REGULARIZATION
+int         gizmo_collect_controlled_stop_and_max(int value);   /* the same collective; returns the largest value over the ranks */
+#endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
@@ -1760,6 +1804,9 @@ void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect
 void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
 void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
 void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+void photoionization_per_direction(void);  /* collective: Stromgren fronts of the ionising single stars; marks the cells inside */
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
@@ -2107,4 +2154,37 @@ void hbt_fof_members_begin(void);
 void hbt_fof_member(int p, long long grnr);
 void hbt_fof_subfind(int num, void *groups, int ngroups);
 int hbt_next_catalogue_only_number(double scheduled);
+#endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER /* system/ledger.cc. Rows X(id, name in ledger.txt, code unit -> output unit, state): state rows are sums over the particles at output, the others cumulative bookings */
+#ifdef METALS
+#define LEDGER_ROWS_METALS(X) X(LEDGER_MZ_GAS, "MZ_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_MZ_STARS, "MZ_stars_Msun", UNIT_MASS_IN_SOLAR, 1)
+#else
+#define LEDGER_ROWS_METALS(X)
+#endif
+#ifdef EVALPOTENTIAL
+#define LEDGER_ROWS_POTENTIAL(X) X(LEDGER_E_POT, "E_pot_erg", UNIT_ENERGY_IN_CGS, 1)
+#else
+#define LEDGER_ROWS_POTENTIAL(X)
+#endif
+#if defined(OUTPUT_ENERGY_STEP_TRACE) && defined(COOLING) /* energy added by the cooling call, less the hydro work it applies (cooling.cc) */
+#define LEDGER_ROWS_COOLING(X) X(LEDGER_E_COOL, "E_cool_erg", UNIT_ENERGY_IN_CGS, 0)
+#else
+#define LEDGER_ROWS_COOLING(X)
+#endif
+#define LEDGER_ROWS(X) X(LEDGER_M_GAS, "M_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_STARS, "M_stars_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_OTHER, "M_other_Msun", UNIT_MASS_IN_SOLAR, 1) LEDGER_ROWS_METALS(X) \
+    X(LEDGER_E_KIN, "E_kin_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_KIN_NONGAS, "E_kin_nongas_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_TH, "E_th_erg", UNIT_ENERGY_IN_CGS, 1) LEDGER_ROWS_POTENTIAL(X) \
+    LEDGER_ROWS_COOLING(X)
+#define LEDGER_ROW_ENUM(id, name, unit, state) id,
+enum ledger_rows {LEDGER_ROWS(LEDGER_ROW_ENUM) LEDGER_NROWS};
+void ledger_init(void);
+void ledger_add(int row, double x, MyIDType id);
+void ledger_output(void);
+unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+int ledger_collect(double *val);
+void energy_step_trace(void);
+#endif
+#endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_proto.h"
 #endif

@@ -855,10 +855,10 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 }
 
 #ifdef PMGRID
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
-    (void)n_part; (void)dt_gravkick;
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 #else
     if(gizmo_particle_storage_is_host_resident()) {return 0;}
@@ -868,11 +868,17 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
 
     struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    KickTimeBinActiveCopy ktb = {};
+    for(int b = 0; b < TIMEBINS; b++) {ktb.active[b] = TimeBinActive[b];}
+    (void)kc; (void)ktb;
     const double kdt = dt_gravkick;
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = host_walk_shadow_writable_ptr(&shadow_n);
 #endif
+    const int kmode = mode;
+    (void)kmode;
     Kokkos::parallel_for(
         "gpu_pm_kick",
         Kokkos::RangePolicy<int>(0, n_part),
@@ -885,6 +891,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
                     for(int k = 0; k < 3; ++k) {shadow_d[i].Vel[k] = kp[i].Vel[k];}
                 }
 #endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                if((kp[i].Type == 0) && ((kmode == 0) || !ktb.active[kp[i].TimeBin])) {kc[i].ParticleVel += dvel;}
+#endif
                 kp[i].dp += dvel * kp[i].Mass;
             }
         });
@@ -894,9 +903,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
 #endif
 }
 #else
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
-    (void)n_part; (void)dt_gravkick;
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 }
 #endif
@@ -961,6 +970,9 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
                 if(flag == 0) {keep = 1;}
 #ifdef GALSF_FB_TURNOFF_COOLING
                 if(kc[idx].DelayTimeCoolingSNe > 0) {keep = 1;}
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+                if((kc[idx].SingleStarSFCooldown > 0) || kc[idx].SingleStarSpawnBlock) {keep = 1;} /* the cool-down clock and spawn block advance at every density */
 #endif
             }
             d_flags[k] = keep;

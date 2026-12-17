@@ -529,6 +529,10 @@
 #endif
 #endif
 
+#if (defined(GALSF_RESOLVEDISM) || defined(GALSF_RESOLVEDISM_SAMPLE_IMF)) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && !defined(ADAPTIVE_GRAVSOFT_FORGAS) /* SAMPLE_IMF switches RESOLVEDISM on further down */
+#define ADAPTIVE_GRAVSOFT_FORGAS            /* single stars: the gas they form from is softened on its own resolution scale; the stars keep their fixed softening */
+#endif
+
 #if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
 #define AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #endif
@@ -747,6 +751,23 @@
 
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the single-star star-formation criterion (galaxy_sf/sfr_eff.cc): its own switch, so no sink-formation macro is defined in a single-star build */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#error "GALSF_RESOLVEDISM_SF_CRITERION requires the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#endif
+#if defined(GALSF_SFR_CRITERION) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION is the single-star criterion: do not also set GALSF_SFR_CRITERION (the galaxy/sink criteria)"
+#endif
+#if defined(GALSF_SFR_VIRIAL_SCALING) || defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) || defined(GALSF_SFR_TIDAL_HILL_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION replaces the rate of the galaxy models: not with GALSF_SFR_VIRIAL_SCALING, GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED or GALSF_SFR_TIDAL_HILL_CRITERION"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
 #endif
 
 
@@ -1779,6 +1800,18 @@
 #endif
 #endif
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+#if !defined(METALS) || !defined(TURB_DIFF_METALS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE needs METALS with TURB_DIFF_METALS"
+#endif
+#if !defined(HYDRO_MESHLESS_FINITE_MASS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is validated with HYDRO_MESHLESS_FINITE_MASS only (with HYDRO_MESHLESS_FINITE_VOLUME metal is not yet conserved across cell merges)"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL) || defined(TRANSPORT_SUBCYCLE) || defined(CHIMES_TURB_DIFF_IONS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is not implemented yet with GALSF_ISMDUSTCHEM_MODEL, TRANSPORT_SUBCYCLE or CHIMES_TURB_DIFF_IONS"
+#endif
+#endif
+
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED)
 #define OUTPUT_DUST_TO_GAS_RATIO // helpful if these special modules are on to see this output and save it for use in analysis
 /* All three modules above are written against the Metallicity[] passive-scalar
@@ -1789,6 +1822,32 @@
 #if !defined(METALS)
 #define METALS
 #endif
+#endif
+
+#ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
+#ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
+#error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
+#if defined(MAGNETIC) || defined(COSMIC_RAY_FLUID) || defined(RADTRANSFER) || defined(GENERAL_RELATIVITY)
+#error "OUTPUT_ENERGY_STEP_TRACE: magnetic, cosmic-ray and radiation energy (and GR energies) are not in the trace's E yet"
+#endif
+#if defined(GRAVITY_ANALYTIC) || defined(ADAPTIVE_TREEFORCE_UPDATE)
+#error "OUTPUT_ENERGY_STEP_TRACE: E_pot = 1/2 sum m Phi needs a current self-gravity potential (no external field, no skipped tree walks)"
+#endif
+#if !defined(SELFGRAVITY_OFF) && !defined(EVALPOTENTIAL)
+#define EVALPOTENTIAL /* E_pot at full syncs */
+#endif
+#endif
+
+/* dust-weighted gas column per HEALPix direction (gravity/gravtree_treecol_pixels.h); after every definition of METALS and SELFGRAVITY_OFF */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+#if (GALSF_RESOLVEDISM_TREECOL_PIXELS != 12)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS must be 12: only the 12 HEALPix base pixels are implemented"
+#endif
+#if !defined(METALS) || defined(SELFGRAVITY_OFF)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS sums gas weighted by its dust content in the gravity walk: it needs METALS and self-gravity"
+#endif
+#define TREECOL_PIXELS_N GALSF_RESOLVEDISM_TREECOL_PIXELS
 #endif
 
 /* COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
@@ -1957,7 +2016,7 @@
 #define NUM_STARFORGE_FEEDBACK_TRACERS 0
 #endif
 
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* SGCHEM takes its gas-phase C, O and Si from these slots, without the cooling tables */
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 10
 #else
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 0
@@ -2282,8 +2341,35 @@
 #endif
 
 /* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_SUBGRID_WINDS))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: incompatible with GALSF_EFFECTIVE_EQS and GALSF_SUBGRID_WINDS (star formation of an unresolved medium: its enrichment and wind kick would act on the cell that forms single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINK_PARTICLES)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with SINK_PARTICLES (new stars collecting gas next to accreting sinks)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(RADTRANSFER)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with RADTRANSFER (no luminosities of single stars and no handling of the donors' radiation)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(BOX_SHEARING) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with BOX_SHEARING (donors across the shearing boundary) and CBE_INTEGRATOR_ON_GAS_MESH (the donors' moments)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(GENERAL_RELATIVITY)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with GENERAL_RELATIVITY (the donors' conserved quantities)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM)
+#define GALSF_RESOLVEDISM /* the sampled stars carry their drawn mass in the single-star record */
+#endif
 #if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
 #error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
+#endif
+#if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES needs GALSF_RESOLVEDISM (single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_WINDS needs GALSF_RESOLVEDISM (single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_TYPE_IA needs GALSF_RESOLVEDISM (single stars)"
 #endif
 #if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
 #error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
@@ -2294,8 +2380,8 @@
 #if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION)
 #error "GALSF_RESOLVEDISM: incompatible with GALSF_SFR_IMF_SAMPLING and GALSF_SFR_IMF_VARIATION (star particles that stand for a population)"
 #endif
-#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION)
-#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks (a second single-star model)"
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION) || defined(SINGLE_STAR_FB_SNE) || defined(SINGLE_STAR_FB_WINDS)
+#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks and their feedback (a second single-star model)"
 #endif
 #if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
 #error "GALSF_RESOLVEDISM: incompatible with GALSF_MERGER_STARCLUSTER_PARTICLES (merges star particles into clusters; a single star is never merged)"
@@ -2308,15 +2394,61 @@
 #endif
 /* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
    change that gives single stars their own source term */
-#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-#error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: single stars are no source of GALSF_FB_THERMAL or GALSF_FB_FIRE_STELLAREVOLUTION (feedback of stellar populations)"
 #endif
-#if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#if defined(COSMIC_RAY_SUBGRID_LEBRON) && defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM: cosmic rays from single-star supernovae are not implemented yet (COSMIC_RAY_SUBGRID_LEBRON takes the supernova rate of a population for every Type-4 particle)"
+#endif
+/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc) */
+#if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: GALSF_FB_MECHANICAL for single stars needs GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#ifdef GALSF_FB_MECHANICAL
+#define GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY /* single stars: supernovae give their whole energy as heat, no radial momentum */
+#define GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS /* single stars: shares over the star's own kernel, weights mass x kernel */
+#define GALSF_RESOLVEDISM_MASS_RETURN_EVENTS /* single stars: mass return (mode 1 of the mechanical feedback loop) with its momentum */
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_WINDS: the winds of single stars need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: the Type Ia supernovae of single white dwarfs need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: not implemented yet with GALSF_ISMDUSTCHEM_MODEL (gas turned into Type Ia ejecta would keep its dust)"
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP)
+#define GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP /* winds: each grid star is read at the star's fraction of its life, so that all its wind has left at its death */
+#endif
+#if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES is an option of the single-star supernovae (GALSF_FB_MECHANICAL)"
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
 #error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
 #endif
-#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
-#error "GALSF_RESOLVEDISM: luminosities of single stars are not implemented yet"
+#if defined(GALSF_FB_FIRE_RT_LOCALRP)
+#error "GALSF_RESOLVEDISM: single stars have their own radiation pressure on dust (GALSF_RESOLVEDISM_RADPRESSURE); GALSF_FB_FIRE_RT_LOCALRP would push the gas with the rates of a stellar population"
 #endif
+/* single stars shine with the band luminosities of the stellar tables (radiation/rt_functions.h); bands without a table column are refused */
+#if (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: luminosities of single stars need GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(RT_SOFT_XRAY) || defined(RT_HARD_XRAY)
+#error "GALSF_RESOLVEDISM: the stellar tables have no X-ray band (RT_XRAY)"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: the sources are single stars with table photon rates (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: its time bucket (CPU_PHOTOION_PER_DIRECTION) is the HII-heating slot; GALSF_FB_FIRE_RT_HIIHEATING cannot be on beside it"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the sources are single stars with table luminosities (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && defined(RT_RAD_PRESSURE_FORCES)
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the M1 radiation transport pushes the gas itself (RT_RAD_PRESSURE_FORCES); set RT_DISABLE_RAD_PRESSURE or leave this flag off"
 #endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
@@ -2355,4 +2487,57 @@
 #define EOS_USES_CGS
 #define EOS_PROVIDES_ENTROPY
 #define EOS_PROVIDES_CV
+#endif
+
+#if defined(KEEP_CHILD_IDS_IN_ICS) && (defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS reads the child numbers of the initial conditions; NO_CHILD_IDS_IN_ICS and ASSIGN_NEW_IDS discard them"
+#endif
+#if defined(CONVERT_OLD_CHILD_IDS) && defined(SINK_WIND_SPAWN)
+#error "CONVERT_OLD_CHILD_IDS: cells spawned by SINK_WIND_SPAWN hold the sink's ID in ID_generation and must not be converted"
+#endif
+#if defined(CONVERT_OLD_CHILD_IDS) && defined(BOX_BND_PARTICLES)
+#error "CONVERT_OLD_CHILD_IDS: boundary particles share their IDs by design and must not be renamed"
+#endif
+#if !defined(GALSF) && (defined(KEEP_CHILD_IDS_IN_ICS) || defined(CONVERT_OLD_CHILD_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS and CONVERT_OLD_CHILD_IDS act on the child-identity check of star-forming builds (GALSF) only"
+#endif
+
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_precompiler_logic.h"
+#endif
+
+/* SGChem chemistry (cooling/sgchem). Late in this file, after every block that switches on one of the modules it checks. */
+#ifdef SGCHEM
+#if !defined(COOLING) || !defined(METALS)
+#error "SGCHEM requires COOLING and METALS"
+#endif
+#if !defined(CHEMISTRYNETWORK) || ((CHEMISTRYNETWORK+0 != 5) && (CHEMISTRYNETWORK+0 != 17))
+#error "SGCHEM requires CHEMISTRYNETWORK=5 (H2, H+, CO) or CHEMISTRYNETWORK=17 (adds He+, He++, D+, HD)"
+#endif
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+#error "SGCHEM, CHIMES and COOL_GRACKLE are alternative chemistry networks: choose one"
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+#error "SGCHEM: COOL_MOLECFRAC=6 integrates its own H2 fraction; the network follows H2 itself"
+#endif
+/* not implemented yet (pfhopkins/gizmo#69): each check goes with the change that couples the module to the network */
+#if defined(RADTRANSFER) || defined(RT_USE_TREECOL_FOR_NH) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_ISRF_BACKGROUND)
+#error "SGCHEM: photochemistry from a transported radiation field, stellar or background far-UV light, tree columns or HII regions is not implemented yet"
+#endif
+#if defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+#error "SGCHEM: ionization by an evolved cosmic-ray fluid or COSMIC_RAY_SUBGRID_LEBRON is not implemented yet"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "SGCHEM: dust and depletion from GALSF_ISMDUSTCHEM_MODEL are not implemented yet"
+#endif
+#if defined(TWO_TEMPERATURE_PLASMA) || defined(EOS_SUBSTELLAR_ISM)
+#error "SGCHEM: the network solves for one gas temperature with its own equation of state; TWO_TEMPERATURE_PLASMA and EOS_SUBSTELLAR_ISM are not implemented yet"
+#endif
+#if (CHEMISTRYNETWORK+0 == 17)
+#define SGCHEM_NUM_TRACKED_SPECIES 7
+#else
+#define SGCHEM_NUM_TRACKED_SPECIES 3
+#endif
+#elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
+#error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
 #endif

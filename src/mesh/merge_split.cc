@@ -926,12 +926,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     for (abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++) {ChimesGasVars[j].abundances[abunIndex] = ChimesGasVars[i].abundances[abunIndex];}
 #endif
 
-    // need to assign new particle a unique ID:
-    // new method: preserve the original "ID" field, but assign a unique -child- ID: this is unique up to ~32 *GENERATIONS* of repeated splitting!
-    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); // particle 'i' retains its child number; this ensures uniqueness
-    P[i].ID_generation = P[i].ID_generation + 1;
-    if(P[i].ID_generation > 30) {P[i].ID_generation=0;} // roll over at 32 generations (unlikely to ever reach this)
-    P[j].ID_generation = P[i].ID_generation; // ok, all set!
+    // need to assign new particle a unique ID: preserve the original "ID" field, but assign a unique -child- ID (particle 'i' retains its child number)
+#ifdef GALSF /* star-forming builds: unique within the ID however many children (assign_child_identity) */
+    assign_child_identity(i, (int)j);
+#else /* trunk's rule: unique up to ~32 *GENERATIONS* of repeated splitting */
+    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation=0;} P[j].ID_generation = P[i].ID_generation;
+#endif
 
     /* assign masses to both particles (so they sum correctly), but first record some numbers in case we need them below */
     double mass_before_split = 0, density_before_split = 0, volume_before_split = 0; mass_before_split = P[i].Mass; // save for use below
@@ -1501,6 +1501,10 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].MolecularMassFraction_perNeutralH = (f_neutral > 0) ? DMIN(1, f_H2 / f_neutral) : 0;
         CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
     }
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    CellP[j].SingleStarSFCooldown = DMAX(CellP[j].SingleStarSFCooldown, CellP[i].SingleStarSFCooldown); /* the longer remaining cool-down: no cell escapes its cool-down by merging */
+    CellP[j].SingleStarSpawnBlock = (CellP[i].SingleStarSpawnBlock || CellP[j].SingleStarSpawnBlock) ? 1 : 0; /* the merged cell's cool-down starts at its next star-formation step if either part's does */
 #endif
     Vec3<double> p_old_i = P[i].Vel * P[i].Mass;
     Vec3<double> p_old_j = P[j].Vel * P[j].Mass;
@@ -2989,5 +2993,29 @@ int check_if_sufficient_mergesplit_time_has_passed(int i)
     if(All.ComovingIntegrationOn) {if(dtime_code < 1.e-8) {return 0;}} // also enforce an absolute time limit (don't use for nuclear zooms since absolute timesteps can become arbitrarily short
 #endif
     return 1; // otherwise, if no check so far to reject, allow this merge/split
+}
+#endif
+
+#ifdef GALSF /* star-forming builds only */
+/* P[j], a copy of P[i], gets a child number unique within the ID (gizmo_assign_child_identity). Cells stamped by the sink wind
+   spawn carry the sink's ID in ID_generation and keep the old rule. Numbers taken from the top-bit range are counted. */
+static long long ChildIdsTopBit = 0;
+void assign_child_identity(int i, int j)
+{
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)
+    {
+        P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation));
+        P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation = 0;}
+        P[j].ID_generation = P[i].ID_generation; return;
+    }
+#endif
+    const int state = gizmo_assign_child_identity(P[i], P[j]);
+    if(state == 1) {ChildIdsTopBit++;}
+    if(state == 2) {printf("Task %d: ID %llu child %llu has made 2^24 children past bit 31: no child number left\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number); endrun(8889);}
+}
+void report_child_identity_top_bit(void)
+{
+    if(ChildIdsTopBit) {printf("Task %d: %lld child numbers taken from the top-bit range (no coded number left in the parent's range)\n", ThisTask, ChildIdsTopBit); ChildIdsTopBit = 0;}
 }
 #endif

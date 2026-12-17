@@ -1334,6 +1334,13 @@ OBJS    += eos/aneos.o
 INCL    += eos/aneos.h
 endif
 
+ifeq (OUTPUT_MASS_METAL_ENERGY_LEDGER,$(findstring OUTPUT_MASS_METAL_ENERGY_LEDGER,$(CONFIGVARS)))
+OBJS    += system/ledger.o
+endif
+ifeq (OUTPUT_ENERGY_STEP_TRACE,$(findstring OUTPUT_ENERGY_STEP_TRACE,$(CONFIGVARS)))
+GPU_OBJS += system/energy_step_trace.o
+endif
+
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
@@ -1350,7 +1357,12 @@ endif
 # single-star records (GALSF_RESOLVEDISM): per-star slots that follow the particle through exchange, restart and snapshots
 ifeq (GALSF_RESOLVEDISM,$(findstring GALSF_RESOLVEDISM,$(CONFIGVARS)))
 OBJS     += galaxy_sf/single_star_record.o
-INCL     += galaxy_sf/single_star_record.h
+INCL     += galaxy_sf/single_star_record.h galaxy_sf/single_star_imf.h galaxy_sf/single_star_sf_event.h
+endif
+# single stars sampled from the IMF (GALSF_RESOLVEDISM_SAMPLE_IMF): the gas collection runs as neighbour loops
+ifeq (GALSF_RESOLVEDISM_SAMPLE_IMF,$(findstring GALSF_RESOLVEDISM_SAMPLE_IMF,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/sfr_collect_gas.o
+INCL     += galaxy_sf/sfr_collect_gas_loop.h
 endif
 
 # single-star stellar evolution tables (stella-tables, installed with scripts/get_stella_tables.sh); the lookups are
@@ -1359,6 +1371,17 @@ ifeq (GALSF_RESOLVEDISM_STELLAR_TABLES,$(findstring GALSF_RESOLVEDISM_STELLAR_TA
 GPU_OBJS += galaxy_sf/stellar_evolution_tables.o
 OBJS     += galaxy_sf/stellar_tables_check.o
 INCL     += galaxy_sf/stellar_evolution_tables.h galaxy_sf/stellar_tables_view.h galaxy_sf/stella_tables_check.h
+ifneq (,$(filter GALSF_FB_MECHANICAL,$(CONFIGVARS)))
+OBJS     += galaxy_sf/single_star_feedback.o
+endif
+endif
+ifeq (GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION,$(findstring GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/photoion_per_direction.o
+INCL     += galaxy_sf/photoion_per_direction.h
+endif
+ifeq (GALSF_RESOLVEDISM_RADPRESSURE,$(findstring GALSF_RESOLVEDISM_RADPRESSURE,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/stella_radpressure.o
+INCL     += galaxy_sf/stella_radpressure_loop.h
 endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
@@ -1390,6 +1413,12 @@ endif
 ifeq (CHIMES,$(findstring CHIMES,$(CONFIGVARS)))
 OBJS    += cooling/chimes/chimes.o cooling/chimes/chimes_cooling.o cooling/chimes/init_chimes.o cooling/chimes/rate_equations.o cooling/chimes/update_rates.o 
 INCL    += cooling/chimes/chimes_interpol.h cooling/chimes/chimes_proto.h cooling/chimes/chimes_vars.h 
+endif
+
+# SGChem chemistry: no external library
+ifneq (,$(filter SGCHEM,$(CONFIGVARS)))
+OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/rates_gen.o cooling/sgchem/chem_tables_build.o
+INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h cooling/sgchem/rates_gen.h cooling/sgchem/rates_registry.inc cooling/sgchem/chem_tables.h cooling/sgchem/chem_tables_data.h cooling/sgchem/chem_spline.h cooling/sgchem/chem_thermal.h cooling/sgchem/chem_photo.h cooling/sgchem/chem_cooling.h
 endif
 
 comma := ,
@@ -1470,6 +1499,11 @@ build: $(EXEC)
 
 .PHONY: all check build clean
 
+# KETJU: the MSTAR library (installed with scripts/get_ketju.sh) and its interface
+ifneq ($(filter KETJU_REGULARIZATION,$(CONFIGVARS)),)
+include gravity/ketju/Makefile.ketju
+endif
+
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
 
@@ -1484,6 +1518,12 @@ eos/eos.o: eos/eos.cc $(INCL) $(CONFIG) compile_time_info.cc
 nuclear/nuclear.o: nuclear/nuclear.cc nuclear/nuclear_physics_functions.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 galaxy_sf/stellar_evolution_tables.o: galaxy_sf/stellar_evolution_tables.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/photoion_per_direction.o: galaxy_sf/photoion_per_direction.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/stella_radpressure.o: galaxy_sf/stella_radpressure.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/sfr_collect_gas.o: galaxy_sf/sfr_collect_gas.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1580,6 +1620,8 @@ system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+system/energy_step_trace.o: system/energy_step_trace.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravity_tree.o: gravity/gpu_gravity_tree.cc $(INCL) $(CONFIG) compile_time_info.cc
@@ -1636,7 +1678,7 @@ compile_time_info.cc: $(CONFIG) declarations/precompiler_logic.h Template_Config
 
 clean:
 	find . -name '*.o' -type f -delete
-	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h
+	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h gravity/ketju/ketju_install_used.txt
 ## NOTE: nuke ALL object files generically (not just $(OBJS)/$(GPU_OBJS)/$(FOBJS)
 ## for the active Config). The OBJS lists depend on the current Config.sh, so a
 ## Config-scoped clean leaves stale .o behind when switching between Configs

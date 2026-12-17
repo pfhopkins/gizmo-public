@@ -44,7 +44,15 @@ struct global_data_all_processes
 {
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   struct StellarTablesView StellarTablesDev; /*!< the stellar-evolution tables where kernels of the default execution space read them (galaxy_sf/stellar_evolution_tables.cc); kept across a restart (core/begrun.cc) */
+#ifdef GALSF_RESOLVEDISM
+  struct SingleStarRecordView SingleStarRecDev; /*!< current addresses of the star-record columns; set whenever the records are (re)allocated */
+#endif
   char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+  double PhotoionMaxSearchRadius; /*!< largest search radius of a source [physical kpc, not code length]; default 0.05 */
+  double PhotoionMaxTimestep;     /*!< largest timestep of a cell ionised by a single star [yr]; default 0: no limit */
+  integertime Ti_Photoion;        /*!< integer time of the last solve: only cells with a later PhotoionizedUntil are ionised */
 #endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
   long long TotN_gas;		/*!<  total gas particle number (global value) */
@@ -243,6 +251,9 @@ struct global_data_all_processes
   double CPU_Sum[CPU_PARTS];    /*!< sums wallclock time/CPU consumption in whole run */
 
   /* tree code opening criterion */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+  double TreeColShieldingLength; /*!< physical length [code units] beyond which gas adds nothing to the columns; 0 = as far as the tree walk reaches */
+#endif
   double ErrTolTheta;		/*!< Barnes-Hut tree opening angle */
   double ErrTolForceAcc;	/*!< parameter for relative opening criterion in tree walk */
 
@@ -473,6 +484,21 @@ struct global_data_all_processes
   double OverDensThresh;
   double PhysDensThresh;
   double MaxSfrTimescale;
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+  double MaxStellarTimestep;         /*!< largest timestep of a living single star [yr], 0 = no limit */
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+  double IMFSampleMinMass;           /*!< lower end of the sampled IMF [Msun] (0.08 = full IMF) */
+  double IMFSampleMaxMass;           /*!< upper end of the sampled IMF [Msun] (default 350) */
+  int SingleStarsRNGRealisation;     /*!< folded into the keys of the IMF draws: another value gives another realisation */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+  double FacSfThreshMJ;              /*!< SF only where the Jeans mass is below FacSfThreshMJ x DesNumNgb x cell mass */
+  double SFCooldownFreeFallFraction; /*!< after a draw the parent cell and the donors form no star for this fraction of their free-fall time */
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+  double nHcutoffSF;                 /*!< hydrogen number density [cm^-3] above which an eligible cell forms its star at once */
+#endif
+#endif
 
 #ifdef GALSF_EFFECTIVE_EQS
   double EgySpecSN;
@@ -512,7 +538,7 @@ struct global_data_all_processes
     double CosmicRay_SNeFraction;
 #endif
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     double HIIRegion_fLum_Coupled;
 #endif
 
@@ -534,7 +560,7 @@ struct global_data_all_processes
     double Dt_Min_Between_FBCalc_Gyr; // minimum timestep to enforce between feedback calculations, for optimization
 #endif
 
-#if (defined(GALSF) && defined(METALS)) || defined(COOL_METAL_LINES_BY_SPECIES) || defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(GALSF_FB_THERMAL)
+#if (defined(GALSF) && defined(METALS)) || defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) || defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(GALSF_FB_THERMAL)
 #define INIT_STELLAR_METALS_AGES_DEFINED // convenience flag for later to know these variables exist
     double InitMetallicityinSolar;
     double InitStellarAgeinGyr;
@@ -819,6 +845,9 @@ struct global_data_all_processes
     double NuclearBurningFloor_T;
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;
+#endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_global_fields.h"
 #endif
 };
 

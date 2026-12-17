@@ -2279,6 +2279,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
         } // closes if(pp[p].Type == 0) [gas particle check] //
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* the solve of this step precedes the assignment, so its marks are above Ti_Current */
+    if(pp[p].Type == 0 && All.PhotoionMaxTimestep > 0) {if(cell[p].PhotoionizedUntil > All.Ti_Current) {dt = DMIN(dt, All.PhotoionMaxTimestep / UNIT_TIME_IN_YR);}}
+#endif
+
 
 #if defined(DM_SIDM)
     /* Reduce time-step if this particle got interaction probabilities > 0.2 during the last time-step */
@@ -2334,6 +2338,24 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         dt_stellar_evol *= timestep_dilation_factor(p, pp);
 #endif
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
+    }
+#endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+    if(pp[p].StarIdx > 0 && All.MaxStellarTimestep > 0) { /* living single stars: a cap in physical time, not a step to the death */
+        double dt_star = All.MaxStellarTimestep / UNIT_TIME_IN_YR;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        dt_star *= timestep_dilation_factor(p, pp);
+#endif
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+        if(dt > dt_star) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            pp[p].TimestepDilationFactor = old_dilation;
+#endif
+            return -1;
+        }
+#else
+        if(dt > dt_star && single_star_is_alive(p)) {dt = dt_star;}
+#endif
     }
 #endif
 

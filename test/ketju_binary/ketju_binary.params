@@ -1,0 +1,46 @@
+InitCondFile                       ketju_binary_ics
+OutputDir                          output
+
+% 1.0 + 0.3 Msun, a = 1000 AU, e = 0.9: the period is 2.837e-5, the run covers 7.37 periods
+TimeBegin                          0
+TimeMax                            2.09e-4
+TimeBetSnapshot                    2.09e-4
+TimeOfFirstSnapshot                0
+TimeBetStatistics                  2.09e-4
+MaxSizeTimestep                    1.3e-5
+MinSizeTimestep                    1e-14
+BoxSize                            1
+
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+HubbleParam                        1
+
+% far above the orbit: the tree and the global timestep do not resolve the pair (and do not have to)
+Softening_Type0                    1e-3
+Softening_Type1                    1e-3
+Softening_Type2                    1e-3
+Softening_Type3                    1e-3
+Softening_Type4                    1e-3
+Softening_Type5                    1e-3
+Softening_Type0_MaxPhysLimit       1e-3
+Softening_Type1_MaxPhysLimit       1e-3
+Softening_Type2_MaxPhysLimit       1e-3
+Softening_Type3_MaxPhysLimit       1e-3
+Softening_Type4_MaxPhysLimit       1e-3
+Softening_Type5_MaxPhysLimit       1e-3
+
+KetjuRegionRadius                  5e-6
+
+ErrTolIntAccuracy                  0.005
+ErrTolTheta                        0.5
+ErrTolForceAcc                     0.0025
+CourantFac                         0.4
+MaxRMSDisplacementFac              0.125
+TreeDomainUpdateFrequency          0.1
+DesNumNgb                          32
+MaxNumNgbDeviation                 1
+PartAllocFactor                    2.5
+CpuTimeBetRestartFile              1800
+ResubmitOn                         0
+ResubmitCommand                    none

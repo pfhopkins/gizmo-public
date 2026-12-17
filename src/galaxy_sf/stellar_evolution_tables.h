@@ -42,9 +42,12 @@ struct StellarEvolutionTables {
     double lifetime_yr[STBL_NZ * STBL_NM], remnant_mass[STBL_NZ * STBL_NM];
     int    remnant_type[STBL_NZ * STBL_NM];
     double t_PMS[STBL_NZ * STBL_NM];   /* pre-main-sequence duration (feedback delay) [yr] */
+#ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
+    double sn_energy_erg[7];           /* by remnant type, the file's attributes */
+#endif
     /* [NZ * NM * NAGE], node-shared.  Pointers into each rank's own mapping of the node segment: all of them from
        v_wind on, since the plain data above is broadcast from rank 0 as one block that ends at v_wind */
-    float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2;
+    float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0, *log_Q_ion_He0, *log_Q_He1;
     /* [NZ * NM * NAGE * NELEM], node-shared */
     float *surface_abundances, *elem_ej_wind_cumulative; /* mass fraction; cumulative wind ejecta [Msun] */
     /* [NZ * NM * NELEM]: absolute SN, AGB and total wind ejecta [Msun] with the table's birth composition */
@@ -79,15 +82,22 @@ KOKKOS_INLINE_FUNCTION void stbl_idx_ZM(const StellarTablesView &T, double logM,
     stbl_idx_bsearch(T.log_M, STBL_NM, logM, im, fm);
 }
 
+/* a grid point found once: cell indices and fractions, read by every column looked up there */
+struct StblCell {int iz, im, ia; double fz, fm, fa;};
+
 /* bilinear on a [NZ x NM] array */
-KOKKOS_INLINE_FUNCTION double stbl_interp2d(const StellarTablesView &T, const double *arr, double logM, double logZ)
+KOKKOS_INLINE_FUNCTION double stbl_interp2d_at(const double *arr, const StblCell &c)
 {
-    int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
+    const int iz = c.iz, im = c.im; const double fz = c.fz, fm = c.fm;
     double v00 = arr[STBL_IDX2(iz,   im  )];
     double v01 = arr[STBL_IDX2(iz,   im+1)];
     double v10 = arr[STBL_IDX2(iz+1, im  )];
     double v11 = arr[STBL_IDX2(iz+1, im+1)];
     return (1-fz)*(1-fm)*v00 + (1-fz)*fm*v01 + fz*(1-fm)*v10 + fz*fm*v11;
+}
+KOKKOS_INLINE_FUNCTION double stbl_interp2d(const StellarTablesView &T, const double *arr, double logM, double logZ)
+{
+    StblCell c; stbl_idx_ZM(T, logM, logZ, &c.iz, &c.fz, &c.im, &c.fm); return stbl_interp2d_at(arr, c);
 }
 
 /* Boundary-aware bilinear: if the four corners of the (logM, logZ) cell share the same remnant_type, standard bilinear;
@@ -114,11 +124,9 @@ KOKKOS_INLINE_FUNCTION double stbl_interp2d_rt_aware(const StellarTablesView &T,
 
 /* trilinear on a [NZ x NM x NAGE] float array; corners flagged dead (-99 in the log tables) are left out and the rest
    renormalised; all dead gives -99; a NaN input or table value gives NaN (never taken as dead) */
-KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age)
+KOKKOS_INLINE_FUNCTION double stbl_interp3d_at(const float *arr, const StblCell &c)
 {
-    int iz, im, ia; double fz, fm, fa;
-    stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
-    stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age, &ia, &fa); /* the age grid is non-uniform */
+    const int iz = c.iz, im = c.im, ia = c.ia; const double fz = c.fz, fm = c.fm, fa = c.fa;
     const double v[8] = {
         arr[STBL_IDX3(iz,   im,   ia  )], arr[STBL_IDX3(iz,   im,   ia+1)],
         arr[STBL_IDX3(iz,   im+1, ia  )], arr[STBL_IDX3(iz,   im+1, ia+1)],
@@ -134,6 +142,15 @@ KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const fl
     if(wsum <= 0) return -99.0;   /* every corner dead -> dead star */
     return vsum / wsum;
 }
+KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age)
+{
+    StblCell c; stbl_idx_ZM(T, logM, logZ, &c.iz, &c.fz, &c.im, &c.fm);
+    stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age, &c.ia, &c.fa); /* the age grid is non-uniform */
+    return stbl_interp3d_at(arr, c);
+}
+
+/* 10^x of a log table value; dead (-99) or NaN gives 0 */
+KOKKOS_INLINE_FUNCTION double stbl_unlog(double x) {return (x > -90.0) ? pow(10.0, x) : 0.0;}
 
 /* nearest-corner remnant type */
 KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double logM, double logZ)
@@ -165,7 +182,7 @@ KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, c
 }
 
 #ifdef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
-/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default): the age lookups of wind
+/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default, on with GALSF_RESOLVEDISM_WINDS): the age lookups of wind
    speed, surface abundances and cumulative wind read each grid star at the same fraction of its own lifetime as the star.
    Without it every grid star is read at the star's own age, per-corner clamped at the corner's lifetime (below the #else). */
 
@@ -330,15 +347,15 @@ KOKKOS_INLINE_FUNCTION double stbl_type_ia_yield(const StellarTablesView &T, dou
 }
 
 /* Death ejecta of element k at one grid star as a fraction of its mass at death: ej_k / (rem + sum ej), from the AGB table for
- * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_RESOLVEDISM_WINDS the star
- * returned no winds during its life, so its mass at death includes them: ej_k adds the table's total lifetime wind of element k */
-KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e)
+ * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. If the star returned no winds during its
+ * life (winds_returned = 0), its mass at death includes them: ej_k adds the table's total lifetime wind of element k */
+KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e, int winds_returned)
 {
     const int rt = T.remnant_type[inode];
     const double *ej = ((rt == REM_WD) ? T.elem_ej_AGB_mass : T.elem_ej_SN_mass) + (size_t)inode * STBL_NELEM;
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
-    if(T.elem_ej_wind_total) {
+    if(T.elem_ej_wind_total && !winds_returned) {
         const double *wt = T.elem_ej_wind_total + (size_t)inode * STBL_NELEM;
         for(int k = 0; k < STBL_NELEM; k++) {if(wt[k] > 0) e[k] += wt[k];}
     }
@@ -350,7 +367,7 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
 /* Element ejecta m_k [Msun] of a star holding M_death [Msun] at death; returns the remnant mass, M_death - sum m_k. The fractions
  * of the four corners are interpolated, not the ejecta and the remnant mass one by one, so that ejecta and remnant add up to the
  * star's mass at any (M, Z) and remnant types are not mixed (the nearest corner where the types differ, as the rt-aware bilinear). */
-KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, double logM, double logZ, double M_death, double *m_k)
+KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, double logM, double logZ, double M_death, double *m_k, int winds_returned = 0)
 {
     int iz, im; double fz, fm, sum = 0, Mej = 0;
     stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
@@ -358,9 +375,9 @@ KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, doub
     const int *rtc = T.remnant_type;
     if(rtc[c[0]] == rtc[c[1]] && rtc[c[0]] == rtc[c[2]] && rtc[c[0]] == rtc[c[3]]) {
         double e[4][STBL_NELEM];
-        for(int n = 0; n < 4; n++) {stbl_death_fractions(T, c[n], e[n]);}
+        for(int n = 0; n < 4; n++) {stbl_death_fractions(T, c[n], e[n], winds_returned);}
         for(int k = 0; k < STBL_NELEM; k++) {m_k[k] = (1-fz)*(1-fm)*e[0][k] + (1-fz)*fm*e[1][k] + fz*(1-fm)*e[2][k] + fz*fm*e[3][k];}
-    } else {stbl_death_fractions(T, c[2 * (fz > 0.5) + (fm > 0.5)], m_k);}
+    } else {stbl_death_fractions(T, c[2 * (fz > 0.5) + (fm > 0.5)], m_k, winds_returned);}
     for(int k = 0; k < STBL_NELEM; k++) {m_k[k] = (m_k[k] > 0) ? m_k[k] : 0; sum += m_k[k];}
     const int rt = stbl_remnant_type(T, logM, logZ);
     const double Md = (M_death > 0) ? M_death : 0;
@@ -396,8 +413,11 @@ double stellar_surface_abundance(double logM, double logZ, double log_age, int e
 double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age, int elem); /* [Msun] from birth */
 double stellar_elem_ej_SN(double logM, double logZ, int elem);   /* [Msun], table birth composition */
 double stellar_elem_ej_AGB(double logM, double logZ, int elem);  /* [Msun], table birth composition */
-double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k); /* [Msun]: element ejecta of a death, returns the remnant mass */
+double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k, int winds_returned = 0); /* [Msun]: element ejecta of a death, returns the remnant mass; winds_returned: the lifetime winds have left before */
 double stellar_type_ia_yield(double logZ, int elem);             /* [Msun] per Ia */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+double stellar_ia_fdead(double t_yr, double logZ); /* mass fraction of the IMF in white-dwarf progenitors that have died by age t */
+#endif
 #endif
 
 #endif

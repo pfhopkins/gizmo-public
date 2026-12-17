@@ -181,6 +181,7 @@ extern "C" int gpu_force_flag_localnodes(void)
         LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->s[_k]       = {(MyGravFloat) _n.u.d.s[0], (MyGravFloat) _n.u.d.s[1], (MyGravFloat) _n.u.d.s[2]}; } \
         LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->node_vs[_k] = {(MyGravFloat) _e.vs[0], (MyGravFloat) _e.vs[1], (MyGravFloat) _e.vs[2]}; } \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_GAS(LOOP_HDR, K_EXPR, N_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DUST(LOOP_HDR, K_EXPR, N_EXPR) \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK(LOOP_HDR, K_EXPR, N_EXPR) \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_CR(LOOP_HDR, K_EXPR, N_EXPR) \
@@ -193,6 +194,12 @@ extern "C" int gpu_force_flag_localnodes(void)
     LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->gasmass[_k] = (MyGravFloat) _n.gasmass; }
 #else
 #define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_GAS(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DUST(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->dustmass[_k] = (MyGravFloat) _n.dustmass; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DUST(LOOP_HDR, K_EXPR, N_EXPR)
 #endif
 
 #if defined(RT_USE_GRAVTREE) && defined(CHIMES_STELLAR_FLUXES)
@@ -385,6 +392,9 @@ static moment_node_accum<MyFloat> topnode_child_accum_aos_(int p)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     c.gasmass = (MyFloat)(MyGravFloat) n.gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    c.dustmass = (MyFloat)(MyGravFloat) n.dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) {c.stellar_lum[b] = (MyFloat)(MyGravFloat) n.stellar_lum[b];}
 #ifdef CHIMES_STELLAR_FLUXES
@@ -514,6 +524,9 @@ static double topnode_resum_node_aos_(int no_abs,
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MyFloat gasmass = 0;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MyFloat dustmass = 0;
+#endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     double cr_injection = 0;
 #endif
@@ -564,6 +577,9 @@ static double topnode_resum_node_aos_(int no_abs,
     acc_ref.bitflags = NULL;   /* multiple-particles bit handled at store, not accumulate */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     acc_ref.gasmass  = &gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    acc_ref.dustmass  = &dustmass;
 #endif
 #ifdef RT_USE_GRAVTREE
     acc_ref.stellar_lum = &stellar_lum[0];
@@ -672,6 +688,9 @@ static double topnode_resum_node_aos_(int no_abs,
     Extnodes[no_abs].Flag      = GlobFlag;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     Nodes[no_abs].gasmass      = gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    Nodes[no_abs].dustmass      = dustmass;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     Nodes[no_abs].cr_injection = (MyFloat) cr_injection;

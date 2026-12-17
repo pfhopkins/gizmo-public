@@ -16,10 +16,28 @@
 #else
 #define GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X)
 #endif
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
+    X(uint8_t, event_bits, "single_star_event_state; 0 = alive") \
+    X(double, M_at_SN_trigger, "particle mass before the loop of a death whose ejecta have not left yet [code]; 0 = none") \
+    X(uint16_t, no_deposit_count, "steps on which that death deposited nothing")
+enum single_star_event_state {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2, SINGLE_STAR_EVENT_PAST_DEATH_AT_START = 3}; /* also the kind of the row in single_star_events.txt (4 = death pending, 5 = Type Ia, state 1 afterwards) */
+#else
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+#define GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X) \
+    X(double, last_wind_log_age, "table age (log10 yr) up to which the winds have left; 0 = none yet") \
+    X(double, M_birth, "mass the star was born with, after its gas collection [Msun]: the winds returned so far are M_birth less its mass")
+#else
+#define GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X)
+#endif
 #define GALSF_RESOLVEDISM_RECORD_FIELDS(X) \
     X(double, M_drawn, "drawn IMF mass [Msun]: the evolution mass for the tables") \
     X(double, Z_birth, "total metallicity at birth (mass fraction)") \
-    GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_WIND_FIELDS(X)
 
 /* one record, as it travels between ranks */
 struct single_star_record {
@@ -38,6 +56,8 @@ struct single_star_records {
 };
 extern struct single_star_records SingleStars;
 
+#define SINGLE_STAR_MASSIVE 8.0 /* drawn mass [Msun] from which a star ionises */
+unsigned long long single_star_records_version(void); /* changes whenever the record of a massive star is given out or returned */
 int  single_star_record_new(const struct single_star_record *r); /* returns slot + 1; 0 without memory for it (a controlled stop is requested) */
 void single_star_record_free(int star_idx);
 void single_star_record_get(int star_idx, struct single_star_record *r);

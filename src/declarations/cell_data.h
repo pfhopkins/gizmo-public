@@ -35,6 +35,9 @@ extern struct gas_cell_data
     MyDouble InternalEnergy;        /*!< specific internal energy [internal thermal energy per unit mass] of cell */
     MyDouble InternalEnergyPred;    /*!< predicted value of the specific internal energy at the current time */
     MyDouble DtInternalEnergy;      /*!< rate of change of specific internal energy */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    float TreeColDustColumn[TREECOL_PIXELS_N]; /*!< column of gas weighted by the dust-to-gas ratio relative to solar, per HEALPix direction [comoving code mass/length^2] */
+#endif
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     MyDouble InternalEnergy_FromIR_Pending; /*!< specific energy absorbed by the gas from the IR band since its last cooling call; the cooling solve takes it as heating */
 #endif
@@ -280,6 +283,9 @@ extern struct gas_cell_data
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Dyield[NUM_METAL_SPECIES];
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs; /*!< pair evaluations that can touch this cell in this hydro pass, counted in the gradient pass: divides the cell's holding in the debit bound */
+#endif
     
 #ifdef HYDRO_SPH
     MyDouble DrkernHydroSumFactor;   /* for 'traditional' SPH, we need the SPH hydro-element volume estimator */
@@ -369,8 +375,15 @@ extern struct gas_cell_data
     MyDouble DM_Rho;                  /*!< kernel-weighted DM mass density at gas cell (physical) */
 #endif
     
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    integertime PhotoionizedUntil;    /*!< ionised by a single star while this is above the time of the last solve (All.Ti_Photoion) */
+#endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     MyFloat DelayTimeHII;             /*!< flag indicating particle is ionized by nearby star */
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    MyFloat SingleStarSFCooldown;     /*!< remaining time [physical] in which this cell forms no star after a birth */
+    unsigned char SingleStarSpawnBlock; /*!< 1 from a draw until the cell's next star-formation step (density new there): that step counts nothing off the cool-down */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
     MyFloat DelayTimeCoolingSNe;      /*!< flag indicating cooling is suppressed b/c heated by SNe */

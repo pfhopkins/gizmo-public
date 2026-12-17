@@ -120,6 +120,9 @@ struct moment_node_accum {
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     AccT       gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    AccT       dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     AccT       stellar_lum[N_RT_FREQ_BINS];
 #ifdef CHIMES_STELLAR_FLUXES
@@ -175,6 +178,9 @@ struct moment_node_ref {
     unsigned int  *bitflags;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     AccT          *gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    AccT          *dustmass;
 #endif
 #ifdef RT_USE_GRAVTREE
     AccT          *stellar_lum;   /* base of N_RT_FREQ_BINS */
@@ -280,6 +286,9 @@ struct moment_particle_src {
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
     double        sink_mass_reservoir;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double        dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     double        src_lum[N_RT_FREQ_BINS];
 #ifdef CHIMES_STELLAR_FLUXES
@@ -335,6 +344,9 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particl
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
     if(p.type == 5) { a.gasmass = (AccT) p.sink_mass_reservoir; }
 #endif
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    a.dustmass = (AccT) p.dustmass;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     a.cr_inject = (AccT) p.cr_inject;
@@ -427,6 +439,9 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_child_n
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     a.gasmass = c.gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    a.dustmass = c.dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) { a.stellar_lum[b] = c.stellar_lum[b]; }
 #ifdef CHIMES_STELLAR_FLUXES
@@ -500,6 +515,9 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_zero(const moment_node_ref<AccT>
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     *r.gasmass = (AccT) 0;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    *r.dustmass = (AccT) 0;
+#endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) { r.stellar_lum[b] = (AccT) 0; }
 #ifdef CHIMES_STELLAR_FLUXES
@@ -563,6 +581,9 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_apply(const moment_node_ref<AccT
     Ops::fmax(r.divVmax, a.divVmax);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     Ops::add(r.gasmass, a.gasmass);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    Ops::add(r.dustmass, a.dustmass);
 #endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) { Ops::add(&r.stellar_lum[b], a.stellar_lum[b]); }

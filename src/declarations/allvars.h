@@ -337,7 +337,7 @@ extern FILE *FdSfr;        /*!< file handle for star formation log-file. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 extern FILE *FdMomWinds;    /*!< file handle for local photon-momentum subgrid model log-file */
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
 extern FILE *FdHIIHeating;    /*!< file handle for local HII model log-file */
 #endif
 #ifdef GALSF_FB_MECHANICAL
@@ -737,6 +737,7 @@ enum iofields
   IO_RAD_ACCEL,
   IO_RAD_FLUX,
   IO_EDDINGTON_TENSOR,
+  IO_TREECOL_DUST_COLUMN,
   IO_VDIV,
   IO_VORT,
   IO_DELAYTIME,
@@ -783,11 +784,21 @@ enum iofields
   IO_DAMAGE_POROSITY_ACTVCRACKS,  /* Grady-Kipp active-crack radius */
   IO_DAMAGE_POROSITY_FLAWSPERMASS, /* tensile flaws per unit mass of the element's body */
   IO_FLUIDTYPE,
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+  IO_PHOTOIONIZED,                /* gas: 1 if ionised by a single star at the last solve */
+#endif
 #ifdef GALSF_RESOLVEDISM
   IO_SINGLE_STAR_DRAWN_MASS,      /* single stars: drawn IMF mass [Msun] */
   IO_SINGLE_STAR_BIRTH_Z,         /* single stars: total metallicity at birth */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
+#ifdef GALSF_FB_MECHANICAL
+  IO_SINGLE_STAR_EVENT_BITS,      /* single stars: 0 alive, 1 supernova done (Type Ia included), 2 white dwarf, 3 past death in the initial conditions */
+#ifdef GALSF_RESOLVEDISM_WINDS
+  IO_SINGLE_STAR_LAST_WIND_LOG_AGE, /* single stars: log10 table age [yr] up to which the winds have left */
+  IO_SINGLE_STAR_BIRTH_MASS,      /* single stars: mass after the gas collection [Msun] */
+#endif
+#endif
 #endif
 #endif
   IO_SPAWNED_EJECTA_ORIGIN,
@@ -877,6 +888,9 @@ extern ALIGN(32) struct NODE
     MyFloat maxsoft;        /*!< hold the maximum gravitational softening of particle in the node */
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
   MyFloat gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+  MyFloat dustmass; /*!< gas mass weighted by the dust-to-gas ratio relative to solar */
 #endif
 #ifdef RT_USE_GRAVTREE
   MyFloat stellar_lum[N_RT_FREQ_BINS]; /*!< luminosity in the node*/

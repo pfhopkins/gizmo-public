@@ -85,6 +85,16 @@ void gizmo_collect_controlled_stop(void)
     ControlledStop_GlobalCode = global;
 }
 
+#ifdef KETJU_REGULARIZATION
+int gizmo_collect_controlled_stop_and_max(int value)
+{
+    int local[2] = {ControlledStop_LocalCode, value}, global[2] = {0, 0};
+    MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = global[0];
+    return global[1];
+}
+#endif
+
 int         gizmo_controlled_stop_code(void)         { return ControlledStop_GlobalCode; }
 const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_LocalCode != 0) ? ControlledStop_LocalDiag : NULL; }
 
@@ -604,6 +614,9 @@ void run(void)
             mechanical_fb_calc_toplevel();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
+#endif
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
@@ -794,6 +807,9 @@ void calculate_non_standard_physics(void)
 #endif
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* marks the cells ionised by single stars until the next step */
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
@@ -933,6 +949,9 @@ void calculate_non_standard_physics(void)
 
 void compute_statistics(void)
 {
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    energy_step_trace(); /* work and one reduction only at full syncs */
+#endif
     if((All.Time - All.TimeLastStatistics) >= All.TimeBetStatistics)
     {
         /* Lazy-drift global-read sync: energy_statistics sums predicted state
@@ -1618,9 +1637,13 @@ void write_cpu_log(void)
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
           {"hII_fb_loop",   {CPU_HIIHEATING, -1}},
+#elif defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+          {"photoion_dir",  {CPU_PHOTOION_PER_DIRECTION, -1}},
 #endif
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
           {"localwindkik",  {CPU_LOCALWIND, -1}},
+#elif defined(GALSF_RESOLVEDISM_RADPRESSURE)
+          {"stella_radp",   {CPU_STELLA_RADPRESSURE, -1}},
 #endif
 #if defined(RADTRANSFER)
           {"rt_nonfluxops", {CPU_RTNONFLUXOPS, -1}},
