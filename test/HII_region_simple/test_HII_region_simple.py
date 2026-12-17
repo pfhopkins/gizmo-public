@@ -21,4 +21,8 @@ TEST_DIR = Path(__file__).parent
 @pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(),))
 @pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
 def test_HII_region_simple(num_mpi_ranks, num_omp_threads):
-    hii.run_variant(TEST_NAME, TEST_DIR, num_mpi_ranks, num_omp_threads)
+    try:
+        hii.run_variant(TEST_NAME, TEST_DIR, num_mpi_ranks, num_omp_threads)
+    finally:
+        h = hii.ifront_vs_analytic(TEST_NAME, TEST_DIR)  # the plot, also when the run fails
+    hii.assert_shell_vs_analytic(TEST_NAME, h)
