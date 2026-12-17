@@ -656,4 +656,164 @@ static inline void transport_substep_direct_ghost_unpack_wire(
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 
+#ifdef TRANSPORT_SUBCYCLE
+/* Single-source-of-truth sub-step ghost field visitors shared between host packing
+ * (transport_subcycle.cc) and device HBM packing/unpacking (density_gpu.cc).
+ * Every field visited is trivially copyable; functors carry KOKKOS_INLINE_FUNCTION
+ * so nvcc/hipcc emit zero host/device call warnings. */
+struct transport_field_byte_counter {
+    size_t bytes;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(const T &field) { bytes += sizeof(field); }
+};
+struct transport_field_byte_packer {
+    char *dst;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(const T &field) { memcpy(dst, &field, sizeof(field)); dst += sizeof(field); }
+};
+struct transport_field_byte_unpacker {
+    const char *src;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(T &field) { memcpy(&field, src, sizeof(field)); src += sizeof(field); }
+};
+
+template <typename Visit>
+static KOKKOS_INLINE_FUNCTION void transport_substep_ghost_fields(struct particle_data &p, struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    visit(c.InternalEnergy); visit(c.InternalEnergyPred);
+    visit(c.Pressure); visit(c.Temperature); visit(c.Gamma); visit(c.MeanMolecularWeight);
+    visit(c.Ne); visit(c.HI);
+#if defined(RT_SOLVER_EXPLICIT)
+    /* Mixed-frame radiative cooling back-reaction updates both Vel and VelPred. */
+    visit(p.Vel); visit(c.VelPred);
+#endif
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
+    visit(c.HII);
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    visit(c.u_anchor);
+#endif
+#ifdef EOS_GENERAL
+    visit(c.SoundSpeed);
+#ifdef EOS_CARRIES_YE
+    visit(c.Ye);
+#endif
+#ifdef EOS_CARRIES_ABAR
+    visit(c.Abar);
+#endif
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
+    visit(c.MolecularMassFraction);
+#if defined(COOL_MOLECFRAC_NONEQM)
+    visit(c.MolecularMassFraction_perNeutralH);
+#endif
+#endif
+#ifdef GIZMO_TRACK_ELECTRON_STATE
+    visit(c.n_e_cell); visit(c.T_e_cell);
+#ifdef TWO_TEMPERATURE_PLASMA
+    visit(c.u_e_cell);
+#endif
+#endif
+#ifdef RT_CHEM_PHOTOION
+    visit(c.HII);
+#ifdef RT_CHEM_PHOTOION_HE
+    visit(c.HeI); visit(c.HeII); visit(c.HeIII);
+#endif
+#endif
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature_CoolingWeighted);
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
+#endif
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_E_gamma_Pred);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    visit(c.CBE_Rad_moments_pred);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_pred);
+#endif
+#endif
+#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && defined(RT_INFRARED)
+    visit(c.Rad_Kappa[RT_FREQ_BIN_INFRARED]);
+    visit(c.Radiation_Temperature);
+#else
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#endif
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    visit(c.Rad_Intensity_Pred);
+#endif
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    visit(c.ET);
+#endif
+#endif
+    (void)p; (void)c; (void)visit;
+}
+
+static inline size_t transport_substep_ghost_record_bytes_ssot(void)
+{
+    static struct particle_data p_probe;
+    static struct gas_cell_data probe;
+    transport_field_byte_counter counter{0};
+    transport_substep_ghost_fields(p_probe, probe, counter);
+    return counter.bytes;
+}
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+template <typename Visit>
+static KOKKOS_INLINE_FUNCTION void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    visit(c.CBE_Rad_gradients);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_gradients);
+#endif
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_ET);
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);
+#endif
+    (void)c; (void)visit;
+}
+
+static inline size_t transport_gradient_ghost_record_bytes_ssot(void)
+{
+    static struct gas_cell_data probe;
+    transport_field_byte_counter counter{0};
+    transport_gradient_ghost_fields(probe, counter);
+    return counter.bytes;
+}
+#endif /* TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS */
+#endif /* TRANSPORT_SUBCYCLE */
+
 #endif /* HYDRO_PAIR_TYPES_H */

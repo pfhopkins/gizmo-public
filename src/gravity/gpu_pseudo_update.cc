@@ -1016,6 +1016,15 @@ static const std::string g_let_install_recover_lbl("let_install_err_recover");
 namespace {
 
 static constexpr size_t GIZMO_LET_RING_SLOT_WIRE_CAP = 512ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_RING_SLOT_WIRE_CAP_LARGE = 1536ULL * 1024ULL * 1024ULL;
+static size_t let_ring_slot_wire_cap(void)
+{
+    size_t free_b = 0, total_b = 0;
+    if(gizmo_gpu_device_memory(&free_b, &total_b) && total_b >= (64ULL << 30)) {
+        return GIZMO_LET_RING_SLOT_WIRE_CAP_LARGE;
+    }
+    return GIZMO_LET_RING_SLOT_WIRE_CAP;
+}
 static const std::string g_let_ring_fence_lbl("let_install_slot_trim");
 
 struct LetDevRingSlot {
@@ -1056,9 +1065,10 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 {
     if(g_let_ring.closed) {return 0;}
     LetDevRingSlot &s = g_let_ring.slot[idx];
+    const size_t wire_cap  = let_ring_slot_wire_cap();
     const size_t want_wire = (wire_bytes > 0) ? wire_bytes : 1;
     const size_t want_blk  = (nblocks > 0) ? nblocks : 1;
-    if(want_wire > GIZMO_LET_RING_SLOT_WIRE_CAP) {return 0;}
+    if(want_wire > wire_cap) {return 0;}
 
     struct AcqGuard {
         int &flag;
@@ -1068,7 +1078,7 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 
     size_t grow_w = want_wire;
     if(want_wire > s.dev_wire_cap && s.dev_wire_cap > 0 && grow_w < s.dev_wire_cap * 2) {
-        grow_w = (s.dev_wire_cap * 2 <= GIZMO_LET_RING_SLOT_WIRE_CAP) ? (s.dev_wire_cap * 2) : GIZMO_LET_RING_SLOT_WIRE_CAP;
+        grow_w = (s.dev_wire_cap * 2 <= wire_cap) ? (s.dev_wire_cap * 2) : wire_cap;
     }
     size_t grow_b = want_blk;
     if(want_blk > s.dev_blk_cap && s.dev_blk_cap > 0 && grow_b < s.dev_blk_cap * 2) {grow_b = s.dev_blk_cap * 2;}
@@ -1249,11 +1259,11 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     const long long none = (long long) nblocks;
     try
     {
-        /* Reuse persistent ring slot 0 for synchronous device installs <= 512 MiB to eliminate
-         * per-window device malloc/free churn across XOR windows on GPU_TREE_PASSES_ON_DEVICE=1.
+        /* Reuse persistent ring slot 0 for synchronous device installs up to the HBM-sized cap
+         * to eliminate per-window device malloc/free churn across XOR windows on GPU_TREE_PASSES_ON_DEVICE=1.
          * Hold slot0_borrow_guard across all subsequent staging allocations, copies, kernel, fence,
          * and cleanup so an OOM retry cannot trim slot 0 out from under live pointers. */
-        if(!g_let_ring.slot[0].sync_borrowed && recv_bytes <= GIZMO_LET_RING_SLOT_WIRE_CAP) {
+        if(!g_let_ring.slot[0].sync_borrowed && recv_bytes <= let_ring_slot_wire_cap()) {
             const int rc_r0 = let_ring_ensure_slot(0, recv_bytes > 0 ? recv_bytes : 1, (size_t) nblocks, stage_rid, rid_total_nodes);
             if(rc_r0 == -3) {return -3;}
             if(rc_r0 == 1) {

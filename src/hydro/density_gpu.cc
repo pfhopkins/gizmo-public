@@ -4251,6 +4251,181 @@ int transport_restore_tier2_unpack_device(const int *d_slots, const char *d_buf,
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
+#ifdef TRANSPORT_SUBCYCLE
+/* Generic device-side compact ghost pack/unpack directly against canonical HBM P[]/CellP[]
+ * (eliminates host NVLink-C2C random scatter/gather of 4+ KB CellP structs during subcycle
+ * ghost refreshes under TRANSPORT_SUBCYCLE_COOLING / CR / generic RT configs). */
+int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    const size_t expected_rb = transport_substep_ghost_record_bytes_ssot();
+    if(expected_rb == 0 || rb != expected_rb
+       || gizmo_gpu_default_space_is_host()
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int ngas = N_gas;
+    const int ntot = NumPart;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_ghost_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                char *dst = d_buf + (size_t)k * rb;
+                if(s < 0 || s >= ntot || s >= ngas || P_d[s].Type != 0) {
+                    memset(dst, 0, rb);
+                    return;
+                }
+                transport_field_byte_packer packer{dst};
+                transport_substep_ghost_fields(P_d[s], C_d[s], packer);
+            });
+        exec.fence("tsub_ghost_pack_dev_fence");
+        ghost_plan_device_recv_fenced();
+        if(gizmo_gpu_check_last_error("tsub_ghost_pack_dev", n, 0)) {return -1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_ghost_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_substep_generic_ghost_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_substep_generic_ghost_pack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                                  const int * /*h_slots*/, int /*class_id*/)
+{
+    const size_t expected_rb = transport_substep_ghost_record_bytes_ssot();
+    if(expected_rb == 0 || rb != expected_rb
+       || gizmo_gpu_default_space_is_host()
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(n == -2) {return 1;}
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int ntot = NumPart;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_ghost_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                if(s < 0 || s >= ntot || P_d[s].Type != 0) {return;}
+                transport_field_byte_unpacker unpacker{d_buf + (size_t)k * rb};
+                transport_substep_ghost_fields(P_d[s], C_d[s], unpacker);
+            });
+        exec.fence("tsub_ghost_unpack_dev_fence");
+        if(gizmo_gpu_check_last_error("tsub_ghost_unpack_dev", n, 0)) {return 1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_ghost_unpack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_substep_generic_ghost_unpack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_substep_generic_ghost_unpack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 1;
+}
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+int transport_gradient_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    const size_t expected_rb = transport_gradient_ghost_record_bytes_ssot();
+    if(expected_rb == 0 || rb != expected_rb
+       || gizmo_gpu_default_space_is_host()
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int ngas = N_gas;
+    const int ntot = NumPart;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_grad_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                char *dst = d_buf + (size_t)k * rb;
+                if(s < 0 || s >= ntot || s >= ngas || P_d[s].Type != 0) {
+                    memset(dst, 0, rb);
+                    return;
+                }
+                transport_field_byte_packer packer{dst};
+                transport_gradient_ghost_fields(C_d[s], packer);
+            });
+        exec.fence("tsub_grad_pack_dev_fence");
+        ghost_plan_device_recv_fenced();
+        if(gizmo_gpu_check_last_error("tsub_grad_pack_dev", n, 0)) {return -1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_grad_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_gradient_ghost_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_gradient_ghost_pack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                           const int * /*h_slots*/, int /*class_id*/)
+{
+    const size_t expected_rb = transport_gradient_ghost_record_bytes_ssot();
+    if(expected_rb == 0 || rb != expected_rb
+       || gizmo_gpu_default_space_is_host()
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(n == -2) {return 1;}
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int ntot = NumPart;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_grad_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                if(s < 0 || s >= ntot || P_d[s].Type != 0) {return;}
+                transport_field_byte_unpacker unpacker{d_buf + (size_t)k * rb};
+                transport_gradient_ghost_fields(C_d[s], unpacker);
+            });
+        exec.fence("tsub_grad_unpack_dev_fence");
+        if(gizmo_gpu_check_last_error("tsub_grad_unpack_dev", n, 0)) {return 1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_grad_unpack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_gradient_ghost_unpack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_gradient_ghost_unpack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 1;
+}
+#endif /* TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS */
+#endif /* TRANSPORT_SUBCYCLE */
+
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 static bool g_transport_level_gpu_active = false;
 using TsubTdtWireType = decltype(gas_cell_data::Transport_Dt_Subcycle);

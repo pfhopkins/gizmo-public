@@ -61,19 +61,67 @@ PiCallScalars PiHistSpec::populate_call_scalars(const neighbor_loop_args&)
     s.bill_fac = PI_ALPHA_B * HYDROGEN_MASSFRAC * HYDROGEN_MASSFRAC / (PROTONMASS_CGS * PROTONMASS_CGS) * All.cf_a3inv * UNIT_DENSITY_IN_CGS * UNIT_MASS_IN_CGS;
     return s;
 }
+static PiSourceIn *g_pi_src_uvm = nullptr;
+static size_t g_pi_src_uvm_cap = 0;
+
+void photoion_per_direction_gpu_release(void)
+{
+    if(g_pi_src_uvm) {
+        try { Kokkos::DefaultExecutionSpace().fence("photoion_src_release"); } catch(...) {}
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+        g_pi_src_uvm = nullptr;
+        g_pi_src_uvm_cap = 0;
+    }
+}
+
 void PiHistSpec::populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx)
 {
     Aux *aux = nlr_aux<PiHistSpec>(args); const int N = args.num_active;
     ctx.per_active_local = nullptr;
     if(N <= 0 || aux == nullptr || aux->host_src == nullptr) {return;}
-    PiSourceIn *uvm = (PiSourceIn *) gizmo_gpu_alloc_shared((size_t) N * sizeof(PiSourceIn), NULL);
-    if(!uvm) {ctx.populate_failed = 1; gizmo_request_controlled_stop(7902, "per-direction photoionisation: could not stage the sources", __FILE__, __LINE__, __FUNCTION__); return;}
-    std::memcpy(uvm, aux->host_src, (size_t) N * sizeof(PiSourceIn));
-    ctx.per_active_local = uvm;
+    const size_t need = (size_t) N;
+    if(!g_pi_src_uvm || g_pi_src_uvm_cap < need) {
+        size_t want = (g_pi_src_uvm_cap > 0 && need < g_pi_src_uvm_cap * 2) ? (g_pi_src_uvm_cap * 2) : need;
+        PiSourceIn *uvm = (PiSourceIn *) gizmo_gpu_alloc_shared(want * sizeof(PiSourceIn), NULL);
+        if(!uvm && want > need) {
+            want = need;
+            uvm = (PiSourceIn *) gizmo_gpu_alloc_shared(want * sizeof(PiSourceIn), NULL);
+        }
+        if(!uvm && g_pi_src_uvm) {
+            /* Release the idle old block and retry exact size before stopping. */
+            try { Kokkos::DefaultExecutionSpace().fence("photoion_src_grow_reclaim"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "photoion_per_direction: grow recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+            g_pi_src_uvm = nullptr;
+            g_pi_src_uvm_cap = 0;
+            want = need;
+            uvm = (PiSourceIn *) gizmo_gpu_alloc_shared(want * sizeof(PiSourceIn), NULL);
+        }
+        if(!uvm) {ctx.populate_failed = 1; gizmo_request_controlled_stop(7902, "per-direction photoionisation: could not stage the sources", __FILE__, __LINE__, __FUNCTION__); return;}
+        if(g_pi_src_uvm) {
+            try { Kokkos::DefaultExecutionSpace().fence("photoion_src_grow"); }
+            catch(...) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(uvm);
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "photoion_per_direction: grow fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+        }
+        g_pi_src_uvm = uvm;
+        g_pi_src_uvm_cap = want;
+    }
+    std::memcpy(g_pi_src_uvm, aux->host_src, need * sizeof(PiSourceIn));
+    ctx.per_active_local = g_pi_src_uvm;
 }
 void PiHistSpec::cleanup_device_context(const neighbor_loop_args&, DeviceContext& ctx)
 {
-    if(ctx.per_active_local) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(const_cast<PiSourceIn *>(ctx.per_active_local)); ctx.per_active_local = nullptr;}
+    /* Pooled in g_pi_src_uvm across passes; released in photoion_per_direction_gpu_release(). */
+    ctx.per_active_local = nullptr;
 }
 struct pi_src {int i; double Q, R; int open, passes, coarse; double front[PI_NPIX], mark[PI_NPIX], sphere[PI_NPIX]; int st[PI_NPIX]; PiLedgerOut led;}; /* per pixel: fronts and the radius of the sphere they were read from (0: none yet); st: 0 closed, 1 empty, 2 not used up */
 static double pi_reach(const pi_src& s) {double r = s.R; for(double m : s.mark) {r = DMAX(r, m);} return r;} /* gas s may claim: its sphere or, while a smaller one is refined, its farthest kept front */
@@ -195,6 +243,9 @@ void photoionization_per_direction(void)
         drift_particles_batch(behind.data(), (int) behind.size(), All.Ti_Current);
         gizmo_mark_kernel_radius_dirty_indices(behind.data(), (int) behind.size());
     }
+    struct PiSrcPoolReleaseGuard {
+        ~PiSrcPoolReleaseGuard() { photoion_per_direction_gpu_release(); }
+    } pi_src_pool_guard;
     int passes = 0;
     for(int any_open = 1; any_open; passes++) { /* ends: the first unfinished star never waits, its sphere grows to the search limit at most and shrinks to its nearest cells at most */
         std::vector<pi_sphere> all; int me = pi_gather_unfinished(S, all);
@@ -219,10 +270,16 @@ void photoionization_per_direction(void)
             pi_src& s = S[which[a]]; s.open = pi_analyse(s, H[a], ++s.passes < PI_MAX_PASSES, max_r);
             if(!s.open) {fin.push_back(which[a]); list.push_back(s.i); in.push_back(pi_source_in(s));}
         }
-        pi_run<PiMarkSpec>(list, in, H.data(), L.data());
-        for(size_t a = 0; a < fin.size(); a++) {S[fin[a]].led = L[a];}
+        int loc_fin = (int)fin.size();
         int n_open = 0; for(const pi_src& s : S) {n_open += s.open;}
-        MPI_Allreduce(&n_open, &any_open, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        int pass_loc[2] = {loc_fin, n_open};
+        int pass_glb[2] = {0, 0};
+        MPI_Allreduce(pass_loc, pass_glb, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(pass_glb[0] > 0) {
+            pi_run<PiMarkSpec>(list, in, H.data(), L.data());
+            for(size_t a = 0; a < fin.size(); a++) {S[fin[a]].led = L[a];}
+        }
+        any_open = pass_glb[1];
     }
     double sum[5] = {0, 0, 0, 0, 0}, sum_tot[5], rat[2] = {-MAX_REAL_NUMBER, 0}, rat_tot[2]; /* Q, recombinations, cells, mass, mass x radius; -min and max of recombinations / Q of a star */
     for(const pi_src& s : S) {

@@ -59,6 +59,12 @@ extern int  transport_restore_tier1_unpack_device(const int *, const char *, int
 extern int  transport_restore_tier2_pack_device(const int *, char *, int, size_t);
 extern int  transport_restore_tier2_unpack_device(const int *, const char *, int, size_t, const int *, int);
 #endif
+extern int  transport_substep_generic_ghost_pack_device(const int *, char *, int, size_t);
+extern int  transport_substep_generic_ghost_unpack_device(const int *, const char *, int, size_t, const int *, int);
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+extern int  transport_gradient_ghost_pack_device(const int *, char *, int, size_t);
+extern int  transport_gradient_ghost_unpack_device(const int *, const char *, int, size_t, const int *, int);
+#endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 extern int  transport_level_tdt_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_tdt_unpack_device(const int *, const char *, int, size_t, const int *, int);
@@ -514,70 +520,14 @@ void transport_flux_initial_operations(int n_rows)
 
 static int g_transport_substep_flush_failed = 0;
 
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-/* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
-   all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
-   fixed for the step. (With cooling inside the sub-steps the thermal and chemical state
-   changes too, and the whole cells are refreshed.) A change to what the pair functions
-   read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
-   ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
-   rt_diffusion_explicit_functions.h), so never carried for the flux; it is carried only for
-   the gradient refresh with FLD/OTVET (RT_COMPGRAD_ET_IN_NGB_LOOP), which differences it. With the
-   gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
-   after it instead (transport_gradient_ghost_fields), so this record carries what that
-   refresh reads of the neighbours. */
-template <typename Visit>
-static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
-{
-#ifdef COSMIC_RAY_FLUID
-    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
-#endif
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
-#endif
-#endif
-#ifdef RT_SOLVER_EXPLICIT
-    visit(c.Rad_E_gamma_Pred);
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-    visit(c.CBE_Rad_moments_pred);
-#ifdef RT_INFRARED
-    visit(c.CBE_Rad_IR_S_pred);
-#endif
-#endif
-#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && defined(RT_INFRARED)
-    /* Without in-substep cooling or CBE radiation, only the IR opacity and Radiation_Temperature
-     * evolve between substeps; bands != IR are static from substep 0 and Dust_Temperature is unread
-     * by rt_diffusion_explicit_functions.h (saves 40 B/ghost on every substep halo exchange). */
-    visit(c.Rad_Kappa[RT_FREQ_BIN_INFRARED]);
-    visit(c.Radiation_Temperature);
-#else
-    visit(c.Rad_Kappa);
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
-#endif
-#endif
-#endif
-#ifdef RT_EVOLVE_FLUX
-    visit(c.Rad_Flux_Pred);
-#endif
-#ifdef RT_EVOLVE_INTENSITIES
-    visit(c.Rad_Intensity_Pred);
-#endif
-#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
-    visit(c.ET);   /* the kick's Eddington tensors: the gradient refresh differences the neighbours' ET-weighted energies */
-#endif
-#endif
-    (void)c; (void)visit;
-}
+/* The gas-cell fields a sub-step's kick (and, under TRANSPORT_SUBCYCLE_COOLING,
+   the in-substep cooling/EOS/chemistry update) changes that a neighbour's pair
+   evaluation or gradient refresh reads are defined SSOT in hydro_pair_types.h
+   (transport_substep_ghost_fields / transport_gradient_ghost_fields) so host
+   packing and device HBM packing/unpacking stay bit-identical. */
 static size_t transport_substep_ghost_record_bytes(void)
 {
-    static struct gas_cell_data probe;
-    size_t bytes = 0;
-    transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
-    return bytes;
+    return transport_substep_ghost_record_bytes_ssot();
 }
 static void transport_substep_ghost_pack(int index, char *dst)
 {
@@ -590,7 +540,8 @@ static void transport_substep_ghost_pack(int index, char *dst)
                                              CellP[index].Radiation_Temperature,
                                              CellP[index].Rad_Flux_Pred);
 #else
-    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+    transport_field_byte_packer packer{dst};
+    transport_substep_ghost_fields(P[index], CellP[index], packer);
 #endif
 }
 static void transport_substep_ghost_unpack(int index, const char *src)
@@ -602,7 +553,8 @@ static void transport_substep_ghost_unpack(int index, const char *src)
                                                &CellP[index].Radiation_Temperature,
                                                CellP[index].Rad_Flux_Pred);
 #else
-    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+    transport_field_byte_unpacker unpacker{src};
+    transport_substep_ghost_fields(P[index], CellP[index], unpacker);
 #endif
 }
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
@@ -637,60 +589,49 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     return hydro_substep_dev_cache_unpack_ghosts_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
-#endif
+#else
+static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(g_transport_substep_flush_failed || hydro_substep_dev_cache_is_cells_active()
+       || transport_substep_kick_hbm_is_active()) {return 0;}
+    return transport_substep_generic_ghost_pack_device(d_slots, d_buf, n, rb);
+}
+static int transport_substep_generic_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
+                                                           size_t rb, const int *h_slots, int class_id)
+{
+    if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
+    if(hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active()) {return 0;}
+    return transport_substep_generic_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
+}
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-/* The fields the gradient refresh before a sub-step rewrites (hydro_transport_gradients_refresh:
-   transported-field gradients, opacities and the temperatures their call floors, flux limiters,
-   cosmic-ray diffusion coefficients) that a neighbour's pair evaluation reads, i.e. what the ghost
-   copies need after it; the kick's opacities and temperatures reach the ghosts here too. A change to
-   what the pair functions read from a neighbour must be made here as well. */
-template <typename Visit>
-static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
-{
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
-    visit(c.CBE_Rad_gradients);
-#ifdef RT_INFRARED
-    visit(c.CBE_Rad_IR_S_gradients);
-#endif
-#endif
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
-#endif
-#ifdef RT_SOLVER_EXPLICIT
-    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; Radiation_Temperature is read by the IR pair flux */
-#endif
-#endif
-#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
-#endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
-    visit(c.Gradients.Rad_E_gamma_ET);  /* face slope of j's radiation energy (FLD, OTVET; the M1 flux reads only its own, RT_ENHANCED_NUMERICAL_DIFFUSION being always defined) */
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);   /* second-order M1 face reconstruction of j */
-#endif
-    (void)c; (void)visit;
-}
 static size_t transport_gradient_ghost_record_bytes(void)
 {
-    static struct gas_cell_data probe;
-    size_t bytes = 0;
-    transport_gradient_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
-    return bytes;
+    return transport_gradient_ghost_record_bytes_ssot();
 }
 static void transport_gradient_ghost_pack(int index, char *dst)
 {
     if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_gradient_ghost_record_bytes()); return;}
-    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+    transport_field_byte_packer packer{dst};
+    transport_gradient_ghost_fields(CellP[index], packer);
 }
 static void transport_gradient_ghost_unpack(int index, const char *src)
 {
     if(P[index].Type != 0) {return;}
-    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+    transport_field_byte_unpacker unpacker{src};
+    transport_gradient_ghost_fields(CellP[index], unpacker);
+}
+static int transport_gradient_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(g_transport_substep_flush_failed) {return 0;}
+    return transport_gradient_ghost_pack_device(d_slots, d_buf, n, rb);
+}
+static int transport_gradient_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
+                                                    size_t rb, const int *h_slots, int class_id)
+{
+    if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
+    return transport_gradient_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
 #endif
 
@@ -1390,10 +1331,7 @@ static void transport_level_assign(void)
         All.Transport_Subcycle_N = need_max; All.Transport_Subcycle_dt_fraction = 1.0 / (double)need_max;
     }
     const int n_sub = All.Transport_Subcycle_N;
-    bool keep_gpu_csr = false;
-#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
-    keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
-#endif
+    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(keep_gpu_csr ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
@@ -1619,7 +1557,6 @@ static void transport_level_assign(void)
         g_level_overlap_class_mask = ov_mask;
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         if(NTask > 1) {
             size_t max_rb = transport_substep_ghost_record_bytes();
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
@@ -1631,7 +1568,6 @@ static void transport_level_assign(void)
                                                 n_classes, max_rb);
             }
         }
-#endif
     }
     transport_level_gpu_end(keep_gpu_csr && strides_ok && !gradient_neighbors ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
@@ -1695,7 +1631,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     later_ok = 1;
 #endif
     if(transport_sub == 0) {g_transport_substep_flush_failed = 0;}
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     static struct ghost_compact_record transport_record = {
         transport_substep_ghost_record_bytes(),
@@ -1712,11 +1647,14 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         transport_substep_ghost_pack,
         transport_substep_ghost_unpack,
         NULL,
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
         transport_substep_kick_hbm_ensure_host_export,
+#else
         NULL,
-        NULL
-    };
 #endif
+        transport_substep_generic_pack_device_guarded,
+        transport_substep_generic_unpack_device_guarded
+    };
 #endif
     /* Always complete any overlapped GPU-direct ghost exchange launched by the previous
      * round's kick BEFORE any stop/flush/release branch so in-flight MPI requests are
@@ -1724,11 +1662,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int async_ghost_completed = 0;
     if(ghost_refresh_stride_plan_has_pending_async()) {
         const double t_async_ov0 = my_second();
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
-#else
-        async_ghost_completed = ghost_refresh_stride_plan_finish_async(NULL);
-#endif
         /* Credit the overlapped GPU interior flux+kick window executed concurrently with
          * async ghost exchange so the adaptive placement timer does not undercount GPU work. */
         if(async_ghost_completed && !g_substep_run_on_host) {
@@ -1736,13 +1670,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
-#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
-#endif
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1 && !async_ghost_completed) {
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
@@ -1764,9 +1695,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             refreshed = ghost_refresh_values_compact(&transport_record);
 #endif
         }   /* nothing to carry: nothing to refresh */
-#else
-        refreshed = ghost_refresh_values();
-#endif
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(refreshed != GHOST_REFRESH_OK) {
@@ -1791,7 +1719,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
-        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
+        static struct ghost_compact_record gradient_record = {
+            transport_gradient_ghost_record_bytes(),
+            transport_gradient_ghost_pack,
+            transport_gradient_ghost_unpack,
+            NULL,
+            NULL,
+            transport_gradient_pack_device_guarded,
+            transport_gradient_unpack_device_guarded
+        };
         if(gradient_record.bytes > 0) {
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1837,11 +1773,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     else if(transport_sub > 0) {
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
     }
+#endif
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     int direct_substep_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
 #else

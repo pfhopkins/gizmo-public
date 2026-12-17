@@ -758,7 +758,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
  * via its existing #undef KOKKOS_INLINE_FUNCTION re-include of rt_functions.h.
  * ======================================================================== */
 KOKKOS_INLINE_FUNCTION
-double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+double get_equilibrium_dust_temperature_estimate_impl(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
 #if defined(RT_INFRARED)
     if(i >= 0) {return cell[i].Dust_Temperature;} // this is pre-computed -- simply return it
@@ -824,10 +824,25 @@ double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_
     } else { // IR term is not vanishingly small. we will assume the IR radiation temperature is equal to the local Tdust. lacking any direct evolution of that field, this is a good proxy, and exact in the locally-IR-optically-thick limit. in the locally-IR-thin limit it slightly under-estimates Tdust, but usually in that limit the other terms dominate anyways, so this is pretty safe //
         double T0=2.92, q=pow(T0*e_IR,0.25), y=(T_cmb*e_CMB + T_hiegy*e_HiEgy)/(T0*e_IR*q); if(y<=1) {Tdust_eqm=T0*q*(0.8+sqrt(0.04+0.1*y));} else {double y5=pow(y,0.2), y5_3=y5*y5*y5, y5_4=y5_3*y5; Tdust_eqm=T0*q*(1.+15.*y5_4+sqrt(1.+30.*y5_4+25.*y5_4*y5_4))/(20.*y5_3);} // this gives an extremely accurate and exactly-joined solution to the full quintic equation assuming T_rad_IR=T_dust
     }
+    const double Tdust_clamped = DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
 #if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    cell[i].Dust_Temperature = DMAX(DMIN(Tdust_eqm , 2000.) , 1.);
+    if(write_dust_temp && i >= 0) {cell[i].Dust_Temperature = Tdust_clamped;}
+#else
+    (void)write_dust_temp;
 #endif
-    return DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
+    return Tdust_clamped;
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, false);
 }
 #endif /* COOLING */
 

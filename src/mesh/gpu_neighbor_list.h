@@ -265,7 +265,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * Multi-type non-runner callers (twopoint with 0xFF)
                          * pass cached_idx=NULL → build local SIDX → policy
                          * doesn't matter for caching. */
-                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
+                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
+                        bool raw_query_kernel_radius = false);
 
 /* Free the list's three arrays and clear them.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */

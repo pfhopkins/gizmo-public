@@ -212,6 +212,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     if(hv || grav_host_active) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
+    const int init_sync_oom = sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(threaded) num_threads(max_t)
 #endif
@@ -220,7 +221,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
         if(threaded) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = ((hv || grav_host_active) && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = ((hv || grav_host_active) && !init_sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -977,11 +978,12 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
         if(hv) {
             try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
         }
+        const int init_sync_oom = sync_oom;
         int bad_rate = 0, any_changed = 0;
         #pragma omp parallel num_threads(max_t) reduction(|:bad_rate,any_changed)
         {
             const int tid = omp_get_thread_num();
-            std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+            std::vector<int> *loc_sync = (hv && !init_sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
             #pragma omp for schedule(static)
             for(int k = 0; k < n; k++)
             {
@@ -1609,6 +1611,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   if(hv) {
       try { hmax_thr_sync.resize((size_t) hmax_max_t); } catch(const std::bad_alloc &) { hmax_sync_oom = 1; }
   }
+  const int init_hmax_oom = hmax_sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(hmax_thr) num_threads(hmax_max_t)
 #endif
@@ -1617,7 +1620,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
 #ifdef _OPENMP
     if(hmax_thr) {tid = omp_get_thread_num();}
 #endif
-    std::vector<int> *loc_sync = (hv && !hmax_sync_oom && tid < (int) hmax_thr_sync.size()) ? &hmax_thr_sync[(size_t) tid] : nullptr;
+    std::vector<int> *loc_sync = (hv && !init_hmax_oom && tid < (int) hmax_thr_sync.size()) ? &hmax_thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, hmax_chunk)
 #endif
@@ -1766,7 +1769,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
       } else {
           for(size_t t = 0; t < hmax_thr_sync.size(); t++) {
               if(!hmax_thr_sync[t].empty()) {
-                  mode_b_host_tree_sync_nodes(hmax_thr_sync[t].data(), (int) hmax_thr_sync[t].size());
+                  mode_b_host_tree_sync_nodes(hmax_thr_sync[t].data(), (int) hmax_thr_sync[t].size(), false);
               }
           }
       }
@@ -1932,6 +1935,7 @@ void force_update_hmax(void)
       if(hv_rem) {
           try { rem_thr_sync.resize((size_t) rem_max_t); } catch(const std::bad_alloc &) { rem_sync_oom = 1; }
       }
+      const int init_rem_oom = rem_sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(rem_thr) num_threads(rem_max_t)
 #endif
@@ -1940,7 +1944,7 @@ void force_update_hmax(void)
 #ifdef _OPENMP
         if(rem_thr) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = (hv_rem && !rem_sync_oom && tid < (int) rem_thr_sync.size()) ? &rem_thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = (hv_rem && !init_rem_oom && tid < (int) rem_thr_sync.size()) ? &rem_thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 64)
 #endif
@@ -1978,7 +1982,7 @@ void force_update_hmax(void)
           } else {
               for(size_t t = 0; t < rem_thr_sync.size(); t++) {
                   if(!rem_thr_sync[t].empty()) {
-                      mode_b_host_tree_sync_nodes(rem_thr_sync[t].data(), (int) rem_thr_sync[t].size());
+                      mode_b_host_tree_sync_nodes(rem_thr_sync[t].data(), (int) rem_thr_sync[t].size(), false);
                   }
               }
           }

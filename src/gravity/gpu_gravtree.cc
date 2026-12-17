@@ -719,7 +719,11 @@ struct alignas(32) gpu_grav_leaf_pack_t {
     double max_feedback_vel;
     int    type;
     int    _pad0;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double dustmass;
+#else
     double _pad1;
+#endif
 };
 static_assert(sizeof(gpu_grav_leaf_pack_t) == 96, "gpu_grav_leaf_pack_t with velocity must span 96 bytes");
 #else
@@ -730,7 +734,11 @@ struct alignas(64) gpu_grav_leaf_pack_t {
     double zeta_sec;
     int    type;
     int    _pad0;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double dustmass;
+#else
     double _pad1;
+#endif
 };
 static_assert(sizeof(gpu_grav_leaf_pack_t) == 64, "gpu_grav_leaf_pack_t must span one 64-byte cache line");
 #endif
@@ -1854,6 +1862,9 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
     double src_max_fb_vel = 0.0;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double src_dustmass = 0.0;
+#endif
     bool leaf_pack_used = false;
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     if(ctx.d_leaf_pack && no < ctx.leaf_pack_count) {
@@ -1864,6 +1875,9 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
         src.h_p = lp.h_p;
         src.ptype_sec = lp.type;
         src.zeta_sec = lp.zeta_sec;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        src_dustmass = lp.dustmass;
+#endif
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL
         src_vel = Vec3<double>{lp.vel[0], lp.vel[1], lp.vel[2]};
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
@@ -1956,7 +1970,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    pl.dustmass = (in.open.ptype == 0) ? treecol_pixels_dust_mass(no, src.mass, P_dev, ctx.CellP_dev) : 0;
+    pl.dustmass = (in.open.ptype == 0) ? (leaf_pack_used ? src_dustmass : treecol_pixels_dust_mass_readonly(no, src.mass, P_dev, ctx.CellP_dev)) : 0;
 #endif
 #ifdef RT_USE_GRAVTREE
     /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT
@@ -1996,7 +2010,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #ifdef SINK_PHOTONMOMENTUM
             /* per-sink-leaf angle-weighted luminosity (shared formula helper) */
-            if(P_dev[no].Type == 5) {
+            if(src.ptype_sec == 5) {
                 double bhlum_t, bha0, bha1, bha2;
 #if defined(GRAVTREE_SOURCE_DEVICE_TU)
                 if(ctx.use_lazy_source) {
@@ -4071,13 +4085,94 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     }
 #endif /* COSMIC_RAY_SUBGRID_LEBRON */
 
-    /* EAGER only: populate source payload arrays for all NumPart via the shared SSOT helper.
-     * When using persistent device HBM buffers, every slot p is explicitly written (active value
-     * or zero) so no separate host memset is required. */
+    /* EAGER source payload arrays and compact leaf-pack array: fuse into a single
+     * O(NumPart) sweep when both run on device so coherent host-ATS storage pays
+     * one NVLink-C2C pass over P_dev[]/CellP_dev[] instead of two. */
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+    struct GravLeafPackInUseGuard {
+        int *flag;
+        ~GravLeafPackInUseGuard() { if(flag) {*flag = 0;} }
+    } grav_leaf_pack_guard{&g_grav_leaf_pack_in_use};
+    gpu_grav_leaf_pack_t *d_lp_fused = NULL;
+    bool fused_src_and_lp = false;
+    if(want_leaf_pack) {
+        d_lp_fused = grav_leaf_pack_acquire(NumPart);
+        if(d_lp_fused) {g_grav_leaf_pack_in_use = 1;}
+    }
+#endif
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     if(!use_lazy_source) {
 #if defined(GRAVTREE_SOURCE_DEVICE_TU)
         const int N_src_fill = NumPart;
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
+        if(d_lp_fused) {
+            const integertime ti_lp = ctx.ti;
+            const struct DriftKickTableView tables_lp = ctx.tables;
+            Kokkos::parallel_for("grav_fill_sources_and_leaf_pack", Kokkos::RangePolicy<>(0, N_src_fill),
+                KOKKOS_LAMBDA(const int p) {
+                    struct gravtree_source_inputs_t in;
+                    gravtree_fill_particle_source_inputs(p, P_dev, CellP_dev, &in);
+#ifdef RT_USE_GRAVTREE
+                    if(in.rt_active) {
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+#ifdef CHIMES_STELLAR_FLUXES
+                        for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                            d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
+                            d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+                        }
+#endif
+                    } else {
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[(long)p * N_RT_FREQ_BINS + kf] = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+                        for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                            d_src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = 0;
+                            d_src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = 0;
+                        }
+#endif
+                    }
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+                    if(in.bh_active) {
+                        d_bh_lum[p]   = in.bh_lum;
+                        d_bh_angle[p] = in.bh_angle;
+                    } else {
+                        d_bh_lum[p]   = 0;
+                        d_bh_angle[p] = Vec3<MyFloat>{0, 0, 0};
+                    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+                    d_cr_inject[p] = in.cr_inject;
+#endif
+                    gpu_grav_leaf_pack_t lp{};
+                    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, CellP_dev, p, ti_lp, tables_lp, nullptr);
+                    lp.pos[0] = motion.pos[0];
+                    lp.pos[1] = motion.pos[1];
+                    lp.pos[2] = motion.pos[2];
+                    lp.mass   = motion.mass;
+                    lp.h_p    = gpu_force_softening_kernel_radius(P_dev, p);
+                    lp.type   = P_dev[p].Type;
+                    lp._pad0  = (P_dev[p].Ti_current > ti_lp) ? 1 : 0;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                    lp.dustmass = treecol_pixels_dust_mass_readonly(p, motion.mass, P_dev, CellP_dev);
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+                    lp.zeta_sec = (lp.type == 0) ? gpu_get_ags_zeta(P_dev, p) : 0.0;
+#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
+                    lp.zeta_sec = gpu_get_ags_zeta(P_dev, p);
+#endif
+#ifdef GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL
+                    lp.vel[0] = motion.vel[0];
+                    lp.vel[1] = motion.vel[1];
+                    lp.vel[2] = motion.vel[2];
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+                    lp.max_feedback_vel = (double) P_dev[p].MaxFeedbackVel;
+#endif
+#endif
+                    d_lp_fused[p] = lp;
+                });
+            fused_src_and_lp = true;
+        } else
+#endif
         Kokkos::parallel_for("grav_fill_sources_eager", Kokkos::RangePolicy<>(0, N_src_fill),
             KOKKOS_LAMBDA(const int p) {
                 struct gravtree_source_inputs_t in;
@@ -4245,16 +4340,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
     ctx.ewald_pot = ewald_pot_dev;
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
-    struct GravLeafPackInUseGuard {
-        int *flag;
-        ~GravLeafPackInUseGuard() { if(flag) {*flag = 0;} }
-    } grav_leaf_pack_guard{&g_grav_leaf_pack_in_use};
     ctx.d_leaf_pack = NULL;
     ctx.leaf_pack_count = 0;
-    if(want_leaf_pack) {
-        gpu_grav_leaf_pack_t *d_lp = grav_leaf_pack_acquire(NumPart);
-        if(d_lp) {
-            const int n_lp = NumPart;
+    if(d_lp_fused) {
+        const int n_lp = NumPart;
+        if(!fused_src_and_lp) {
             const integertime ti_lp = ctx.ti;
             const struct DriftKickTableView tables_lp = ctx.tables;
             Kokkos::parallel_for("grav_fill_leaf_pack", Kokkos::RangePolicy<>(0, n_lp),
@@ -4268,6 +4358,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     lp.h_p    = gpu_force_softening_kernel_radius(P_dev, p);
                     lp.type   = P_dev[p].Type;
                     lp._pad0  = (P_dev[p].Ti_current > ti_lp) ? 1 : 0; /* deferred to gpu_grav_evaluate_leaf so faults fire only for visited leaves */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                    lp.dustmass = treecol_pixels_dust_mass_readonly(p, motion.mass, P_dev, CellP_dev);
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
                     lp.zeta_sec = (lp.type == 0) ? gpu_get_ags_zeta(P_dev, p) : 0.0;
 #elif defined(ADAPTIVE_GRAVSOFT_FORALL)
@@ -4281,12 +4374,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     lp.max_feedback_vel = (double) P_dev[p].MaxFeedbackVel;
 #endif
 #endif
-                    d_lp[p] = lp;
+                    d_lp_fused[p] = lp;
                 });
-            g_grav_leaf_pack_in_use = 1;
-            ctx.d_leaf_pack = d_lp;
-            ctx.leaf_pack_count = n_lp;
         }
+        ctx.d_leaf_pack = d_lp_fused;
+        ctx.leaf_pack_count = n_lp;
     }
 #endif
 

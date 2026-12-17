@@ -627,8 +627,8 @@ void hydro_core_meshless_compute_pair(
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
-#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* the first transport sub-step (or sparse wakeup-only pass) needs the solve only for kernel.vsig and S_M */
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY)
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* transport sub-steps (and sparse wakeup-only passes) under MFM need the solve only for kernel.vsig and S_M */
 #endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */

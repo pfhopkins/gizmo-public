@@ -278,8 +278,8 @@ int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
 void mode_b_host_tree_invalidate(bool invalidate_particles = true);
 void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
-void mode_b_host_tree_sync_nodes(const int *nodes, int n);
-void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr);
+void mode_b_host_tree_sync_nodes(const int *nodes, int n, bool include_grav = true);
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr, bool include_grav = true);
 void mode_b_host_tree_refresh_nodes_from_device(void);
 void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,

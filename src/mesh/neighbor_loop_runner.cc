@@ -8988,14 +8988,23 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
     if(n <= 0) {return;}
     bool ran = false;
     const int *replay = nullptr;
-    if(nlr_mode_d_packets_for(n, 4, true)) {
-        ModeDExportPacketClient<Pass, ActiveData> cl;
-        cl.step = step; cl.queries = queries; cl.n_local = n; cl.n_total = n; cl.tree = tree; cl.anomaly = anomaly;
-        ran = nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay);
+    if constexpr (Pass == MODE_D_EXPORT_COUNT) {
+        if(nlr_mode_d_packets_for(n, 4, true)) {
+            ModeDExportPacketClient<Pass, ActiveData> cl;
+            cl.step = step; cl.queries = queries; cl.n_local = n; cl.n_total = n; cl.tree = tree; cl.anomaly = anomaly;
+            ran = nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay);
+        }
+        if(ran && !replay) {return;}
     }
-    if(ran && !replay) {return;}
+    const int *fill_nc = nullptr;
+    if constexpr (Pass == MODE_D_EXPORT_FILL) {
+        fill_nc = step.out.node_count;
+    }
     gizmo_gpu_kernel_launch("nlr_mode_d_export", n, KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}
+        /* COUNT already walked the exact same frozen tree+queries and proved zero foreign
+         * topleaf overlaps for interior queries (typically 85-95% of actives); skip them. */
+        if(fill_nc && fill_nc[kk] == 0) {return;}
         const ActiveData &a = queries[kk];
         ModeDExportFlatPolicy<Pass> policy{&step, {}};
         step.begin(kk, (double) a.h_search, policy.s);
@@ -9130,22 +9139,24 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             a_end = (int) round_info[0]; n_round = a_end - a_begin;
             n_rec = (int) (round_info[2] - round_info[1]);
 
-            ModeDExportStep<MODE_D_EXPORT_FILL> fill;
-            fill.topo = topo; fill.first_active = a_begin;
-            fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
-            fill.out.node_offset_base = round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
-            mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
-
-            int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
-            int *n_env_dev  = (int *) (info + MODE_D_ROUND_ENVELOPES);
-            sorted = mode_d_stable_radix(A.records, A.records_spare, A.scan, n_rec,
-                                         KOKKOS_LAMBDA(const ModeDExportRecord &x) {return (unsigned int) x.peer;}, mode_d_key_bits(nt), round_ints);
-            mode_d_envelope_boundaries(sorted, n_rec, A.scan, A.first_record, A.envelope_of, n_env_dev);
-            query_runs = (ModeDQueryRun *) ((sorted == A.records) ? A.records_spare : A.records);   /* the sort's other half is free */
-            mode_d_query_runs(sorted, n_rec, A.scan, A.envelope_of, a_begin, n_round, L.run_offsets, query_runs);
             int *per_peer = L.per_peer;
             Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
-            mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
+            if(n_rec > 0) {
+                ModeDExportStep<MODE_D_EXPORT_FILL> fill;
+                fill.topo = topo; fill.first_active = a_begin;
+                fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
+                fill.out.node_offset_base = round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
+                mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
+
+                int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
+                int *n_env_dev  = (int *) (info + MODE_D_ROUND_ENVELOPES);
+                sorted = mode_d_stable_radix(A.records, A.records_spare, A.scan, n_rec,
+                                             KOKKOS_LAMBDA(const ModeDExportRecord &x) {return (unsigned int) x.peer;}, mode_d_key_bits(nt), round_ints);
+                mode_d_envelope_boundaries(sorted, n_rec, A.scan, A.first_record, A.envelope_of, n_env_dev);
+                query_runs = (ModeDQueryRun *) ((sorted == A.records) ? A.records_spare : A.records);   /* the sort's other half is free */
+                mode_d_query_runs(sorted, n_rec, A.scan, A.envelope_of, a_begin, n_round, L.run_offsets, query_runs);
+                mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
+            }
         }
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
         int host_flags[MODE_D_FLAGS];

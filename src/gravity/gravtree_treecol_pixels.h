@@ -16,6 +16,13 @@ KOKKOS_INLINE_FUNCTION double treecol_pixels_dust_mass(int i, double mass, struc
     return mass * pp[i].Metallicity[0] / All.SolarAbundances[0] * return_dust_to_metals_ratio_vs_solar(i, 0, pp, cell);
 }
 
+/* read-only form for eager leaf-pack fills (never mutates CellP[i].Dust_Temperature) */
+KOKKOS_INLINE_FUNCTION double treecol_pixels_dust_mass_readonly(int i, double mass, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(pp[i].Type != 0 || !(pp[i].Metallicity[0] > 0)) {return 0;}
+    return mass * pp[i].Metallicity[0] / All.SolarAbundances[0] * return_dust_to_metals_ratio_vs_solar_readonly(i, 0, pp, cell);
+}
+
 /* HEALPix RING pixel at nside = 1 (Gorski et al. 2005) from z = cos(theta) and tt = phi/(pi/2) in [0,4]; -1 within margin of an equatorial edge */
 KOKKOS_INLINE_FUNCTION int treecol_hpx12_from_angles(double z, double tt, double margin)
 {

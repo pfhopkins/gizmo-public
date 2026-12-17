@@ -1324,7 +1324,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 && round_send_count[ThisTask] == 0 && round_recv_count[ThisTask] == 0
                 && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)staged + (long long)staged_total));
 
-            const bool gpu_host_stage_elig = (rec->pack_device != nullptr && rec->unpack_device != nullptr
+            const bool gpu_host_stage_elig = (!piggyback_home && !gpu_direct_elig
+                && rec->pack_device != nullptr && rec->unpack_device != nullptr
                 && rec->unpack_batch == nullptr && rec->prepare_host_pack == nullptr
                 && gizmo_particle_storage_is_device_resident() != 0
                 && gizmo_gpu_is_host_backend() == 0
@@ -3468,6 +3469,12 @@ struct GhostPlanBufPool : GxMpiBuffers {
     char  *recv_buf = nullptr;
     size_t recv_cap = 0;
     int    recv_pinned = 0;
+    /* Reusable device-only staging buffers for host-staged MPI (never passed to MPI, so
+     * superseded blocks are freed normally instead of retired until shutdown). */
+    char  *d_stage_send_buf = nullptr;
+    size_t d_stage_send_cap = 0;
+    char  *d_stage_recv_buf = nullptr;
+    size_t d_stage_recv_cap = 0;
     /* Device unpack can outlive the MPI requests and the plan that posted them. */
     char  *last_device_recv = nullptr;
 };
@@ -3564,6 +3571,42 @@ static int gx_stride_ensure_dev_buf(char *&buf, size_t &cap, size_t need, const 
     if(buf && cap >= need) {return 1;}
     if(!gizmo_device_has_room(need, 0.5)) {return 0;}
     return gizmo_gpu_grow_mpi_direct(buf, cap, need, label);
+}
+
+static int gx_stride_ensure_stage_dev_buf(char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0) {return 1;}
+    if(need > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {return 0;}
+    if(buf && cap >= need) {return 1;}
+    try {
+        size_t want = (cap > 0 && need < cap * 2) ? (cap * 2) : need;
+        if(want > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {want = GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES;}
+        if(!gizmo_device_has_room(want, 0.5)) {want = need;}
+        if(!gizmo_device_has_room(want, 0.5)) {return 0;}
+        char *nb = (char *) gizmo_gpu_alloc_device(want, label);
+        if(!nb && want > need) {
+            want = need;
+            nb = (char *) gizmo_gpu_alloc_device(want, label);
+        }
+        if(!nb) {return 0;}
+        if(buf) {
+            int fenced = 0;
+            if(!gx_stride_fence_device_safe(fenced)) {
+                gizmo_gpu_free_device_unfenced(nb);
+                return 0;
+            }
+            gizmo_gpu_free_device_unfenced(buf);
+        }
+        buf = nb;
+        cap = want;
+        return 1;
+    } catch(...) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009001, "gx_stride_ensure_stage_dev_buf: device staging admission failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
 }
 
 static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *sflat, int tot_send, const int *rflat, int tot_recv)
@@ -3807,6 +3850,12 @@ extern "C" int ghost_device_staging_trim_if_idle(void)
             trimmed = 1;
             if(pool->d_send_slots) {gizmo_gpu_free_device_unfenced(pool->d_send_slots); pool->d_send_slots = nullptr; pool->d_send_slots_cap = 0;}
             if(pool->d_recv_slots) {gizmo_gpu_free_device_unfenced(pool->d_recv_slots); pool->d_recv_slots = nullptr; pool->d_recv_slots_cap = 0;}
+        }
+        if(pool == &g_plan_bufs && (g_plan_bufs.d_stage_send_buf || g_plan_bufs.d_stage_recv_buf)) {
+            if(!ensure_fenced()) {return trimmed;}
+            trimmed = 1;
+            if(g_plan_bufs.d_stage_send_buf) {gizmo_gpu_free_device_unfenced(g_plan_bufs.d_stage_send_buf); g_plan_bufs.d_stage_send_buf = nullptr; g_plan_bufs.d_stage_send_cap = 0;}
+            if(g_plan_bufs.d_stage_recv_buf) {gizmo_gpu_free_device_unfenced(g_plan_bufs.d_stage_recv_buf); g_plan_bufs.d_stage_recv_buf = nullptr; g_plan_bufs.d_stage_recv_cap = 0;}
         }
     }
     return trimmed;
@@ -4238,32 +4287,49 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         const int *sflat = plan.send_flat[flat_idx].data();
         const int *rflat = plan.recv_flat[flat_idx].data();
 
-        /* Optional portable GPU-direct MPI path (send and recv are independently negotiable per rank
-         * because wire bytes are bit-identical between GPU-direct and host-staged peers). */
+        /* Optional portable GPU-direct MPI path, plus host-staged GPU pack/unpack when
+         * GPU-direct MPI is disabled (e.g. coherent-memory GB200 where host MPI avoids
+         * GPU-direct NIC registration overhead while GPU pack/unpack avoids CPU HBM C2C
+         * random scatter/gather of 4+ KB CellP structs). Send and recv are independently
+         * negotiable per rank because wire bytes are bit-identical across paths. */
         const bool gpu_mpi_on = (gizmo_mpi_gpu_direct_enabled() != 0);
-        bool use_dev_send = (!local_aborted && gpu_mpi_on && rec->pack_device != nullptr && tot_send > 0
+        const bool host_stage_gpu_pack = (!gpu_mpi_on
+                                          && gizmo_particle_storage_is_device_resident() != 0);
+        bool use_dev_send = (!local_aborted && rec->pack_device != nullptr && tot_send > 0
+                             && (gpu_mpi_on || (host_stage_gpu_pack && tot_send >= 256 && g_plan_bufs.send_buf != nullptr))
                              && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
-        bool use_dev_recv = (!local_aborted && gpu_mpi_on && rec->unpack_device != nullptr && tot_recv > 0
+        bool use_dev_recv = (!local_aborted && rec->unpack_device != nullptr && tot_recv > 0
+                             && (gpu_mpi_on || (host_stage_gpu_pack && tot_recv >= 256 && g_plan_bufs.recv_buf != nullptr))
                              && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
         if((use_dev_send || use_dev_recv)
            && !gx_plan_ensure_dev_flat(plan, flat_idx, sflat, tot_send, rflat, tot_recv)) {
             use_dev_send = false;
             use_dev_recv = false;
         }
-        if(use_dev_send
-           && !gx_stride_ensure_dev_buf(g_plan_bufs.d_send_buf, g_plan_bufs.d_send_cap,
-                                        (size_t)tot_send * rb, "gx_stride_dev_sbuf")) {
-            use_dev_send = false;
+        char *dev_send_buf = nullptr;
+        char *dev_recv_buf = nullptr;
+        if(use_dev_send) {
+            const int ok = gpu_mpi_on
+                ? gx_stride_ensure_dev_buf(g_plan_bufs.d_send_buf, g_plan_bufs.d_send_cap,
+                                           (size_t)tot_send * rb, "gx_stride_dev_sbuf")
+                : gx_stride_ensure_stage_dev_buf(g_plan_bufs.d_stage_send_buf, g_plan_bufs.d_stage_send_cap,
+                                                 (size_t)tot_send * rb, "gx_stride_stage_sbuf");
+            if(ok) {dev_send_buf = gpu_mpi_on ? g_plan_bufs.d_send_buf : g_plan_bufs.d_stage_send_buf;}
+            else   {use_dev_send = false;}
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {
             local_aborted = true;
             use_dev_send = false;
             use_dev_recv = false;
         }
-        if(use_dev_recv
-           && !gx_stride_ensure_dev_buf(g_plan_bufs.d_recv_buf, g_plan_bufs.d_recv_cap,
-                                        (size_t)tot_recv * rb, "gx_stride_dev_rbuf")) {
-            use_dev_recv = false;
+        if(use_dev_recv) {
+            const int ok = gpu_mpi_on
+                ? gx_stride_ensure_dev_buf(g_plan_bufs.d_recv_buf, g_plan_bufs.d_recv_cap,
+                                           (size_t)tot_recv * rb, "gx_stride_dev_rbuf")
+                : gx_stride_ensure_stage_dev_buf(g_plan_bufs.d_stage_recv_buf, g_plan_bufs.d_stage_recv_cap,
+                                                 (size_t)tot_recv * rb, "gx_stride_stage_rbuf");
+            if(ok) {dev_recv_buf = gpu_mpi_on ? g_plan_bufs.d_recv_buf : g_plan_bufs.d_stage_recv_buf;}
+            else   {use_dev_recv = false;}
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {
             local_aborted = true;
@@ -4282,14 +4348,16 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
          * buffers while keeping pack_device/unpack_device on GPU (zero host HBM faults). */
         static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
-        const bool stage_send_host = use_dev_send && discrete_gpu && (g_plan_bufs.send_pinned != 0)
-                                     && (sbuf != nullptr)
-                                     && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
-        const bool stage_recv_host = use_dev_recv && discrete_gpu && (g_plan_bufs.recv_pinned != 0)
-                                     && (rbuf != nullptr)
-                                     && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
+        const bool stage_send_host = use_dev_send && (sbuf != nullptr)
+                                     && (!gpu_mpi_on
+                                         || (discrete_gpu && (g_plan_bufs.send_pinned != 0)
+                                             && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
+        const bool stage_recv_host = use_dev_recv && (rbuf != nullptr)
+                                     && (!gpu_mpi_on
+                                         || (discrete_gpu && (g_plan_bufs.recv_pinned != 0)
+                                             && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
 
-        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? g_plan_bufs.d_recv_buf : rbuf;
+        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? dev_recv_buf : rbuf;
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {
                 const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -4305,14 +4373,14 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         const bool recv_busy = (use_dev_recv && !stage_recv_host) && (g_plan_bufs.last_device_recv == recv_mpi_buf);
         if(!recv_busy) {post_receives();}
         if(use_dev_send) {
-            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], g_plan_bufs.d_send_buf, tot_send, rb);
+            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb);
             if(pack_rc < 0) {
                 use_dev_send = false;
                 local_aborted = true;
             } else if(pack_rc == 0) {
                 use_dev_send = false;
             } else if(stage_send_host) {
-                if(!gizmo_gpu_copy_from_device_staged(sbuf, g_plan_bufs.d_send_buf, (size_t)tot_send * rb)) {
+                if(!gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb)) {
                     use_dev_send = false;
                     local_aborted = true;
                 }
@@ -4343,7 +4411,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 }
             }
             static char abort_dummy = 0;
-            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? g_plan_bufs.d_send_buf : sbuf;
+            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? dev_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
                 const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
                 if(ns > 0) {
@@ -4372,25 +4440,25 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             return 1;
         }
         if(use_dev_recv) {
-            /* A receive-only exchange (or host-staged receive into d_recv_buf) can follow
-             * an unpack from d_recv_buf without a producer fence. Retire any prior reader
-             * before writing d_recv_buf or replacing the pool's single reader marker. */
+            /* A receive-only exchange (or host-staged receive into dev_recv_buf) can follow
+             * an unpack from dev_recv_buf without a producer fence. Retire any prior reader
+             * before writing dev_recv_buf or replacing the pool's single reader marker. */
             if(g_plan_bufs.last_device_recv) {
                 int fenced = 0;
                 if(!gx_stride_fence_device_safe(fenced)) {return 1;}
             }
             if(stage_recv_host) {
-                if(!gizmo_gpu_copy_to_device_staged(g_plan_bufs.d_recv_buf, rbuf, (size_t)tot_recv * rb)) {
+                if(!gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf, (size_t)tot_recv * rb)) {
                     return 1;
                 }
             }
-            if(rec->unpack_device(plan.d_recv_flat[flat_idx], g_plan_bufs.d_recv_buf,
+            if(rec->unpack_device(plan.d_recv_flat[flat_idx], dev_recv_buf,
                                   tot_recv, rb, rflat, flat_idx)) {
-                g_plan_bufs.last_device_recv = g_plan_bufs.d_recv_buf;
+                g_plan_bufs.last_device_recv = dev_recv_buf;
                 return 1;
             }
             if(!stage_recv_host
-               && !gizmo_gpu_copy_from_device_staged(rbuf, g_plan_bufs.d_recv_buf, (size_t)tot_recv * rb)) {
+               && !gizmo_gpu_copy_from_device_staged(rbuf, dev_recv_buf, (size_t)tot_recv * rb)) {
                 return 1;
             }
         }

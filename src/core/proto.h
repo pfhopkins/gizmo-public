@@ -867,6 +867,7 @@ extern "C" int  gradients_dev_pool_trim_if_idle(void);
 extern "C" void gravity_last_ninter_invalidate(void);
 extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
+extern "C" int  star_direct_gravity_gpu_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
@@ -1516,6 +1517,10 @@ void update_stellarnumber_and_timedistribofstarformation(void);
 void star_direct_gravity_build_table(void);
 void star_direct_gravity_compute(void);
 void star_direct_gravity_free_table(void);
+#endif
+void star_direct_gravity_gpu_release(void);
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+void photoion_per_direction_gpu_release(void);
 #endif
 
 #ifdef SINGLE_STAR_FB_JETS

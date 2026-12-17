@@ -42,6 +42,7 @@
  * device-callable inside __host__ __device__ inlining contexts (avoids silent
  * #20011-D physics error on the device pass). */
 KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
+KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Forward declaration for return_dust_to_metals_ratio_vs_solar (defined below
  * in this header at line ~298). Needed because Get_Gas_Molecular_Mass_Fraction
@@ -297,19 +298,22 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, d
  * ======================================================================== */
 
 KOKKOS_INLINE_FUNCTION
-double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+double return_dust_to_metals_ratio_vs_solar_impl(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
     if(i<0 || pp[i].Type!=0) {return 1;}
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    (void)write_dust_temp;
     double kappa_interp_geo_cgs = cell[i].InterpolatedGeometricDustCrossSection / UNIT_SURFDEN_IN_CGS;
     double kappa_solar_geo_cgs = 3300.;
     double Z_scaled = pp[i].Metallicity[0]/All.SolarAbundances[0];
     return (kappa_interp_geo_cgs / kappa_solar_geo_cgs) / (Z_scaled);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)write_dust_temp;
     if(pp[i].Metallicity[0]>0) {return (cell[i].ISMDustChem_Dust_Metal[0]/pp[i].Metallicity[0])/0.5;} else {return 0;}
 #endif
 #if defined(RT_INFRARED)
+    (void)write_dust_temp;
     double T_evap = 1500.;
     double T_dust = T_dust_manual_override; if(T_dust == 0) {T_dust = cell[i].Dust_Temperature;}
     double Tdust_Tsub = T_dust / T_evap;
@@ -317,10 +321,28 @@ double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override
     return DMAX(fdust, 1.e-25);
 #endif
 #if defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    double Tdust = T_dust_manual_override; if(Tdust == 0) {Tdust = get_equilibrium_dust_temperature_estimate(i,0,0, pp, cell);}
+    double Tdust = T_dust_manual_override;
+    if(Tdust == 0) {
+        Tdust = write_dust_temp
+            ? get_equilibrium_dust_temperature_estimate(i, 0, 0, pp, cell)
+            : get_equilibrium_dust_temperature_estimate_readonly(i, 0, 0, pp, cell);
+    }
     if(Tdust >= 2000.) {return 1.e-4;} else {return exp(-pow(Tdust/1000.,3));}
 #endif
+    (void)write_dust_temp;
     return 1;
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar_readonly(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, false);
 }
 
 

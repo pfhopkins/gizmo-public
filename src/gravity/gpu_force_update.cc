@@ -659,7 +659,8 @@ extern "C" void gpu_force_update_tree(void)
             if(flags_dev[4] || !vmax_raised_dev) {
                 mode_b_host_tree_refresh_nodes_from_device();
             } else if(flags_dev[3] > 0) {
-                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev);
+                /* vmax_raised_dev is a subset of the kicked chains handled immediately below for GravHostTreeView. */
+                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev, false);
             }
         }
         /* GravHostTreeView carries dp[] and bitflags for every kicked node (not only vmax raises). */
@@ -1440,7 +1441,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
             if(gpu_device_node_list_publish(raised_list_dev, n_raised, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
                 for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
             }
-            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev);
+            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev, false);
         }
     }
     DomainNumChanged = domain_count_dev[0];
