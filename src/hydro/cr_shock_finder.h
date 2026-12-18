@@ -6,10 +6,19 @@
 void cr_shock_surface_reconstruction(void);
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+#include <vector>
 #include "../declarations/multifluid_helpers.h"
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
 #include "../eos/composition_registry.h"
 #endif
+
+/* GPU-accelerated conservative shock-candidate prefilter and post-success expiry clear
+ * (implemented in hydro/density_gpu.cc). Returns 1 on success (cand_rows_out populated
+ * in strict ascending active-row order), 0 to fall back to host scan/clear. */
+int cr_shock_prefilter_candidates_gpu(const int *active, int n_active,
+                                      double compression_floor,
+                                      std::vector<int> &cand_rows_out);
+int cr_shock_clear_expired_gpu(const int *active, int n_active);
 
 GIZMO_GPU_FUNCTION inline bool cr_shock_gas_state(const particle_data &p, const gas_cell_data &cell)
 {

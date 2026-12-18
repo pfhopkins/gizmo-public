@@ -96,16 +96,23 @@ void cosmic_ray_diffusion_compute_pair_impl(
     double A_dot_bhat_mag = 0;
     int k_j_to_i = 0, k_i_to_j = 1;
     double wave_flux_j_to_i = 0, wave_flux_i_to_j = 0;
-    if constexpr (!CachedMode) {
-        if(pair_valid) {
-            double A_dot_bhat = Face_Area_Vec[0] * bhat[0] + Face_Area_Vec[1] * bhat[1] + Face_Area_Vec[2] * bhat[2];
-            if(A_dot_bhat < 0) { k_j_to_i = 1; k_i_to_j = 0; }
-            A_dot_bhat_mag = fabs(A_dot_bhat);
-            wave_flux_j_to_i = +A_dot_bhat_mag * sqrt(kernel_alfven2_j) * inv_V_j_phys;
-            wave_flux_i_to_j = -A_dot_bhat_mag * sqrt(kernel_alfven2_i) * inv_V_i_phys;
-            if(wave_flux_j_to_i * dt_hydrostep > +0.5) { wave_flux_j_to_i = +0.5 * inv_dt; }
-            if(wave_flux_i_to_j * dt_hydrostep < -0.5) { wave_flux_i_to_j = -0.5 * inv_dt; }
+    if(pair_valid) {
+        double A_dot_bhat, sqrt_alfven_i, sqrt_alfven_j;
+        if constexpr (CachedMode) {
+            A_dot_bhat = pre->A_dot_bhat;
+            sqrt_alfven_i = pre->alfven_i;
+            sqrt_alfven_j = pre->alfven_j;
+        } else {
+            A_dot_bhat = Face_Area_Vec[0] * bhat[0] + Face_Area_Vec[1] * bhat[1] + Face_Area_Vec[2] * bhat[2];
+            sqrt_alfven_i = sqrt(kernel_alfven2_i);
+            sqrt_alfven_j = sqrt(kernel_alfven2_j);
         }
+        if(A_dot_bhat < 0) { k_j_to_i = 1; k_i_to_j = 0; }
+        A_dot_bhat_mag = fabs(A_dot_bhat);
+        wave_flux_j_to_i = +A_dot_bhat_mag * sqrt_alfven_j * inv_V_j_phys;
+        wave_flux_i_to_j = -A_dot_bhat_mag * sqrt_alfven_i * inv_V_i_phys;
+        if(wave_flux_j_to_i * dt_hydrostep > +0.5) { wave_flux_j_to_i = +0.5 * inv_dt; }
+        if(wave_flux_i_to_j * dt_hydrostep < -0.5) { wave_flux_i_to_j = -0.5 * inv_dt; }
     }
 #endif
 
@@ -261,7 +268,10 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 }
 
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-                if constexpr (!CachedMode) {
+                if constexpr (CachedMode) {
+                    out.DtCosmicRayAlfvenEnergy[k_CRegy][k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
+                    out.DtCosmicRayAlfvenEnergy[k_CRegy][k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
+                } else {
                     Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
                     Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
                 }

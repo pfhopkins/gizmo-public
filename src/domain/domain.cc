@@ -1059,7 +1059,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this decomposition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across decompositions */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
@@ -1519,7 +1519,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this repartition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across repartitions */
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");

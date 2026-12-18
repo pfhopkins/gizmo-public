@@ -49,6 +49,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "gradient_functions.h"
 #include "hydro_structs.h"
+#include "cr_shock_finder.h"
 #include "../declarations/gpu_numeric_macros.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
@@ -5166,6 +5167,8 @@ struct GxQbuildDevPool {
     size_t pos_cap = 0;
     struct gx_query_t *d_q = nullptr;
     size_t q_cap = 0;
+    struct GxTopFilterNode *d_top = nullptr;
+    size_t top_cap = 0;
     int in_use = 0;
     int closed = 0;
 };
@@ -5173,6 +5176,7 @@ static GxQbuildDevPool g_gx_qbuild_pool;
 
 static void gx_qbuild_pool_free_unfenced(void)
 {
+    if(g_gx_qbuild_pool.d_top) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_top); g_gx_qbuild_pool.d_top = nullptr; g_gx_qbuild_pool.top_cap = 0;}
     if(g_gx_qbuild_pool.d_q)   {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_q);   g_gx_qbuild_pool.d_q = nullptr;   g_gx_qbuild_pool.q_cap = 0;}
     if(g_gx_qbuild_pool.d_pos) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_pos); g_gx_qbuild_pool.d_pos = nullptr; g_gx_qbuild_pool.pos_cap = 0;}
     if(g_gx_qbuild_pool.d_act) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_act); g_gx_qbuild_pool.d_act = nullptr; g_gx_qbuild_pool.act_cap = 0;}
@@ -5182,7 +5186,7 @@ static void gx_qbuild_pool_free_unfenced(void)
 extern "C" int gx_qbuild_pool_trim_if_idle(void)
 {
     if(g_gx_qbuild_pool.in_use) {return 0;}
-    if(!g_gx_qbuild_pool.d_act && !g_gx_qbuild_pool.d_pos && !g_gx_qbuild_pool.d_q) {return 0;}
+    if(!g_gx_qbuild_pool.d_act && !g_gx_qbuild_pool.d_pos && !g_gx_qbuild_pool.d_q && !g_gx_qbuild_pool.d_top) {return 0;}
     try { Kokkos::DefaultExecutionSpace().fence("gx_qbuild_pool_trim"); }
     catch(...) { return 0; }
     gx_qbuild_pool_free_unfenced();
@@ -5198,7 +5202,9 @@ extern "C" void gx_qbuild_pool_release(void)
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
-                                                   int *q_bad_out)
+                                                   int *q_bad_out,
+                                                   const struct GxTopFilterNode *top_nodes,
+                                                   int n_top_nodes)
 {
     if(gizmo_particle_storage_is_device_resident() == 0
        || n_act <= 0 || !active_list || !queries_out || !n_queries_out || !q_bad_out
@@ -5241,10 +5247,40 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
     int *d_act = g_gx_qbuild_pool.d_act;
     int *d_pos = g_gx_qbuild_pool.d_pos;
     bool ok = gizmo_gpu_copy_to_device_staged(d_act, active_list, act_b) != 0;
+    const struct GxTopFilterNode *d_top_ptr = nullptr;
+    int n_top_k = 0;
+    if(ok && top_nodes != nullptr && n_top_nodes > 0) {
+        const size_t want_top = (size_t)n_top_nodes;
+        if(want_top > g_gx_qbuild_pool.top_cap) {
+            if(gizmo_device_has_room(want_top * sizeof(struct GxTopFilterNode), 0.5)) {
+                size_t grow = (g_gx_qbuild_pool.top_cap > 0 && want_top < g_gx_qbuild_pool.top_cap * 2)
+                              ? (g_gx_qbuild_pool.top_cap * 2) : want_top;
+                struct GxTopFilterNode *nt = (struct GxTopFilterNode *)
+                    gizmo_gpu_alloc_device(grow * sizeof(struct GxTopFilterNode), "gx_qbuild_top");
+                if(!nt && grow > want_top) {
+                    grow = want_top;
+                    nt = (struct GxTopFilterNode *)
+                        gizmo_gpu_alloc_device(grow * sizeof(struct GxTopFilterNode), "gx_qbuild_top");
+                }
+                if(nt) {
+                    if(g_gx_qbuild_pool.d_top) {gizmo_gpu_free_device_unfenced(g_gx_qbuild_pool.d_top);}
+                    g_gx_qbuild_pool.d_top = nt;
+                    g_gx_qbuild_pool.top_cap = grow;
+                }
+            }
+        }
+        if(g_gx_qbuild_pool.d_top && g_gx_qbuild_pool.top_cap >= want_top
+           && gizmo_gpu_copy_to_device_staged(g_gx_qbuild_pool.d_top, top_nodes, want_top * sizeof(struct GxTopFilterNode)) != 0) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            d_top_ptr = g_gx_qbuild_pool.d_top;
+            n_top_k = n_top_nodes;
+        }
+    }
     int n_q = 0;
     const struct particle_data *P_d = P;
     const int num_part_k = NumPart;
     const unsigned int req_mask = request_mask;
+    const double sf_scan = safety_factor;
     if(ok) {
         try {
             Kokkos::parallel_scan("gx_query_scan_active", Kokkos::RangePolicy<>(0, n_act),
@@ -5253,7 +5289,35 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
                     int pass = 0;
                     if(i >= 0 && i < num_part_k && P_d[i].Mass > 0) {
                         const int pt = (int)P_d[i].Type;
-                        if(pt >= 0 && pt < 6 && ((req_mask & (1u << (unsigned)pt)) != 0u)) {pass = 1;}
+                        if(pt >= 0 && pt < 6 && ((req_mask & (1u << (unsigned)pt)) != 0u)) {
+                            if(d_top_ptr == nullptr || n_top_k <= 0) {
+                                pass = 1;
+                            } else {
+                                const double px = (double)P_d[i].Pos[0];
+                                const double py = (double)P_d[i].Pos[1];
+                                const double pz = (double)P_d[i].Pos[2];
+                                const double hq = (double)P_d[i].KernelRadius * sf_scan;
+                                if(gx_query_nonfinite_dev(px) || gx_query_nonfinite_dev(py)
+                                   || gx_query_nonfinite_dev(pz) || gx_query_nonfinite_dev(hq)) {
+                                    pass = 1;
+                                } else {
+                                    int no = 0;
+                                    while(no >= 0) {
+                                        const struct GxTopFilterNode &nd = d_top_ptr[no];
+                                        const double ro = (nd.sym_h > hq) ? nd.sym_h : hq;
+                                        const double hb = 0.5 * nd.len + ro + 1.0e-12 * (nd.len + ro);
+                                        Vec3<double> dv = {{px - nd.center[0], py - nd.center[1], pz - nd.center[2]}};
+                                        nearest_xyz(dv);
+                                        if(fabs(dv[0]) <= hb && fabs(dv[1]) <= hb && fabs(dv[2]) <= hb) {
+                                            if(nd.is_remote) {pass = 1; break;}
+                                            no = nd.nextnode;
+                                        } else {
+                                            no = nd.sibling;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     if(final_pass) {d_pos[k] = pass ? update : -1;}
                     update += pass;
@@ -6530,6 +6594,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     local.CosmicRayScalar[k] = Get_Gas_CosmicRayPressure(ii, k, kc) * All.cf_a3inv;
                     local.CosmicRayDiffusionCoeff[k] = kc[ii].CosmicRayDiffusionCoeff[k];
                     local.CosmicRayFluxPhys[k] = kc[ii].CosmicRayFluxPred[k] * inv_V_i_phys;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                    for(int ka = 0; ka < 2; ka++) {
+                        local.CosmicRayAlfvenEnergy[k][ka] = kc[ii].CosmicRayAlfvenEnergyPred[k][ka];
+                    }
+#endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
                     local.CR_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
                     local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(ii, k, kc);
@@ -6586,6 +6655,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #else
                             kc_write[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
 #endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                            for(int ka = 0; ka < 2; ka++) {
+                                kc_write[ii].DtCosmicRayAlfvenEnergy[k][ka] = tout.DtCosmicRayAlfvenEnergy[k][ka];
+                            }
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
                             kc_write[ii].DtCosmicRay_Number_in_Bin[k] = tout.DtCosmicRay_Number_in_Bin[k];
 #endif
@@ -6606,6 +6680,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef COSMIC_RAY_FLUID
                     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
                         dst.DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                        for(int ka = 0; ka < 2; ka++) {
+                            dst.DtCosmicRayAlfvenEnergy[k][ka] = tout.DtCosmicRayAlfvenEnergy[k][ka];
+                        }
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
                         dst.DtCosmicRay_Number_in_Bin[k] = tout.DtCosmicRay_Number_in_Bin[k];
 #endif
@@ -7293,4 +7372,158 @@ void transport_gradients_evaluate_gpu(
     if(!exec_on_host) {gpu_particles_arena_invalidate();}
 }
 #endif /* TRANSPORT_GRADIENTS_DIRECT_FASTPATH */
+
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+int cr_shock_prefilter_candidates_gpu(const int *active, int n_active,
+                                      double compression_floor,
+                                      std::vector<int> &cand_rows_out)
+{
+    cand_rows_out.clear();
+    if(gizmo_particle_storage_is_device_resident() == 0
+       || gizmo_gpu_default_space_is_host()
+       || n_active <= 0 || !active
+       || g_gx_qbuild_pool.closed || g_gx_qbuild_pool.in_use
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {
+        return 0;
+    }
+    struct InUseGuard {
+        int &f;
+        explicit InUseGuard(int &x) : f(x) {f = 1;}
+        ~InUseGuard() {f = 0;}
+    } guard(g_gx_qbuild_pool.in_use);
+
+    const size_t need = (size_t) n_active;
+    if(g_gx_qbuild_pool.act_cap < need) {
+        if(!gizmo_device_has_room(need * sizeof(int), 0.75)) {return 0;}
+        int *nb = (int *) gizmo_gpu_alloc_device(need * sizeof(int), "cr_shock_act");
+        if(!nb) {return 0;}
+        if(g_gx_qbuild_pool.d_act) {gizmo_gpu_free_device(g_gx_qbuild_pool.d_act);}
+        g_gx_qbuild_pool.d_act = nb;
+        g_gx_qbuild_pool.act_cap = need;
+    }
+    if(g_gx_qbuild_pool.pos_cap < need) {
+        if(!gizmo_device_has_room(need * sizeof(int), 0.75)) {return 0;}
+        int *nb = (int *) gizmo_gpu_alloc_device(need * sizeof(int), "cr_shock_pos");
+        if(!nb) {return 0;}
+        if(g_gx_qbuild_pool.d_pos) {gizmo_gpu_free_device(g_gx_qbuild_pool.d_pos);}
+        g_gx_qbuild_pool.d_pos = nb;
+        g_gx_qbuild_pool.pos_cap = need;
+    }
+
+    const Kokkos::DefaultExecutionSpace ex;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        using UmDevInt  = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using UmHostInt  = Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+        int *d_act = g_gx_qbuild_pool.d_act;
+        int *d_pos = g_gx_qbuild_pool.d_pos;
+        Kokkos::deep_copy(ex, UmDevInt(d_act, need), UmHostCInt(active, need));
+
+        const struct particle_data *kp = P;
+        const struct gas_cell_data *kc = CellP;
+        const double cf_a2inv = All.cf_a2inv;
+        const double cf_atime = All.cf_atime;
+        const double cf_hubble_a = All.cf_hubble_a;
+        const int comoving = All.ComovingIntegrationOn;
+        int n_cand = 0;
+        Kokkos::parallel_scan("cr_shock_prefilter", Kokkos::RangePolicy<>(ex, 0, n_active),
+            KOKKOS_LAMBDA(const int row, int &update, const bool final_pass) {
+                const int i = d_act[row];
+                int pass = 0;
+                const struct particle_data &particle = kp[i];
+                const struct gas_cell_data &cell = kc[i];
+                if(cr_shock_gas_state(particle, cell)) {
+                    const Vec3<double> grad_p = cell.Gradients.Pressure;
+                    const double grad_p2 = grad_p.norm_sq();
+                    const Vec3<double> grad_rho = cell.Gradients.Density;
+                    double div_v = cell.Gradients.Velocity.trace() * cf_a2inv;
+                    if(comoving) {div_v += NUMDIMS * cf_hubble_a;}
+                    const double cs = cell.effective_soundspeed();
+                    const double h_phys = particle.KernelRadius * cf_atime;
+                    if((grad_p2 > 0.) && isfinite(grad_p2) && (cs > 0.) && (h_phys > 0.) && (div_v < 0.)) {
+                        const double aligned_gradient = dot(grad_p, grad_rho);
+                        if((aligned_gradient > 0.) && isfinite(aligned_gradient)) {
+                            const double comp_est = (-div_v) * h_phys / cs;
+                            if((comp_est >= compression_floor) && isfinite(comp_est)) {
+                                pass = 1;
+                            }
+                        }
+                    }
+                }
+                if(final_pass && pass) {d_pos[update] = row;}
+                update += pass;
+            }, n_cand);
+        if(gizmo_gpu_check_last_error("cr_shock_prefilter", n_active, 0) != 0) {return 0;}
+        if(n_cand > 0) {
+            cand_rows_out.resize((size_t) n_cand);
+            Kokkos::deep_copy(ex, UmHostInt(cand_rows_out.data(), (size_t) n_cand),
+                              UmDevInt(d_pos, (size_t) n_cand));
+            ex.fence("cr_shock_prefilter_d2h");
+        }
+        return 1;
+    } catch(...) {
+        try { ex.fence("cr_shock_prefilter_err"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "cr_shock_prefilter_candidates_gpu: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        cand_rows_out.clear();
+        return 0;
+    }
+}
+
+int cr_shock_clear_expired_gpu(const int *active, int n_active)
+{
+    if(gizmo_particle_storage_is_device_resident() == 0
+       || gizmo_gpu_default_space_is_host()
+       || n_active <= 0 || !active
+       || g_gx_qbuild_pool.closed || g_gx_qbuild_pool.in_use
+       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {
+        return 0;
+    }
+    struct InUseGuard {
+        int &f;
+        explicit InUseGuard(int &x) : f(x) {f = 1;}
+        ~InUseGuard() {f = 0;}
+    } guard(g_gx_qbuild_pool.in_use);
+
+    const size_t need = (size_t) n_active;
+    if(g_gx_qbuild_pool.act_cap < need) {
+        if(!gizmo_device_has_room(need * sizeof(int), 0.75)) {return 0;}
+        int *nb = (int *) gizmo_gpu_alloc_device(need * sizeof(int), "cr_shock_act");
+        if(!nb) {return 0;}
+        if(g_gx_qbuild_pool.d_act) {gizmo_gpu_free_device(g_gx_qbuild_pool.d_act);}
+        g_gx_qbuild_pool.d_act = nb;
+        g_gx_qbuild_pool.act_cap = need;
+    }
+    const Kokkos::DefaultExecutionSpace ex;
+    try {
+        using UmDevInt   = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        int *d_act = g_gx_qbuild_pool.d_act;
+        Kokkos::deep_copy(ex, UmDevInt(d_act, need), UmHostCInt(active, need));
+        struct gas_cell_data *kc = CellP;
+        const integertime ti_now = All.Ti_Current;
+        Kokkos::parallel_for("cr_shock_clear_expired", Kokkos::RangePolicy<>(ex, 0, n_active),
+            KOKKOS_LAMBDA(const int row) {
+                auto &crossing = kc[d_act[row]].CRShock;
+                if(crossing.expiry > 0 && ti_now >= crossing.expiry) {crossing.clear_balance();}
+            });
+        ex.fence("cr_shock_clear_expired");
+        if(gizmo_gpu_check_last_error("cr_shock_clear_expired", n_active, 0) != 0) {return 0;}
+        return 1;
+    } catch(...) {
+        try { ex.fence("cr_shock_clear_expired_err"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "cr_shock_clear_expired_gpu: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+}
+#endif
 

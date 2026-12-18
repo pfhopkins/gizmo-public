@@ -154,7 +154,8 @@ int check_tile_particles_gpu(const double *rows, const double pos_i[3], double h
                               * to skip non-supply types at leaf-accept time. P_gpu must be non-null
                               * if supply_mask is narrower than ALL. */
                              const struct particle_data *P_gpu = nullptr,
-                             unsigned int supply_mask = ((1u << 6) - 1u))
+                             unsigned int supply_mask = ((1u << 6) - 1u),
+                             size_t out_stride = 1)
 {
     for(int s = 0; s < tile->count; s++)
     {
@@ -166,7 +167,7 @@ int check_tile_particles_gpu(const double *rows, const double pos_i[3], double h
             /* Bounded write: count past max_store still increments (so caller can
              * detect overflow), but the write is suppressed. Used by the fused
              * single-pass build with a per-particle scratchpad of stride max_store. */
-            if(store_neighbors && count < max_store) store_neighbors[count] = j;
+            if(store_neighbors && count < max_store) store_neighbors[(size_t)count * out_stride] = j;
             count++;
             if(cnt_candidates_accepted) (*cnt_candidates_accepted)++;
         }
@@ -276,6 +277,7 @@ struct TileCandidateStore {
     const struct particle_data *P_gpu;
     unsigned int supply_mask;
     int count;
+    size_t out_stride;
 
     KOKKOS_INLINE_FUNCTION
     void operator()(int tile_idx)
@@ -283,7 +285,7 @@ struct TileCandidateStore {
         count = check_tile_particles_gpu(rows, pos_i, h_i, h2_i, j_radius_scale, &tiles[tile_idx], pool, search_mode,
                                          frame, store_neighbors, count, max_store,
                                          cnt_candidates_tested, cnt_candidates_accepted,
-                                         P_gpu, supply_mask);
+                                         P_gpu, supply_mask, out_stride);
     }
 };
 
@@ -316,13 +318,14 @@ int search_neighbors_sfc_gpu(const double *rows, const double pos_i[3], double h
                               * scalar-hmax opener behavior — used by existing call sites that walk
                               * a tree whose pool is already supply-mask filtered. */
                              const struct particle_data *P_gpu = nullptr,
-                             unsigned int supply_mask = ((1u << 6) - 1u))
+                             unsigned int supply_mask = ((1u << 6) - 1u),
+                             size_t out_stride = 1)
 {
     (void)ntiles;
     TileCandidateStore store{rows, pos_i, h_i, h_i * h_i, j_radius_scale,
                              tiles, pool, search_mode, frame, store_neighbors, max_store,
                              cnt_candidates_tested, cnt_candidates_accepted,
-                             P_gpu, supply_mask, 0};
+                             P_gpu, supply_mask, 0, out_stride};
     bvh_walk_tiles(pos_i, h_i, j_radius_scale, search_mode, bvh, bvh_root,
                    P_gpu, supply_mask, cnt_nodes_visited, cnt_tiles_visited, store, frame);
     return store.count;

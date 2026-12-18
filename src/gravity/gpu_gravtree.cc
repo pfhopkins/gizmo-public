@@ -4416,6 +4416,88 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * Any straggler whose cooperative packet gives up (or if scratch/team launch declines) is
      * replayed once by an unlimited flat pass, preserving exact completion and host-fallback semantics. */
     if(!walked_as_packets || packet_failures > 0) {
+        if(walked_as_packets && packet_failures > 0 && !gizmo_gpu_default_space_is_host()) {
+            /* Replay members of failed packets (typically GRAV_PACKET_FAIL_NO_CONTINUATION on
+             * deep dense-core subtrees) with dedicated 64-walker single-target cooperative teams
+             * (Q=1, F=512 fallback to F=256) before falling back to single-thread-per-target flat.
+             * Preserves exact initial g_packet_fail[] census and ascending deterministic order. */
+            int n_fail = 0;
+            for(int a = 0; a < num_active; a++) {
+                if(d_failed[a] == 1) {n_fail++;}
+            }
+            if(n_fail > 0) {
+                const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_fail, 1);
+                const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
+                const size_t slab_bytes = pos_off + (size_t) n_fail * sizeof(int);
+                char *replay_slab = (char *) gizmo_gpu_alloc_shared(slab_bytes, "grav_pkt_replay_slab");
+                if(replay_slab) {
+                    Vec3<double> *s_acc    = (Vec3<double> *) (replay_slab + sp.acc);
+                    double       *s_pot    = (double *)       (replay_slab + sp.pot);
+                    int          *s_idx    = (int *)          (replay_slab + sp.idx);
+                    int          *s_failed = (int *)          (replay_slab + sp.failed);
+                    int          *s_ninter = (int *)          (replay_slab + sp.ninter);
+                    int          *s_fbr    = (int *)          (replay_slab + sp.fail_by_reason);
+                    int          *s_pos    = (int *)          (replay_slab + pos_off);
+                    int k = 0;
+                    for(int a = 0; a < num_active && k < n_fail; a++) {
+                        if(d_failed[a] == 1) {
+                            s_pos[k] = a;
+                            s_idx[k] = d_idx[a];
+                            s_failed[k] = 0;
+                            k++;
+                        }
+                    }
+                    const int n_compact = k;
+                    memset(s_fbr, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
+                    int coop_rc = 1;
+                    if(n_compact > 0) {
+                        static const struct gpu_grav_sched_row_t single_wide_row = {GRAV_SCHED_COOPERATIVE, 64, 64, 8, 128, 32};
+                        GpuGravPacketWalk<GravPacketSingleTeamPolicy> f;
+                        f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;
+                        f.d_acc = s_acc; f.d_ninter = s_ninter; f.d_pot = s_pot;
+                        f.d_failed = s_failed; f.d_fail_by_reason = s_fbr;
+                        coop_rc = gpu_grav_packet_launch_row(f, single_wide_row, 0, 0,
+                                                             "gravtree_pkt_replay_coop_single_wide", nullptr);
+                        if(coop_rc != 0) {
+                            coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                                 "gravtree_pkt_replay_coop_single", nullptr);
+                        }
+                    }
+                    int n_still_failed = 0;
+                    if(coop_rc == 0) {
+                        Kokkos::parallel_reduce("grav_pkt_replay_scatter", Kokkos::RangePolicy<>(0, n_compact),
+                            KOKKOS_LAMBDA(const int idx_s, int &nrem) {
+                                const int a = s_pos[idx_s];
+                                if(s_failed[idx_s] == 0) {
+                                    d_acc[a] = s_acc[idx_s];
+                                    d_ninter[a] = s_ninter[idx_s];
+                                    d_pot[a] = s_pot[idx_s];
+                                    d_failed[a] = 0;
+                                } else {
+                                    d_failed[a] = 3;   /* Q=1 give-up (e.g. pseudo): replay once via unlimited flat */
+                                    nrem++;
+                                }
+                            }, n_still_failed);
+                        gizmo_gpu_check_last_error("grav_pkt_replay_scatter", n_compact);
+                    } else if(n_compact > 0) {
+                        Kokkos::parallel_for("grav_pkt_replay_mark_flat", Kokkos::RangePolicy<>(0, n_compact),
+                            KOKKOS_LAMBDA(const int idx_s) {
+                                d_failed[s_pos[idx_s]] = 3;
+                            });
+                        Kokkos::fence("grav_pkt_replay_mark_flat");
+                        n_still_failed = n_compact;
+                    }
+                    if(n_still_failed > 0) {
+                        gpu_gravtree_run_flat_pass(ctx, d_idx, s_pos, n_compact, /*filter_status=*/3, /*max_steps=*/0,
+                                                   d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
+                    }
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(replay_slab);
+                } else {
+                    gpu_gravtree_run_flat_pass(ctx, d_idx, NULL, num_active, /*filter_status=*/1, /*max_steps=*/0,
+                                               d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
+                }
+            }
+        } else {
         const int filter_status = walked_as_packets ? 1 : 0;
         const int cap_steps = (!walked_as_packets && !gizmo_gpu_default_space_is_host())
                                   ? GRAV_FLAT_STRAGGLER_STEP_CAP : 0;
@@ -4519,6 +4601,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                 }
             }
         }
+        }
     }
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     g_grav_leaf_pack_in_use = 0;
@@ -4530,9 +4613,16 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * reduces it across ranks and decides collectively whether to rebuild and redo, or stop. */
     gpu_grav_flush_shortfall_nodes();
 
-    /* Scatter successes back to host; copy RT CellP fields from device mirror */
+    /* Scatter successes back to host; copy RT/aux fields from device mirror only when
+     * P_dev/CellP_dev do not alias host P[]/CellP[]. Uses integer reduction for deterministic
+     * Costtotal accumulation across OpenMP threads. */
     int nsucceeded = 0;
-    double costtotal_added = 0;
+    long long costtotal_added_ll = 0;
+    const bool p_distinct    = (P_dev != P);
+    const bool cell_distinct = (CellP_dev != CellP);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(+:nsucceeded, costtotal_added_ll) if(!dev_res && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_active))
+#endif
     for(int a = 0; a < num_active; a++) {
         int i = d_idx[a];
         if(!d_failed[a]) {
@@ -4541,119 +4631,114 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             P[i].Potential = d_pot[a];
 #endif
 
-            /* RT scatter-back: copy outputs written into the SharedSpace
-             * device mirrors back to host P[]/CellP[].  On UVM systems this
-             * is effectively a same-pointer copy (no-op performance-wise),
-             * but kept explicit for correctness on non-UVM targets. */
+            /* RT/aux scatter-back: copy outputs written into non-aliasing device mirrors
+             * back to host P[]/CellP[]. Checked independently for P_dev and CellP_dev. */
+            if(p_distinct) {
 #ifdef RT_USE_TREECOL_FOR_NH
-            {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P[i].ColumnDensityBins[k] = P_dev[i].ColumnDensityBins[k];}}
-#endif
-#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-            if(P[i].Type == 0) {for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {CellP[i].TreeColDustColumn[kp] = CellP_dev[i].TreeColDustColumn[kp];}}
+                {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P[i].ColumnDensityBins[k] = P_dev[i].ColumnDensityBins[k];}}
 #endif
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
-            P[i].MencInRcrit = P_dev[i].MencInRcrit;
+                P[i].MencInRcrit = P_dev[i].MencInRcrit;
 #endif
-#ifdef RT_USE_GRAVTREE
-#ifdef RT_OTVET
-            if(P[i].Type == 0) {
-                int k; for(k=0; k<N_RT_FREQ_BINS; k++) {CellP[i].ET[k] = CellP_dev[i].ET[k];}
-            }
-#endif
-#ifdef GALSF_FB_FIRE_RT_LONGRANGE
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                CellP[i].Rad_Flux_UV  = CellP_dev[i].Rad_Flux_UV;
-                CellP[i].Rad_Flux_EUV = CellP_dev[i].Rad_Flux_EUV;
-            }
-#endif
-#ifdef CHIMES_STELLAR_FLUXES
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {
-                    CellP[i].Chimes_G0[kc]          = CellP_dev[i].Chimes_G0[kc];
-                    CellP[i].Chimes_fluxPhotIon[kc]  = CellP_dev[i].Chimes_fluxPhotIon[kc];
-                }
-            }
-#endif
-#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP[i].Rad_E_gamma[kf] = CellP_dev[i].Rad_E_gamma[kf];}
-            }
-#endif
-#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP[i].Rad_Flux[kf] = CellP_dev[i].Rad_Flux[kf];}
-            }
-#endif
-#ifdef SINK_COMPTON_HEATING
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                CellP[i].Rad_Flux_AGN = CellP_dev[i].Rad_Flux_AGN;
-            }
-#endif
-#endif /* RT_USE_GRAVTREE */
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-            if(P[i].Type == 0 && P[i].Mass > 0) {
-                CellP[i].SubGrid_CosmicRayEnergyDensity = CellP_dev[i].SubGrid_CosmicRayEnergyDensity;
-            }
-#endif
-
-            /* Tidal tensor + GravJerk scatter-back (ATFU/jerk path). */
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-            P[i].tidal_tensorps = P_dev[i].tidal_tensorps;
+                P[i].tidal_tensorps = P_dev[i].tidal_tensorps;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-            P[i].GravJerk = P_dev[i].GravJerk;
+                P[i].GravJerk = P_dev[i].GravJerk;
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
-            /* Direct assignment: GPU walk visited the entire tree for this target
-             * (no MPI export/import partition).  The post-loop += P[i].Mass at
-             * gravtree.cc:605 then adds the target's own mass for the diagnostic. */
-            P[i].TreeMass = P_dev[i].TreeMass;
+                P[i].TreeMass = P_dev[i].TreeMass;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            P[i].tidal_zeta = P_dev[i].tidal_zeta;
+                P[i].tidal_zeta = P_dev[i].tidal_zeta;
 #endif
 #ifdef SPECIAL_POINT_MOTION
-            P[i].vel_of_nearest_special = P_dev[i].vel_of_nearest_special;
-            P[i].acc_of_nearest_special = P_dev[i].acc_of_nearest_special;
+                P[i].vel_of_nearest_special = P_dev[i].vel_of_nearest_special;
+                P[i].acc_of_nearest_special = P_dev[i].acc_of_nearest_special;
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
-            P[i].weight_sum_for_special_point_smoothing = P_dev[i].weight_sum_for_special_point_smoothing;
+                P[i].weight_sum_for_special_point_smoothing = P_dev[i].weight_sum_for_special_point_smoothing;
 #endif
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-            if(P[i].Type == 4) {
-                P[i].vel_of_nearest_special = P_dev[i].vel_of_nearest_special;
-                P[i].acc_of_nearest_special = P_dev[i].acc_of_nearest_special;
-                P[i].StellarDilationCandidate = P_dev[i].StellarDilationCandidate;
-                P[i].StellarDilationRadius = P_dev[i].StellarDilationRadius;
-                P[i].StellarDilationCharAccel = P_dev[i].StellarDilationCharAccel;
-                P[i].StellarDilationBoundWeight = P_dev[i].StellarDilationBoundWeight;
-            }
+                if(P[i].Type == 4) {
+                    P[i].vel_of_nearest_special = P_dev[i].vel_of_nearest_special;
+                    P[i].acc_of_nearest_special = P_dev[i].acc_of_nearest_special;
+                    P[i].StellarDilationCandidate = P_dev[i].StellarDilationCandidate;
+                    P[i].StellarDilationRadius = P_dev[i].StellarDilationRadius;
+                    P[i].StellarDilationCharAccel = P_dev[i].StellarDilationCharAccel;
+                    P[i].StellarDilationBoundWeight = P_dev[i].StellarDilationBoundWeight;
+                }
 #endif
-
-            /* Sink-distance / single-star timestepping scatter-back */
 #ifdef SINK_CALC_DISTANCES
-            P[i].Min_Distance_to_Sink = P_dev[i].Min_Distance_to_Sink;
-            P[i].Min_xyz_to_Sink      = P_dev[i].Min_xyz_to_Sink;
+                P[i].Min_Distance_to_Sink = P_dev[i].Min_Distance_to_Sink;
+                P[i].Min_xyz_to_Sink      = P_dev[i].Min_xyz_to_Sink;
 #ifdef SINGLE_STAR_FIND_BINARIES
-            P[i].is_in_a_binary       = P_dev[i].is_in_a_binary;
-            P[i].Min_Sink_OrbitalTime = P_dev[i].Min_Sink_OrbitalTime;
-            if(P[i].is_in_a_binary) {
-                P[i].comp_Mass = P_dev[i].comp_Mass;
-                P[i].comp_dx   = P_dev[i].comp_dx;
-                P[i].comp_dv   = P_dev[i].comp_dv;
-            }
+                P[i].is_in_a_binary       = P_dev[i].is_in_a_binary;
+                P[i].Min_Sink_OrbitalTime = P_dev[i].Min_Sink_OrbitalTime;
+                if(P[i].is_in_a_binary) {
+                    P[i].comp_Mass = P_dev[i].comp_Mass;
+                    P[i].comp_dx   = P_dev[i].comp_dx;
+                    P[i].comp_dv   = P_dev[i].comp_dv;
+                }
 #endif
 #ifdef SINGLE_STAR_TIMESTEPPING
-            P[i].Min_Sink_Approach_Time = P_dev[i].Min_Sink_Approach_Time;
-            P[i].Min_Sink_Freefall_time = P_dev[i].Min_Sink_Freefall_time;
+                P[i].Min_Sink_Approach_Time = P_dev[i].Min_Sink_Approach_Time;
+                P[i].Min_Sink_Freefall_time = P_dev[i].Min_Sink_Freefall_time;
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-            P[i].Min_Sink_FeedbackTime  = P_dev[i].Min_Sink_FeedbackTime;
+                P[i].Min_Sink_FeedbackTime  = P_dev[i].Min_Sink_FeedbackTime;
 #endif
 #endif
 #endif /* SINK_CALC_DISTANCES */
+            }
+            if(cell_distinct) {
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                if(P[i].Type == 0) {for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {CellP[i].TreeColDustColumn[kp] = CellP_dev[i].TreeColDustColumn[kp];}}
+#endif
+#ifdef RT_USE_GRAVTREE
+#ifdef RT_OTVET
+                if(P[i].Type == 0) {
+                    int k; for(k=0; k<N_RT_FREQ_BINS; k++) {CellP[i].ET[k] = CellP_dev[i].ET[k];}
+                }
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    CellP[i].Rad_Flux_UV  = CellP_dev[i].Rad_Flux_UV;
+                    CellP[i].Rad_Flux_EUV = CellP_dev[i].Rad_Flux_EUV;
+                }
+#endif
+#ifdef CHIMES_STELLAR_FLUXES
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {
+                        CellP[i].Chimes_G0[kc]          = CellP_dev[i].Chimes_G0[kc];
+                        CellP[i].Chimes_fluxPhotIon[kc]  = CellP_dev[i].Chimes_fluxPhotIon[kc];
+                    }
+                }
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP[i].Rad_E_gamma[kf] = CellP_dev[i].Rad_E_gamma[kf];}
+                }
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP[i].Rad_Flux[kf] = CellP_dev[i].Rad_Flux[kf];}
+                }
+#endif
+#ifdef SINK_COMPTON_HEATING
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    CellP[i].Rad_Flux_AGN = CellP_dev[i].Rad_Flux_AGN;
+                }
+#endif
+#endif /* RT_USE_GRAVTREE */
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+                if(P[i].Type == 0 && P[i].Mass > 0) {
+                    CellP[i].SubGrid_CosmicRayEnergyDensity = CellP_dev[i].SubGrid_CosmicRayEnergyDensity;
+                }
+#endif
+            }
 
             ProcessedFlag[i] = 1;
-            costtotal_added += d_ninter[a];
+            costtotal_added_ll += (long long) d_ninter[a];
             gravity_record_walk_work(i, d_ninter[a]);
             gravity_last_ninter_record(i, d_ninter[a]);
 
@@ -4664,7 +4749,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             nsucceeded++;
         }
     }
-    Costtotal += costtotal_added;
+    Costtotal += (double) costtotal_added_ll;
 
     /* mark_clean (not invalidate): the per-active-i
      * P_dev[i]=P[i] mirror in the scatter loop above keeps arena coherent

@@ -425,7 +425,7 @@ void hydro_accumulate_neighbor(
             substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
             substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
             substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
-#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+#if !defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
             substep_geom->vsig             = kernel.vsig;
             substep_geom->r                = kernel.r;
 #endif
@@ -478,6 +478,18 @@ void hydro_accumulate_neighbor(
 #else
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
+    }
+#endif
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom && Face_Area_Norm > 0) {
+        substep_geom->A_dot_bhat = Face_Area_Vec[0] * bhat[0] + Face_Area_Vec[1] * bhat[1] + Face_Area_Vec[2] * bhat[2];
+#ifdef MAGNETIC
+        substep_geom->alfven_i = sqrt(kernel.alfven2_i);
+        substep_geom->alfven_j = sqrt(kernel.alfven2_j);
+#else
+        substep_geom->alfven_i = 0.0;
+        substep_geom->alfven_j = 0.0;
+#endif
     }
 #endif
 
@@ -736,6 +748,9 @@ struct transport_substep_local {
     double CosmicRayScalar[N_CR_PARTICLE_BINS];
     MyDouble CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
     Vec3<double> CosmicRayFluxPhys[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    MyDouble CosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];
+#endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
     double CR_inv_gamma_m1[N_CR_PARTICLE_BINS];
     MyDouble CR_number_to_energy_ratio[N_CR_PARTICLE_BINS];
@@ -798,6 +813,11 @@ void hydro_accumulate_neighbor_substep_cached(
                             : ((CellP[j].Mass > 0 && CellP[j].Density > 0)
                                ? (All.cf_a3inv * (double)CellP[j].Density / (double)CellP[j].Mass)
                                : 0.0);
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    pre.A_dot_bhat = geom.A_dot_bhat;
+    pre.alfven_i = geom.alfven_i;
+    pre.alfven_j = geom.alfven_j;
+#endif
 #endif
 
 #ifdef COSMIC_RAY_FLUID
@@ -809,9 +829,14 @@ void hydro_accumulate_neighbor_substep_cached(
 #else
         const double *cr_inv_gamma_m1 = nullptr;
 #endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        const double geom_r = 0.0, geom_vsig = 0.0;
+#else
+        const double geom_r = geom.r, geom_vsig = geom.vsig;
+#endif
         cosmic_ray_diffusion_compute_pair_impl<true>(
             local, j, P, CellP, zero_vel,
-            geom.r, geom.vsig, 0.0, 0.0, 0.0,
+            geom_r, geom_vsig, 0.0, 0.0, 0.0,
             Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
             Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, 0.0, 0.0, 0.0,

@@ -868,6 +868,7 @@ extern "C" void gravity_last_ninter_invalidate(void);
 extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
 extern "C" int  star_direct_gravity_gpu_trim_if_idle(void);
+extern "C" int  gpu_domain_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
@@ -1177,7 +1178,8 @@ int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char 
 int  gpu_domain_zero_swallow_id(int n);
 #endif
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
-void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
+void gpu_domain_end_decomp(void);                                                     /* end of a decomposition: retain bounded scratch */
+void gpu_domain_release(void);                                                        /* device scratch, at shutdown */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
 peanokey morton_key(peano1D x, peano1D y, peano1D z, int bits);
@@ -1327,10 +1329,20 @@ extern "C" int gizmo_gpu_classify_corridor_slots(const int *send_home_idx, int s
                                                  int *bad_out);
 extern "C" int gizmo_gpu_send_list_any_behind(const int *home_idx, int n_slots, integertime t_now, int *any_behind_out);
 extern "C" int gizmo_gpu_fill_iota(int *d_out, int n, int base, bool fence = true);
+struct GxTopFilterNode {
+    double center[3];
+    double len;
+    double sym_h;
+    int    nextnode;
+    int    sibling;
+    int    is_remote;
+};
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
-                                                   int *q_bad_out);
+                                                   int *q_bad_out,
+                                                   const struct GxTopFilterNode *top_nodes = NULL,
+                                                   int n_top_nodes = 0);
 /* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
 int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);

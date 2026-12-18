@@ -3238,8 +3238,36 @@ static std::vector<LETRunWireBuf> g_run_wire_pool;
 static size_t g_run_wire_pool_bytes = 0;
 extern "C" int gizmo_gpu_register_let_pool_cleanup(void (*release)());
 
+static size_t g_pack_ctx_retained_bytes = 0;
+
+static void let_pack_ctx_free_scratch(struct LETPackContext *pk)
+{
+    const size_t bytes = (size_t) pk->scratch_cap * sizeof(struct LETNodeWire)
+                       + (size_t) pk->scratch_cached_p_cap * sizeof(int)
+                       + (size_t) pk->relabel_map_cap * sizeof(struct let_kw)
+                       + pk->wire_kinds_cap
+                       + pk->wire_payload_cap;
+    let_wire_note_delta(pk, -(long long) bytes);
+    free(pk->scratch);          pk->scratch = NULL;          pk->scratch_cap = 0;
+    free(pk->scratch_cached_p); pk->scratch_cached_p = NULL; pk->scratch_cached_p_cap = 0;
+    free(pk->relabel_map);      pk->relabel_map = NULL;      pk->relabel_map_cap = 0;
+    free(pk->wire_kinds);       pk->wire_kinds = NULL;       pk->wire_kinds_cap = 0;
+    free(pk->wire_payload);     pk->wire_payload = NULL;     pk->wire_payload_cap = 0;
+}
+
 static void let_pack_release_all()
 {
+    if(g_pack_ctx) {
+        for(int t = 0; t < g_pack_ctx_n; t++) {
+            let_pack_ctx_free_scratch(&g_pack_ctx[t]);
+            g_pack_ctx[t].wire_live_bytes = 0;
+            g_pack_ctx[t].wire_peak_bytes = 0;
+        }
+    }
+    if(g_pack_ctx_retained_bytes > 0) {
+        gizmo_let_wire_grow(-(long long) g_pack_ctx_retained_bytes);
+        g_pack_ctx_retained_bytes = 0;
+    }
     for(auto &slot : let_send_pool) {slot.release();}
     std::vector<LETSendBuffers>().swap(let_send_pool);
     let_send_pool_bytes = 0;
@@ -4462,13 +4490,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         int rd_chk_local[3] = { p2p_ok_local ? 0 : 1, short_p2p_local, short_fb_local };
         int rd_chk_all[3]   = { 0, 0, 0 };
         MPI_Allreduce(rd_chk_local, rd_chk_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        const int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
-        if(!p2p_ok_all) {
-            std::vector<MPI_Request>().swap(win_reqs[0]);
-            std::vector<MPI_Request>().swap(win_reqs[1]);
-            std::vector<int>().swap(win_peers[0]);
-            std::vector<int>().swap(win_peers[1]);
-        }
+        int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
 
         /* If a round sized under 2-buffer P2P had to fall back to 4-buffer Alltoallv and
          * exceeded arena room on any rank, nothing is posted yet: switch collectively to
@@ -6029,21 +6051,37 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         g_let_leaf_cache = {NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
     }
 
-    /* The full records and the encoder's buffers are needed only while packing. */
+    /* Retain per-worker scratch buffers across treebuilds up to a bounded 256 MiB cap so
+     * repeated builds (FIF/STARFORGE/fire2ics) avoid 180+ multi-MB malloc/realloc/munmap
+     * page-fault cycles per build. Release immediately on OOM or when over cap.
+     * Note: pk->wire_live_bytes already tracks net delta (growth minus any freed bytes) for
+     * this build, so total_wire_live equals (new_retained_bytes - old_retained_bytes) exactly. */
+    const bool any_worker_oom = [&]() {
+        if(g_let_pack_oom) {return true;}
+        for(int t = 0; t < g_pack_ctx_n; t++) {if(g_pack_ctx[t].pack_oom) {return true;}}
+        return false;
+    }();
+    const bool can_retain_ctx = !any_worker_oom && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all);
+    const size_t ctx_retain_cap = (size_t) (256ULL * 1024ULL * 1024ULL);
+    size_t new_retained_bytes = 0;
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         struct LETPackContext *pk = &g_pack_ctx[t];
-        let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
-                                + (long long) pk->scratch_cached_p_cap * (long long) sizeof(int)
-                                + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
-                                + (long long) pk->wire_kinds_cap
-                                + (long long) pk->wire_payload_cap));
-        free(pk->scratch);          pk->scratch = NULL;          pk->scratch_cap = 0;
-        free(pk->scratch_cached_p); pk->scratch_cached_p = NULL; pk->scratch_cached_p_cap = 0;
-        free(pk->relabel_map);      pk->relabel_map = NULL;      pk->relabel_map_cap = 0;
-        free(pk->wire_kinds);       pk->wire_kinds = NULL;       pk->wire_kinds_cap = 0;
-        free(pk->wire_payload);     pk->wire_payload = NULL;     pk->wire_payload_cap = 0;
+        const size_t bytes = (size_t) pk->scratch_cap * sizeof(struct LETNodeWire)
+                           + (size_t) pk->scratch_cached_p_cap * sizeof(int)
+                           + (size_t) pk->relabel_map_cap * sizeof(struct let_kw)
+                           + pk->wire_kinds_cap
+                           + pk->wire_payload_cap;
+        if(can_retain_ctx && bytes > 0 && new_retained_bytes + bytes <= ctx_retain_cap)
+        {
+            new_retained_bytes += bytes;
+        }
+        else
+        {
+            let_pack_ctx_free_scratch(pk);
+        }
     }
+    g_pack_ctx_retained_bytes = new_retained_bytes;
 
     /* Combine what the packs reported.  The count is a total; the reported malformed node is the
      * LOWEST INDEX any pack saw rather than the first one reached, so the message does not depend
@@ -6151,6 +6189,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if(send_hdr_per_rank[r]) free(send_hdr_per_rank[r]);
     }
     gizmo_let_wire_reset();   /* end transient wire accounting (high-water kept) */
+    if(g_pack_ctx_retained_bytes > 0) {gizmo_let_wire_grow((long long) g_pack_ctx_retained_bytes);}
 
     /* Cleanup (strict LIFO myfree order) */
     myfree(send_hdr_count);

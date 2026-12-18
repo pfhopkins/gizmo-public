@@ -1166,6 +1166,10 @@ static void mode_b_walk_impl(const double pos[3],
             if(hv && off >= 0 && off < hv->num_nodes) {
                 const ModeBHostNode &hn = hv->nodes[off];
                 if(stop_at_toplevel && (hn.bitflags & (1u << BITFLAG_TOPLEVEL))) return;
+                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
+                    no = hn.sibling;
+                    continue;
+                }
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, type_mask, j_reach_scale,
                                                 &last_node_ti, &last_dt_widen, &node_len, &node_h);
@@ -1202,6 +1206,10 @@ static void mode_b_walk_impl(const double pos[3],
                 /* Receiver (legacy mode==1): re-entering the top-level tree means
                  * the exported branch is done. */
                 if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
+                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
+                    no = nop->u.d.sibling;
+                    continue;
+                }
                 /* Read-only prediction of box length and (for SYMMETRIC) per-type bands at ti_now. */
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_node_bounds(no, ti_now, oneway, type_mask, j_reach_scale,
@@ -1458,6 +1466,156 @@ void mode_b_walk_and_export_split(const double pos[3],
     {
         sink.add(DomainTask[leaf], DomainNodeIndex[leaf]);
     }
+}
+
+int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, double j_reach_scale,
+                                   std::vector<struct GxTopFilterNode> &out)
+{
+    out.clear();
+#if defined(BOX_SHEARING) || defined(SHEARING_BOX)
+    (void)search_mode; (void)supply_mask; (void)j_reach_scale;
+    return -1;
+#else
+    if(NTask <= 1 || All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) {return -1;}
+    const ModeBTopleafMap *topleaf_map_ptr = nullptr;
+    try { topleaf_map_ptr = &mode_b_topleaf_map_current(); }
+    catch(const std::bad_alloc &) { return -1; }
+    const ModeBTopleafMap &topleaf_map = *topleaf_map_ptr;
+    if(topleaf_map.topnode_map_size <= 0) {return -1;}
+    const int tree_base    = All.TreeNodeIndexBase;
+    const int tree_slots   = All.TreeParticleSlots;
+    const int foreign_start = tree_base + MaxNodes;
+    const int pseudo_start = foreign_start + MaxForeignNodes;
+    const integertime ti_now = All.Ti_Current;
+    const int oneway = (search_mode == MODE_B_SEARCH_ONEWAY) ? 1 : 0;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!hv && gpu_tree_node_arrays_on_device()) {return -1;}
+    integertime last_node_ti = ti_now;
+    double last_dt_widen = 0.0;
+    static constexpr int MAX_FILTER_NODES = 16384;
+    static constexpr int MAX_DEPTH = 64;
+    bool aborted = false;
+
+    auto node_props = [&](int no, double center[3], double *len_out, double *h_out, int *child_out, int *sib_out) -> bool {
+        const int off = no - tree_base;
+        if(hv && off >= 0 && off < hv->num_nodes) {
+            const ModeBHostNode &hn = hv->nodes[off];
+            double nlen = 0.0, nh = 0.0;
+            mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, supply_mask, j_reach_scale,
+                                            &last_node_ti, &last_dt_widen, &nlen, &nh);
+            center[0] = hn.center[0]; center[1] = hn.center[1]; center[2] = hn.center[2];
+            *len_out = nlen;
+            *h_out = oneway ? 0.0 : nh;
+            *child_out = hn.nextnode;
+            *sib_out = hn.sibling;
+            return true;
+        }
+        if(no < tree_base || no >= foreign_start) {return false;}
+        struct NODE *nop = &Nodes[no];
+        double nlen = 0.0, nh = 0.0;
+        mode_b_predict_node_bounds(no, ti_now, oneway, supply_mask, j_reach_scale,
+                                   &last_node_ti, &last_dt_widen, &nlen, &nh);
+        center[0] = (double)nop->center[0]; center[1] = (double)nop->center[1]; center[2] = (double)nop->center[2];
+        *len_out = nlen;
+        *h_out = oneway ? 0.0 : nh;
+        *child_out = nop->u.d.nextnode;
+        *sib_out = nop->u.d.sibling;
+        return true;
+    };
+
+    /* Pre-order DFS returning true iff subtree rooted at `no` contains >=1 remote topleaf. */
+    auto build_rec = [&](auto &&self, int no, int depth) -> bool {
+        if(aborted || depth > MAX_DEPTH || (int)out.size() >= MAX_FILTER_NODES) {aborted = true; return false;}
+        double center[3] = {0, 0, 0}, nlen = 0.0, nh = 0.0;
+        int child = -1, sib = -1;
+        if(!node_props(no, center, &nlen, &nh, &child, &sib)) {aborted = true; return false;}
+        const int leaf = topleaf_map.topleaf_of(no, tree_base);
+        if(leaf >= 0) {
+            if(DomainTask[leaf] == ThisTask) {return false;}
+            struct GxTopFilterNode fn;
+            fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+            fn.len = nlen; fn.sym_h = nh;
+            fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 1;
+            out.push_back(fn);
+            return true;
+        }
+        const size_t my_idx = out.size();
+        struct GxTopFilterNode fn;
+        fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+        fn.len = nlen; fn.sym_h = nh;
+        fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 0;
+        out.push_back(fn);
+
+        bool any_remote = false;
+        bool conservative_remote = false;
+        int c = child;
+        int guard = 0;
+        while(c >= 0 && c != sib) {
+            if(++guard > 262144) {aborted = true; return false;}
+            if(c < tree_slots) {
+                c = hv ? hv->nextnode[c] : Nextnode[c];
+            } else if(c < tree_base) {
+                aborted = true; return false;
+            } else if(c < foreign_start) {
+                int c_child = -1, c_sib = -1;
+                double dummy_c[3], dummy_l = 0, dummy_h = 0;
+                if(!node_props(c, dummy_c, &dummy_l, &dummy_h, &c_child, &c_sib)) {aborted = true; return false;}
+                if(self(self, c, depth + 1)) {any_remote = true;}
+                if(aborted) {return false;}
+                c = c_sib;
+            } else if(c < pseudo_start) {
+                /* Foreign node inside top-level subtree: conservatively mark parent remote. */
+                conservative_remote = true;
+                break;
+            } else {
+                const int pleaf = c - pseudo_start;
+                if(pleaf >= 0 && pleaf < NTopleaves && DomainTask[pleaf] != ThisTask) {
+                    conservative_remote = true;
+                    break;
+                }
+                c = (hv && pleaf >= 0 && pleaf < hv->ntopleaves)
+                    ? hv->nextnode[tree_slots + pleaf]
+                    : Nextnode[tree_slots + pleaf];
+            }
+        }
+        if(conservative_remote) {
+            out.resize(my_idx + 1);
+            out[my_idx].is_remote = 1;
+            out[my_idx].nextnode = -1;
+            return true;
+        }
+        if(!any_remote) {
+            out.resize(my_idx);
+            return false;
+        }
+        out[my_idx].nextnode = (int)(my_idx + 1);
+        out[my_idx].sibling = (int)out.size();
+        return true;
+    };
+
+    try {
+        out.reserve((size_t)((NTopleaves > 0 && NTopleaves < 4096) ? (NTopleaves * 2) : 1024));
+        (void)build_rec(build_rec, tree_base, 0);
+    } catch(const std::bad_alloc &) {
+        out.clear();
+        return -1;
+    }
+    if(aborted || out.empty()) {
+        out.clear();
+        return -1;
+    }
+    /* In pre-order DFS flattening, a leaf's next node is i + 1 (or -1 at end), and an internal
+     * node's sibling was stamped with its subtree end index (convert == n to -1). */
+    const int n = (int)out.size();
+    for(int i = 0; i < n; i++) {
+        if(out[(size_t)i].nextnode < 0) {
+            out[(size_t)i].sibling = (i + 1 < n) ? (i + 1) : -1;
+        } else if(out[(size_t)i].sibling >= n) {
+            out[(size_t)i].sibling = -1;
+        }
+    }
+    return n;
+#endif
 }
 
 /* RECEIVER walk: resume from each exported start-node (open its children like

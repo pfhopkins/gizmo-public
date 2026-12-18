@@ -41,12 +41,17 @@
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
 
+#if defined(TRANSPORT_SUBCYCLE) && (defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID)) \
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) \
+    && !defined(CHIMES) && !defined(COOL_GRACKLE)
+#define TRANSPORT_SUBSTEP_KICK_INPLACE_GPU 1
+#endif
+
 /* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
  * when every enabled transport consumer reads only those cached pair scalars plus
- * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
+ * current per-cell transport fields (no kernel.dp or rinv). */
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
-    !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
     !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)) && \
     !defined(RT_EVOLVE_INTENSITIES) && \
     (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
@@ -56,7 +61,9 @@
 /* Compact POD caching frozen pair geometry from transport sub-step 0
  * for the prefix of CSR pairs that execute on later sub-steps (s > 0).
  * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
- * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth). */
+ * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth).
+ * Under CRFLUID_EVOLVE_SCATTERINGWAVES, vsig/r are unused and replaced by A_dot_bhat
+ * + capped Alfven speeds (72 B). */
 #if !defined(COSMIC_RAY_FLUID)
 #define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
 #endif
@@ -64,7 +71,11 @@ struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
     double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
-#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    double A_dot_bhat;       /* Face_Area_Vec . bhat from sub-step 0 */
+    double alfven_i;         /* sqrt(kernel.alfven2_i) (capped) from sub-step 0 */
+    double alfven_j;         /* sqrt(kernel.alfven2_j) (capped) from sub-step 0 */
+#elif !defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY)
     double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
     double r;                /* kernel.r */
 #endif
@@ -73,6 +84,9 @@ struct transport_substep_pair_geom {
 #ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
 static_assert(sizeof(struct transport_substep_pair_geom) == 48,
               "RT-only transport_substep_pair_geom must be 48 bytes");
+#elif defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+static_assert(sizeof(struct transport_substep_pair_geom) == 72,
+              "Scattering-wave transport_substep_pair_geom must be 72 bytes");
 #else
 static_assert(sizeof(struct transport_substep_pair_geom) == 64,
               "transport_substep_pair_geom must be 64 bytes");
@@ -152,6 +166,11 @@ struct transport_pair_reciprocals {
     double inv_atime;
 #ifdef COSMIC_RAY_FLUID
     double cr_inv_vol_j_phys;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    double A_dot_bhat;
+    double alfven_i;
+    double alfven_j;
+#endif
 #endif
 };
 
@@ -213,6 +232,9 @@ struct transport_substep_out {
 #endif
 #ifdef COSMIC_RAY_FLUID
     MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    MyDouble DtCosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
     MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
 #endif

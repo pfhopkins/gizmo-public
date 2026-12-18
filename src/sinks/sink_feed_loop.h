@@ -268,6 +268,9 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
     const SinkFeedLocalIn& local       = active.local;
 
     if(neighbor_particle.Mass <= 0) return;
+#if !defined(SINK_REPOSITION_ON_POTMIN) && !defined(SINK_GRAVCAPTURE_NONGAS)
+    if(neighbor_particle.Type != 0 && neighbor_particle.Type != 5) return;
+#endif
 
     const double h_i  = (double)local.KernelRadius;
     const double h_i2 = h_i * h_i;

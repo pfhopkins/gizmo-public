@@ -55,21 +55,32 @@ namespace {
 using DdExec  = Kokkos::DefaultExecutionSpace;
 using DdIdx64 = Kokkos::RangePolicy<DdExec, Kokkos::IndexType<int64_t>>;
 
-/* Grow-only device scratch, returned at the end of each decomposition (gpu_domain_release). */
+/* Persistent grow-only device scratch retained across decompositions up to a bounded
+ * 256 MiB cap (trimmed under device pressure via gpu_domain_trim_if_idle() when idle,
+ * and fully freed at shutdown via gpu_domain_release()). */
+static constexpr size_t GPU_DOMAIN_SCRATCH_RETAIN_CAP = 256ULL * 1024ULL * 1024ULL;
 struct DdBuf {void *p = nullptr; size_t cap = 0;};
 static DdBuf g_bulk;    /* keys / records / export order */
 static DdBuf g_dest;    /* destination task of every particle */
 static DdBuf g_small;   /* per-destination counts, move lists */
 static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static int   g_dest_n = -1;   /* particles g_dest describes; -1 when it describes none */
+static int   g_domain_scratch_in_use = 0;
 static std::vector<uint16_t> g_timebin_tags;
 
+struct DdBusyGuard {
+    DdBusyGuard()  { ++g_domain_scratch_in_use; }
+    ~DdBusyGuard() { --g_domain_scratch_in_use; }
+};
+
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
+static void dd_buf_free_unfenced(DdBuf &b) {if(b.p) {gizmo_gpu_free_device_unfenced(b.p);} b.p = nullptr; b.cap = 0;}
 
 static void *dd_buf_reserve(DdBuf &b, size_t bytes, const char *label)
 {
     if(bytes == 0) {bytes = 8;}
     if(b.p && b.cap >= bytes) {return b.p;}
+    DdBusyGuard busy;
     dd_buf_free(b);
     if(!gizmo_device_has_room(bytes, 0.5)) {return nullptr;}
     b.p = gizmo_gpu_alloc_device(bytes, label);
@@ -258,6 +269,7 @@ int gpu_domain_takes(long long n)
 int gpu_domain_peano_keys(peanokey *key_out, int n)
 {
     if(!key_out || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     peanokey *keys = (peanokey *) dd_buf_reserve(g_bulk, (size_t) n * sizeof(peanokey), "gpu_domain_bulk");
     if(!keys) {return 0;}
     const struct particle_data *pp = P;
@@ -319,6 +331,7 @@ int gpu_domain_first_bad_type(int n, int *first_bad_out)
 int gpu_domain_particle_records(struct domain_particle_record *rec_out, int n, int grnr)
 {
     if(!rec_out || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     struct domain_particle_record *rec = (struct domain_particle_record *)
         dd_buf_reserve(g_bulk, (size_t) n * sizeof(struct domain_particle_record), "gpu_domain_bulk");
     if(!rec) {return 0;}
@@ -336,6 +349,7 @@ int gpu_domain_set_dest(const int *dest, int n)
 {
     g_dest_n = -1;
     if(!dest || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     int *d = (int *) dd_buf_reserve(g_dest, (size_t) n * sizeof(int), "gpu_domain_dest");
     if(!d || !gizmo_gpu_copy_to_device_staged(d, dest, (size_t) n * sizeof(int))) {return 0;}
     g_dest_n = n;
@@ -348,6 +362,7 @@ void gpu_domain_dest_invalidate(void) {g_dest_n = -1;}
 int gpu_domain_flag_exports(int n, int this_task, int grnr, uint64_t p_bytes, uint64_t g_bytes, uint64_t *bytes_out)
 {
     if(!bytes_out || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     struct particle_data *pp = P;
     const int *dest = (const int *) g_dest.p;
     uint64_t bytes = 0;
@@ -374,11 +389,12 @@ int gpu_domain_flag_exports(int n, int this_task, int grnr, uint64_t p_bytes, ui
 int gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, int *togo_gas)
 {
     if(!togo || !togo_gas || ntask <= 0 || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     int *cnt = (int *) dd_buf_reserve(g_small, 2 * (size_t) ntask * sizeof(int), "gpu_domain_small");
     if(!cnt) {return 0;}
     struct particle_data *pp = P;
     const int *dest = (const int *) g_dest.p;
-    if(!dd_for("gpu_domain_togo_zero", Kokkos::RangePolicy<DdExec>(0, 2 * ntask), KOKKOS_LAMBDA(const int t) {cnt[t] = 0;}, 2 * ntask)) {return 0;}
+    if(!dd_for_async("gpu_domain_togo_zero", Kokkos::RangePolicy<DdExec>(0, 2 * ntask), KOKKOS_LAMBDA(const int t) {cnt[t] = 0;})) {return 0;}
     if(!dd_for("gpu_domain_count_togo", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int k) {
 #ifdef SUBFIND
         if(grnr >= 0 && pp[k].GrNr != grnr) {return;}
@@ -429,6 +445,7 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
     if(!order_out || !togo || !togo_gas || count_togo <= 0 || count_togo > (long) n || count_togo_gas < 0 || count_togo_gas > count_togo) {return 0;}
     if(direct ? (!part_dev_out || !gas_dev_out) : (!part_host || (count_togo_gas > 0 && !gas_host))) {return 0;}
     if((long long) ntask >= (1LL << 30) || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     const int m = (int) count_togo, m_gas = (int) count_togo_gas;
     unsigned long long *order = (unsigned long long *) dd_buf_reserve(g_bulk, (size_t) m * sizeof(unsigned long long), "gpu_domain_bulk");
     if(!order) {return 0;}
@@ -595,6 +612,7 @@ int gpu_domain_move_records(const int *dst, const int *src, int n_moves, int wit
 {
     if(n_moves <= 0) {return 1;}
     if(!dst || !src || !gpu_domain_takes(NumPart)) {return 0;}
+    DdBusyGuard busy;
     int *lists = (int *) dd_buf_reserve(g_small, 2 * (size_t) n_moves * sizeof(int), "gpu_domain_small");
     if(!lists) {return 0;}
     struct gizmo_gpu_copy_region regs[2] = {
@@ -619,6 +637,7 @@ int gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_ce
 {
     if(n_swaps <= 0) {return 1;}
     if(!a || !b || !gpu_domain_takes(NumPart)) {return 0;}
+    DdBusyGuard busy;
     int *lists = (int *) dd_buf_reserve(g_small, 2 * (size_t) n_swaps * sizeof(int), "gpu_domain_small");
     if(!lists) {return 0;}
     struct gizmo_gpu_copy_region regs[2] = {
@@ -643,6 +662,7 @@ int gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, in
     if(n_gas_moves <= 0 && n_ng_moves <= 0) {return 1;}
     if((n_gas_moves > 0 && (!gas_dst || !gas_src)) || (n_ng_moves > 0 && (!ng_dst || !ng_src))) {return 0;}
     if(!gpu_domain_takes(NumPart)) {return 0;}
+    DdBusyGuard busy;
     const size_t n_gas = (n_gas_moves > 0) ? (size_t) n_gas_moves : 0;
     const size_t n_ng  = (n_ng_moves  > 0) ? (size_t) n_ng_moves  : 0;
     const size_t total_ints = 2 * (n_gas + n_ng);
@@ -708,6 +728,7 @@ int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int 
     if(!gas_bad_out || !nongas_gas_out || n_gas_bad > max_swaps || n_ng_gas > max_swaps) {return 2;}
 
     const size_t total_ints = (size_t) n_gas_bad + (size_t) n_ng_gas;
+    DdBusyGuard busy;
     int *d_buf = (int *) dd_buf_reserve(g_small, total_ints * sizeof(int), "gpu_domain_small");
     if(!d_buf) {return 0;}
     int *d_gas_bad = d_buf;
@@ -770,6 +791,7 @@ int gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *m
                                      int max_meta, int *n_meta_out)
 {
     if(!meta_out || !n_meta_out || first_bad < 0 || first_bad >= n || max_meta <= 0 || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     struct GpuDeadMeta *d_meta = (struct GpuDeadMeta *)
         dd_buf_reserve(g_bulk, (size_t) max_meta * sizeof(struct GpuDeadMeta), "gpu_domain_bulk");
     if(!d_meta) {return 0;}
@@ -812,6 +834,7 @@ int gpu_domain_timebin_compact(int n, uint16_t **tags_out, double *sfr_by_bin,
 {
     if(tags_out) {*tags_out = nullptr;}
     if(!tags_out || n <= 0 || !gpu_domain_takes(n)) {return 0;}
+    DdBusyGuard busy;
     try {if(g_timebin_tags.size() < (size_t)n) {g_timebin_tags.resize((size_t)n);}}
     catch(const std::bad_alloc &) {return 0;}
     uint16_t *d_tags = (uint16_t *) dd_buf_reserve(g_bulk, (size_t)n * sizeof(uint16_t), "gpu_domain_timebin_tags");
@@ -878,6 +901,7 @@ int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *
 {
     if(n_cand <= 0) {return 1;}
     if(!cand || !keep_out || !gpu_domain_takes(n_cand)) {return 0;}
+    DdBusyGuard busy;
     const size_t idx_bytes  = (size_t) n_cand * sizeof(int);
     const size_t keep_off   = (idx_bytes + 15ULL) & ~15ULL;
     const size_t total_bytes = keep_off + (size_t) n_cand * sizeof(unsigned char);
@@ -917,12 +941,52 @@ int gpu_domain_move_range(int dst_start, int src_start, int n)
 }
 
 
+void gpu_domain_end_decomp(void)
+{
+    g_dest_n = -1;
+    g_timebin_tags.clear();
+    const size_t total = g_bulk.cap + g_dest.cap + g_small.cap + g_pack.cap;
+    if(total <= GPU_DOMAIN_SCRATCH_RETAIN_CAP) {return;}
+    /* Only release buffers when retained scratch exceeds the 256 MiB cap; use a single fence. */
+    DdBuf *bufs[4] = {&g_pack, &g_bulk, &g_dest, &g_small};
+    size_t keep = total;
+    bool fenced = false;
+    for(int i = 0; i < 4 && keep > GPU_DOMAIN_SCRATCH_RETAIN_CAP; i++) {
+        if(bufs[i]->p) {
+            if(!fenced) {
+                try { Kokkos::fence("gpu_domain_end_decomp_trim"); }
+                catch(...) { return; }
+                fenced = true;
+            }
+            keep -= bufs[i]->cap;
+            dd_buf_free_unfenced(*bufs[i]);
+        }
+    }
+}
+
+extern "C" int gpu_domain_trim_if_idle(void)
+{
+    if(g_domain_scratch_in_use > 0 || g_dest_n >= 0) {return 0;}
+    if(!g_bulk.p && !g_dest.p && !g_small.p && !g_pack.p) {return 0;}
+    try { Kokkos::fence("gpu_domain_trim_if_idle"); }
+    catch(...) { return 0; }
+    dd_buf_free_unfenced(g_bulk);
+    dd_buf_free_unfenced(g_dest);
+    dd_buf_free_unfenced(g_small);
+    dd_buf_free_unfenced(g_pack);
+    return 1;
+}
+
 void gpu_domain_release(void)
 {
-    dd_buf_free(g_bulk);
-    dd_buf_free(g_dest);
-    dd_buf_free(g_small);
-    dd_buf_free(g_pack);
+    if(g_bulk.p || g_dest.p || g_small.p || g_pack.p) {
+        try { Kokkos::fence("gpu_domain_release"); }
+        catch(...) {}
+        dd_buf_free_unfenced(g_bulk);
+        dd_buf_free_unfenced(g_dest);
+        dd_buf_free_unfenced(g_small);
+        dd_buf_free_unfenced(g_pack);
+    }
     g_dest_n = -1;
     std::vector<uint16_t>().swap(g_timebin_tags);
 }

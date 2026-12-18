@@ -6138,13 +6138,13 @@ struct ModeDCallLease {
     }
 
     /* The arena back to the pool (the larger of it and what the pool holds is kept). */
-    void release_arena()
+    void release_arena(bool already_fenced = false)
     {
         ModeDLeasePool &pool = g_mode_d_lease_pool;
         if(arena.base) {
-            Kokkos::fence("mode_d_arena_release");
-            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device(arena.base);}
-            else {gizmo_gpu_free_device(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
+            if(!already_fenced) {Kokkos::fence("mode_d_arena_release");}
+            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device_unfenced(arena.base);}
+            else {gizmo_gpu_free_device_unfenced(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
         }
         arena = ModeDRoundArena{};
     }
@@ -6154,16 +6154,16 @@ struct ModeDCallLease {
         stream.release_storage();
         ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
         buffers(rows, 0, 0, 0, 0, 0);
-        int any = 0;
+        int any = (arena.base != nullptr) ? 1 : 0;
         for(const ModeDLeaseBuffer &row : rows) {any |= (*row.slot != nullptr);}
-        /* Kernels and copies that use this storage are enqueued, not finished: wait for them. */
+        /* Kernels and copies that use this storage are enqueued, not finished: wait for them once. */
         if(any) {Kokkos::fence("mode_d_call_lease_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {mode_d_pool_keep(k, *rows[k].slot, row_bytes[k]); *rows[k].slot = nullptr; row_bytes[k] = 0;}
         batch_capacity[0] = batch_capacity[1] = 0;
         iter_on = 0; iter_which = 0;
         std::vector<int>().swap(iter_counts_host);
         flags = nullptr;
-        release_arena();
+        release_arena(/*already_fenced=*/true);
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
@@ -8444,11 +8444,11 @@ static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int
     f.member_failed = w.member_failed; f.failed_by_reason = w.failed_by_reason;
     f.top_rank = top_rank; f.top_rank_span = top_rank_span;
     int *mf = w.member_failed, *fr = w.failed_by_reason;
-    gizmo_gpu_kernel_launch("ngl_packet_clear", M, KOKKOS_LAMBDA(int k) {
-        mf[k] = 0;
+    const int n_clear = (M > MODE_D_PACKET_FAIL_REASONS) ? M : MODE_D_PACKET_FAIL_REASONS;
+    Kokkos::parallel_for("ngl_packet_clear", Kokkos::RangePolicy<>(0, n_clear), KOKKOS_LAMBDA(int k) {
+        if(k < M) {mf[k] = 0;}
         if(k < MODE_D_PACKET_FAIL_REASONS) {fr[k] = 0;}
     });
-    if(M < MODE_D_PACKET_FAIL_REASONS) {for(int k = M; k < MODE_D_PACKET_FAIL_REASONS; k++) {fr[k] = 0;}}
     gizmo_gpu_team_kernel_launch(label, league, q, f.plan.bytes, f);
     /* Members to replay only when some packet gave up for a reason that replays. */
     int replay = 0;
@@ -8652,7 +8652,7 @@ static void nlr_record_and_drift(const struct particle_data *P,
             return;
         }
     }
-    nlr_mode_d_launch(device_only, label, n, KOKKOS_LAMBDA(int kk) {
+    auto record_body = KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}   /* only the members of packets that gave up */
         double qx = 0, qy = 0, qz = 0, reach = 0;
         const int *start_nodes = nullptr;
@@ -8669,7 +8669,14 @@ static void nlr_record_and_drift(const struct particle_data *P,
              * skip the evaluating walk makes at the same data. */
             gx_device_tree_walk(qx, qy, qz, reach, start_nodes, n_start, tree, leaf, anomaly, supply_mask);
         }
-    });
+    };
+    if(device_only) {
+        /* Async on default stream: gx_touched_set_drift_and_mark() immediately below
+         * synchronizes the stream before reading the touched-set count. */
+        Kokkos::parallel_for(label, Kokkos::RangePolicy<>(0, n), record_body);
+    } else {
+        nlr_walk_for_sources(label, n, record_body);
+    }
     gx_touched_set_drift_and_mark(All.Ti_Current, on_drifted, on_drifted_ctx);
 }
 
@@ -9000,7 +9007,7 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
     if constexpr (Pass == MODE_D_EXPORT_FILL) {
         fill_nc = step.out.node_count;
     }
-    gizmo_gpu_kernel_launch("nlr_mode_d_export", n, KOKKOS_LAMBDA(int kk) {
+    Kokkos::parallel_for("nlr_mode_d_export", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}
         /* COUNT already walked the exact same frozen tree+queries and proved zero foreign
          * topleaf overlaps for interior queries (typically 85-95% of actives); skip them. */
@@ -9012,6 +9019,7 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
                                       tree, policy, anomaly, 0u);
         step.commit(kk, policy.s);
     });
+    (void)gizmo_gpu_check_last_error("nlr_mode_d_export", n, 0);
 }
 
 /* An exclusive scan of n counts into out[0..n], out[n] the total. */
@@ -9073,7 +9081,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     if(N > 0 && device_queries) {
         const int *live = device_queries->live, *index = device_queries->slot_index;
         const double *radius = device_queries->slot_radius;
-        gizmo_gpu_kernel_launch("nlr_mode_d_build_queries", N, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("nlr_mode_d_build_queries", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {
             const int slot = live[k];
             snapshot[k] = Spec::load_active(ctx, slot, index[slot], radius[slot], cs);
         });
@@ -9084,7 +9092,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         if(args.active_call_slot) {mode_d_copy_async_to_device(copy_space, L.active_slot, args.active_call_slot, (size_t) N * sizeof(int));}
         copy_space.fence("mode_d_inputs");
         if(!args.active_call_slot) {Kokkos::parallel_for("mode_d_slots", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {slot[k] = k;});}
-        gizmo_gpu_kernel_launch("nlr_mode_d_build_queries", N, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("nlr_mode_d_build_queries", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {
             snapshot[k] = Spec::load_active(ctx, slot[k], idx[k], rad[k], cs);
         });
     }
@@ -9109,6 +9117,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 info[MODE_D_ROUND_TOTAL_BOUND] = bound[N]; info[MODE_D_ROUND_TOTAL_RECORDS] = nscan[N];
             });
             mode_d_copy_to_host(totals, L.round_info + MODE_D_ROUND_TOTAL_BOUND, sizeof(totals));
+            gizmo_gpu_check_last_error("nlr_mode_d_build_and_totals", N);
         }
         const long long want = (totals[0] < L.plan.arena_capacity_limit) ? totals[0] : L.plan.arena_capacity_limit;
         (void) mode_d_arena_grow(&L, want, q, r);   /* refused: the arena keeps its size, and the call runs more rounds */
@@ -9126,22 +9135,30 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         ModeDQueryRun *query_runs = nullptr;
         if(a_begin < N) {
             const long long capacity = A.capacity;
-            const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
             long long *info = L.round_info;
-            const int first = a_begin;
-            /* the largest run of whole actives whose bounds fit: one active always fits (admission) */
-            Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
-                int lo = first + 1, hi = N;
-                while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
-                info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
-            });
-            mode_d_copy_to_host(round_info, info, sizeof(round_info));
+            if(a_begin == 0 && totals[0] <= capacity) {
+                /* Single-round fast path: bound[0]==0, bound[N]==totals[0]<=capacity,
+                 * node_scan[0]==0, node_scan[N]==totals[1]. Avoids mode_d_round_end + D2H fence. */
+                round_info[0] = (long long) N;
+                round_info[1] = 0;
+                round_info[2] = totals[1];
+            } else {
+                const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
+                const int first = a_begin;
+                /* the largest run of whole actives whose bounds fit: one active always fits (admission) */
+                Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
+                    int lo = first + 1, hi = N;
+                    while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
+                    info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
+                });
+                mode_d_copy_to_host(round_info, info, sizeof(round_info));
+            }
             a_end = (int) round_info[0]; n_round = a_end - a_begin;
             n_rec = (int) (round_info[2] - round_info[1]);
 
             int *per_peer = L.per_peer;
-            Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
             if(n_rec > 0) {
+                Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
                 ModeDExportStep<MODE_D_EXPORT_FILL> fill;
                 fill.topo = topo; fill.first_active = a_begin;
                 fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
@@ -9160,7 +9177,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         }
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
         int host_flags[MODE_D_FLAGS];
-        if(a_begin < N) {
+        if(a_begin < N && n_rec > 0) {
             counts.resize((size_t) nt + 1 + MODE_D_FLAGS);   /* within the capacity reserved at admission */
             mode_d_copy_to_host(counts.data(), L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
             for(int f = 0; f < MODE_D_FLAGS; f++) {host_flags[f] = counts[(size_t) nt + 1 + f];}
@@ -9500,8 +9517,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                    !batch_fill_pending[0] && !batch_fill_pending[1] &&
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
-            /* Drain copy_space once per round so all reply copies are visible to the default-stream merge below. */
-            copy_space.fence("mode_d_round_copies");
+            /* Drain copy_space once per round when async peer copies ran so all reply copies are visible to merge. */
+            if(n_rec > 0 || incoming > 0) {copy_space.fence("mode_d_round_copies");}
             /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
@@ -10696,7 +10713,7 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
             const int *cur = cur_all + base;
             int *next = next_all + base, *keep = keep_all + base;
             const AccumData *accums = accums_all + base;
-            gizmo_gpu_kernel_launch("nlr_mode_d_after_iter", n, KOKKOS_LAMBDA(int k) {
+            Kokkos::parallel_for("nlr_mode_d_after_iter", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
                 const int slot = cur[k];
                 const AccumData acc = accums[k];
                 slot_accum[slot] = acc;
@@ -10718,6 +10735,7 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
         }
         L.iter_counts_host.resize((size_t) n_counts);   /* within the capacity reserved at admission */
         mode_d_copy_to_host(L.iter_counts_host.data(), count, (size_t) n_counts * sizeof(int));
+        gizmo_gpu_check_last_error("nlr_mode_d_after_iter", drv.local_active_total);
         stop_code = L.iter_counts_host[0];
         for(int sg = 0; sg < n_sg; sg++) {if(drv.active_set_size[sg] > 0) {drv.active_set_size[sg] = L.iter_counts_host[1 + sg];}}
     }

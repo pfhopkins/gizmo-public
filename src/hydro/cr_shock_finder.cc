@@ -650,17 +650,22 @@ void cr_shock_surface_reconstruction(void)
     constexpr size_t bytes_per_seed = sizeof(PendingShock) + 2 *
         (sizeof(OwnerQuery) + sizeof(std::pair<int, int>) + sizeof(OwnerReply));
     const size_t window_limit = std::max(size_t(1), std::min(max_window, comm_chunk_bytes() / bytes_per_seed));
+    std::vector<int> prefiltered_rows;
+    const bool use_prefilter = (n_active >= 1024 &&
+        cr_shock_prefilter_candidates_gpu(active, n_active, 0.99 * shock_compression_min, prefiltered_rows) != 0);
+    const int scan_len = use_prefilter ? (int) prefiltered_rows.size() : n_active;
     std::vector<PendingShock> primaries;
     std::vector<ShockPublication> publications;
     const ModeBTopleafMap *topology = nullptr;
     bool tree_ready = false;
     bool valid = true;
     int cursor = 0;
-    while(shock_max_all(cursor < n_active)) {
+    while(shock_max_all(cursor < scan_len)) {
         primaries.clear();
         try {
-            for(; cursor < n_active && primaries.size() < window_limit; cursor++) {
-                const int i = active[cursor];
+            for(; cursor < scan_len && primaries.size() < window_limit; cursor++) {
+                const int row = use_prefilter ? prefiltered_rows[(size_t) cursor] : cursor;
+                const int i = active[row];
                 const auto candidate = classify_cell(P[i], CellP[i]);
                 if(!candidate.valid) {continue;}
                 OwnerQuery query{};
@@ -719,12 +724,14 @@ void cr_shock_surface_reconstruction(void)
         gizmo_request_controlled_stop(7711, "owner shock exchange failed before publications", __FILE__, __LINE__, __func__);
         return;
     }
+    if(n_active < 1024 || cr_shock_clear_expired_gpu(active, n_active) == 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n_active))
 #endif
-    for(int row = 0; row < n_active; ++row) {
-        auto &crossing = CellP[active[row]].CRShock;
-        if(crossing.expiry > 0 && All.Ti_Current >= crossing.expiry) {crossing.clear_balance();}
+        for(int row = 0; row < n_active; ++row) {
+            auto &crossing = CellP[active[row]].CRShock;
+            if(crossing.expiry > 0 && All.Ti_Current >= crossing.expiry) {crossing.clear_balance();}
+        }
     }
     const size_t n_publications = publications.size();
 #ifdef _OPENMP
