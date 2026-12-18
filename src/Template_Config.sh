@@ -10,6 +10,8 @@
 #
 #  Consult the User Guide before enabling any option. Modules still in development name their developers:
 #    please contact them before using one, or it may be broken or not behave as intended.
+#    Any published work using GIZMO must cite the methods paper (Hopkins 2015, MNRAS, 450, 53; arXiv:1409.7395)
+#    and the code-release paper (Hopkins et al. 2026, arXiv:2612.17558).
 #    Modules have citations which must be included if the module is used for published work,
 #    these are all given in the User Guide.
 #
@@ -92,7 +94,7 @@
 ## ----------------------------------------------------------------------------------------------------
 # --------------------------------- Magneto-Hydrodynamics
 # ---------------------------------  these modules are public, but if used, the user should also cite the MHD-specific GIZMO methods paper
-# ---------------------------------  (Hopkins 2015: 'Accurate, Meshless Methods for Magneto-Hydrodynamics') as well as the standard GIZMO paper
+# ---------------------------------  (Hopkins & Raives 2016: 'Accurate, Meshless Methods for Magneto-Hydrodynamics') as well as the standard GIZMO papers
 #MAGNETIC                       # top-level switch for MHD, regardless of which Hydro solver is used
 #MHD_B_SET_IN_PARAMS            # set initial fields (Bx,By,Bz) in parameter file
 #MHD_NON_IDEAL                  # enable non-ideal MHD terms: Ohmic resistivity, Hall effect, and ambipolar diffusion (solved explicitly); Users should cite Hopkins 2017, MNRAS, 466, 3387, in addition to the MHD paper. Set bare (or =1) to solve them as diffusive fluxes; set =2 to instead evolve the non-ideal electric field explicitly with a reduced speed of light, which replaces the diffusive timestep (~dx^2/eta) with a Courant condition at that speed (keeping the diffusive step only where the field relaxes fully within it)

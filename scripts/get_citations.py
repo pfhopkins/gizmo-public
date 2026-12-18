@@ -211,7 +211,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     citation_tags = get_citation_tags_from_config(args.filepath)
-    acknowledgement = "This work makes use of the GIZMO code \\citep{Hopkins2014, Springel2005}."
+    acknowledgement = "This work makes use of the GIZMO code \\citep{Hopkins2014, Hopkins2026, Springel2005a}."
 
     if len(citation_tags) > 0:
         acknowledgement += " GIZMO simulations in this study were run with additional features, which are based on a variety of other works \\citep{" + ", ".join(citation_tags) + "}."
