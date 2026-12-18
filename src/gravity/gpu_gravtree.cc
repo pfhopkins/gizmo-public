@@ -885,6 +885,55 @@ static bool grav_src_dev_acquire(int npart)
 }
 #endif
 
+static char  *tu_grav_replay_slab_buf = NULL;
+static size_t tu_grav_replay_slab_cap = 0;
+static int    tu_grav_replay_slab_in_use = 0;
+static constexpr size_t GRAV_REPLAY_SLAB_RETAIN_CAP = 32ULL * 1024ULL * 1024ULL;
+
+static char *gpu_grav_replay_slab_acquire(size_t bytes, bool &from_pool_out)
+{
+    from_pool_out = false;
+    if(bytes == 0) {bytes = 64;}
+    if(!tu_grav_replay_slab_in_use && bytes <= GRAV_REPLAY_SLAB_RETAIN_CAP) {
+        if(tu_grav_replay_slab_buf && tu_grav_replay_slab_cap >= bytes) {
+            tu_grav_replay_slab_in_use = 1;
+            from_pool_out = true;
+            return tu_grav_replay_slab_buf;
+        }
+        size_t want = bytes + (bytes >> 2);
+        if(want > GRAV_REPLAY_SLAB_RETAIN_CAP) {want = bytes;}
+        if(tu_grav_replay_slab_buf) {
+            Kokkos::fence("grav_replay_slab_grow");
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+            tu_grav_replay_slab_buf = NULL;
+            tu_grav_replay_slab_cap = 0;
+        }
+        char *fresh = (char *) gizmo_gpu_alloc_shared(want, "grav_pkt_replay_slab");
+        if(!fresh && want != bytes) {
+            want = bytes;
+            fresh = (char *) gizmo_gpu_alloc_shared(want, "grav_pkt_replay_slab");
+        }
+        if(fresh) {
+            tu_grav_replay_slab_buf = fresh;
+            tu_grav_replay_slab_cap = want;
+            tu_grav_replay_slab_in_use = 1;
+            from_pool_out = true;
+            return fresh;
+        }
+    }
+    return (char *) gizmo_gpu_alloc_shared(bytes, "grav_pkt_replay_slab");
+}
+
+static void gpu_grav_replay_slab_release(char *slab, bool from_pool)
+{
+    if(!slab) {return;}
+    if(from_pool) {
+        tu_grav_replay_slab_in_use = 0;
+    } else {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(slab);
+    }
+}
+
 extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
 {
     int trimmed = 0;
@@ -902,6 +951,13 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
         trimmed = 1;
     }
 #endif
+    if(tu_grav_replay_slab_in_use == 0 && tu_grav_replay_slab_buf != NULL) {
+        if(!trimmed) {Kokkos::fence("grav_replay_slab_trim");}
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+        tu_grav_replay_slab_buf = NULL;
+        tu_grav_replay_slab_cap = 0;
+        trimmed = 1;
+    }
     return trimmed;
 }
 
@@ -950,6 +1006,12 @@ extern "C" void gpu_gravtree_tables_release(void)
         grav_src_dev_release_unfenced();
     }
 #endif
+    if(tu_grav_replay_slab_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+        tu_grav_replay_slab_buf = NULL;
+        tu_grav_replay_slab_cap = 0;
+        tu_grav_replay_slab_in_use = 0;
+    }
     if(tu_grav_walk_scratch_buf) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_walk_scratch_buf);
         tu_grav_walk_scratch_buf = NULL;
@@ -3305,6 +3367,18 @@ static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy> &f, const char *kern
          * the full one takes the ordinary device schedule instead. */
         const int first_row = gpu_grav_coop_first_row(f.n_cand);
         if(first_row < 0) {return 1;}
+#if defined(KOKKOS_ENABLE_CUDA)
+        /* On CUDA GPUs (>=164 KiB shared memory/SM on Hopper/Blackwell), widen row-0 cooperative
+         * continuation frontier from 256 -> 512 (frontier_mul=8, ~40 KiB/block) to avoid deep-core
+         * GRAV_PACKET_FAIL_NO_CONTINUATION give-ups and single-target replay passes, falling back
+         * automatically to the 256-entry row if shared memory does not fit. */
+        if(first_row == 0 && !gizmo_gpu_default_space_is_host()) {
+            static const struct gpu_grav_sched_row_t wide_row0 = {GRAV_SCHED_COOPERATIVE, 64, 64, 8, 128, 32};
+            if(gpu_grav_packet_launch_row(f, wide_row0, first_row, first_row, kernel_name, shape_out) == 0) {
+                return 0;
+            }
+        }
+#endif
         return gpu_grav_packet_launch_row(f, g_grav_coop_rows[first_row], first_row, first_row,
                                           kernel_name, shape_out);
     } else {
@@ -4422,14 +4496,23 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
              * (Q=1, F=512 fallback to F=256) before falling back to single-thread-per-target flat.
              * Preserves exact initial g_packet_fail[] census and ascending deterministic order. */
             int n_fail = 0;
-            for(int a = 0; a < num_active; a++) {
-                if(d_failed[a] == 1) {n_fail++;}
+            if(num_active >= 4096) {
+                Kokkos::parallel_reduce("grav_pkt_fail_count", Kokkos::RangePolicy<>(0, num_active),
+                    KOKKOS_LAMBDA(const int a, int &cnt) {
+                        if(d_failed[a] == 1) {cnt++;}
+                    }, n_fail);
+                gizmo_gpu_check_last_error("grav_pkt_fail_count", num_active);
+            } else {
+                for(int a = 0; a < num_active; a++) {
+                    if(d_failed[a] == 1) {n_fail++;}
+                }
             }
             if(n_fail > 0) {
                 const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_fail, 1);
                 const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
                 const size_t slab_bytes = pos_off + (size_t) n_fail * sizeof(int);
-                char *replay_slab = (char *) gizmo_gpu_alloc_shared(slab_bytes, "grav_pkt_replay_slab");
+                bool replay_pooled = false;
+                char *replay_slab = gpu_grav_replay_slab_acquire(slab_bytes, replay_pooled);
                 if(replay_slab) {
                     Vec3<double> *s_acc    = (Vec3<double> *) (replay_slab + sp.acc);
                     double       *s_pot    = (double *)       (replay_slab + sp.pot);
@@ -4438,16 +4521,32 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     int          *s_ninter = (int *)          (replay_slab + sp.ninter);
                     int          *s_fbr    = (int *)          (replay_slab + sp.fail_by_reason);
                     int          *s_pos    = (int *)          (replay_slab + pos_off);
-                    int k = 0;
-                    for(int a = 0; a < num_active && k < n_fail; a++) {
-                        if(d_failed[a] == 1) {
-                            s_pos[k] = a;
-                            s_idx[k] = d_idx[a];
-                            s_failed[k] = 0;
-                            k++;
+                    int n_compact = 0;
+                    if(num_active >= 4096) {
+                        Kokkos::parallel_scan("grav_pkt_fail_compact", Kokkos::RangePolicy<>(0, num_active),
+                            KOKKOS_LAMBDA(const int a, int &before, const bool final_pass) {
+                                const int hit = (d_failed[a] == 1) ? 1 : 0;
+                                if(final_pass && hit && before < n_fail) {
+                                    s_pos[before] = a;
+                                    s_idx[before] = d_idx[a];
+                                    s_failed[before] = 0;
+                                }
+                                before += hit;
+                            }, n_compact);
+                        gizmo_gpu_check_last_error("grav_pkt_fail_compact", num_active);
+                        if(n_compact > n_fail) {n_compact = n_fail;}
+                    } else {
+                        int k = 0;
+                        for(int a = 0; a < num_active && k < n_fail; a++) {
+                            if(d_failed[a] == 1) {
+                                s_pos[k] = a;
+                                s_idx[k] = d_idx[a];
+                                s_failed[k] = 0;
+                                k++;
+                            }
                         }
+                        n_compact = k;
                     }
-                    const int n_compact = k;
                     memset(s_fbr, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
                     int coop_rc = 1;
                     if(n_compact > 0) {
@@ -4491,7 +4590,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                         gpu_gravtree_run_flat_pass(ctx, d_idx, s_pos, n_compact, /*filter_status=*/3, /*max_steps=*/0,
                                                    d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
                     }
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(replay_slab);
+                    gpu_grav_replay_slab_release(replay_slab, replay_pooled);
                 } else {
                     gpu_gravtree_run_flat_pass(ctx, d_idx, NULL, num_active, /*filter_status=*/1, /*max_steps=*/0,
                                                d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
@@ -4518,7 +4617,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_strag, 1);
             const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
             const size_t slab_bytes = pos_off + (size_t) n_strag * sizeof(int);
-            char *strag_slab = (char *) gizmo_gpu_alloc_shared(slab_bytes, "grav_straggler_slab");
+            bool strag_pooled = false;
+            char *strag_slab = gpu_grav_replay_slab_acquire(slab_bytes, strag_pooled);
             if(strag_slab) {
                 Vec3<double> *s_acc    = (Vec3<double> *) (strag_slab + sp.acc);
                 double       *s_pot    = (double *)       (strag_slab + sp.pot);
@@ -4527,16 +4627,32 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                 int          *s_ninter = (int *)          (strag_slab + sp.ninter);
                 int          *s_fbr    = (int *)          (strag_slab + sp.fail_by_reason);
                 int          *s_pos    = (int *)          (strag_slab + pos_off);
-                int k = 0;
-                for(int a = 0; a < num_active && k < n_strag; a++) {
-                    if(d_failed[a] == 2) {
-                        s_pos[k] = a;
-                        s_idx[k] = d_idx[a];
-                        s_failed[k] = 0;
-                        k++;
+                int n_compact = 0;
+                if(num_active >= 4096) {
+                    Kokkos::parallel_scan("grav_strag_compact", Kokkos::RangePolicy<>(0, num_active),
+                        KOKKOS_LAMBDA(const int a, int &before, const bool final_pass) {
+                            const int hit = (d_failed[a] == 2) ? 1 : 0;
+                            if(final_pass && hit && before < n_strag) {
+                                s_pos[before] = a;
+                                s_idx[before] = d_idx[a];
+                                s_failed[before] = 0;
+                            }
+                            before += hit;
+                        }, n_compact);
+                    gizmo_gpu_check_last_error("grav_strag_compact", num_active);
+                    if(n_compact > n_strag) {n_compact = n_strag;}
+                } else {
+                    int k = 0;
+                    for(int a = 0; a < num_active && k < n_strag; a++) {
+                        if(d_failed[a] == 2) {
+                            s_pos[k] = a;
+                            s_idx[k] = d_idx[a];
+                            s_failed[k] = 0;
+                            k++;
+                        }
                     }
+                    n_compact = k;
                 }
-                const int n_compact = k;
                 memset(s_fbr, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
                 int coop_rc = 1;
                 if(n_compact > 0) {
@@ -4587,7 +4703,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     gpu_gravtree_run_flat_pass(ctx, d_idx, s_pos, n_compact, /*filter_status=*/3, /*max_steps=*/0,
                                                d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
                 }
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(strag_slab);
+                gpu_grav_replay_slab_release(strag_slab, strag_pooled);
             } else {
                 int n_coop_failed = 0;
                 Kokkos::parallel_reduce("grav_straggler_oom_replay", Kokkos::RangePolicy<>(0, num_active),

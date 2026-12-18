@@ -100,6 +100,7 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
  * later sub-steps restore kernel.vsig and compute only the face geometry and the
  * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
  * MFV mass flux to the neighbour. */
+template <bool IsSubstep = false>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
     struct INPUT_STRUCT_NAME &local,
@@ -116,16 +117,34 @@ void hydro_accumulate_neighbor(
 {
     int k;
     if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) return;
-    if(P[j].Mass <= 0) return;
-    if(CellP[j].Density <= 0) return;
-#ifdef GALSF_SUBGRID_WINDS
-    if(CellP[j].DelayTime > 0) return;
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    const bool cooling_face_replay = IsSubstep && (substep_mode == HYDRO_PAIR_SUBSTEP_COOLING_REPLAY) && (substep_geom != nullptr);
+    if constexpr (IsSubstep) {
+        if(cooling_face_replay) {
+            const double cached_fan = substep_geom->Face_Area_Norm;
+            if(cached_fan < 0.0) {return;} /* early-skipped on sub-step 0 (out of radius / Mass<=0 / DelayTime>0) */
+            if(cached_fan == 0.0 && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) {return;} /* zero face & active j */
+        }
+    }
+#else
+    const bool cooling_face_replay = false;
 #endif
+    if(!cooling_face_replay) {
+        if(P[j].Mass <= 0) return;
+        if(CellP[j].Density <= 0) return;
+#ifdef GALSF_SUBGRID_WINDS
+        if(CellP[j].DelayTime > 0) return;
+#endif
+    }
 
     double dt_hydrostep_j = get_particle_timestep_in_physical(j, P);
     double dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j);
 #ifdef TRANSPORT_SUBCYCLE
-    if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
+    if constexpr (IsSubstep) {
+        dt_hydrostep *= All.Transport_Subcycle_dt_fraction; /* transport flux limiters act per sub-step */
+    } else if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {
+        dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
+    }
 #endif
 
     kernel.dp = local.Pos - P[j].Pos;
@@ -133,11 +152,20 @@ void hydro_accumulate_neighbor(
     double r2 = kernel.dp.norm_sq();
     kernel.h_j = P[j].KernelRadius;
 
-    if((r2 >= kernel.h_i * kernel.h_i) && (r2 >= kernel.h_j * kernel.h_j)) return;
-    if(r2 <= 0) return;
+    if(!cooling_face_replay) {
+        if((r2 >= kernel.h_i * kernel.h_i) && (r2 >= kernel.h_j * kernel.h_j)) return;
+        if(r2 <= 0) return;
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
-    if(gr_pair_crosses_excised_hole(local.Pos, kernel.h_i, kernel.dp, kernel.h_j)) return; /* a black hole lies between i and j */
+        if(gr_pair_crosses_excised_hole(local.Pos, kernel.h_i, kernel.dp, kernel.h_j)) return; /* a black hole lies between i and j */
 #endif
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+        if constexpr (IsSubstep) {
+            if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
+                substep_geom->Face_Area_Norm = 0.0; /* passed early checks: distinguishes zero-face (0.0) from early-skip (-1.0) */
+            }
+        }
+#endif
+    }
 
     kernel.r = sqrt(r2);
     double rinv = 1.0 / kernel.r;
@@ -168,13 +196,21 @@ void hydro_accumulate_neighbor(
     kernel.rho_ij_inv = 2.0 / (local.Density + CellP[j].Density);
     /* both sides take the cell size from the cell volume, so every pair quantity built from them (face checks, transport speed caps) is the same seen from either cell */
     double Particle_Size_i = precomp.Particle_Size_i;
-#if (NUMDIMS == 3)
-    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
-#elif (NUMDIMS == 2)
-    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
-#else
-    double Particle_Size_j = (P[j].Mass / CellP[j].Density) * All.cf_atime;
+    double Particle_Size_j;
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    if(cooling_face_replay) {
+        Particle_Size_j = (substep_geom->Face_Area_Norm > 0.0) ? substep_geom->Particle_Size_j : 0.0;
+    } else
 #endif
+    {
+#if (NUMDIMS == 3)
+        Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#elif (NUMDIMS == 2)
+        Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#else
+        Particle_Size_j = (P[j].Mass / CellP[j].Density) * All.cf_atime;
+#endif
+    }
 
 #ifdef HYDRO_SPH
     const bool substep_first_no_riemann = false;
@@ -228,18 +264,20 @@ void hydro_accumulate_neighbor(
     }
 #endif
 
-    /* kernel evaluation at h_i (precomputed per row) and h_j */
-    double hinv_j, hinv3_j, hinv4_j, u;
-    if(kernel.r < kernel.h_i) {
-        u = kernel.r * precomp.hinv_i;
-        kernel_main(u, precomp.hinv3_i, precomp.hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
-    } else { kernel.wk_i = kernel.dwk_i = 0; }
-    kernel_hinv(kernel.h_j, &hinv_j, &hinv3_j, &hinv4_j);
-    if(kernel.r < kernel.h_j) {
-        u = kernel.r * hinv_j;
-        kernel_main(u, hinv3_j, hinv4_j, &kernel.wk_j, &kernel.dwk_j, 0);
-    } else { kernel.wk_j = kernel.dwk_j = 0; }
-    kernel.dwk_ij = 0.5 * (kernel.dwk_i + kernel.dwk_j);
+    /* kernel evaluation at h_i (precomputed per row) and h_j (skipped when cooling face geometry is replayed) */
+    if(!cooling_face_replay) {
+        double hinv_j, hinv3_j, hinv4_j, u;
+        if(kernel.r < kernel.h_i) {
+            u = kernel.r * precomp.hinv_i;
+            kernel_main(u, precomp.hinv3_i, precomp.hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
+        } else { kernel.wk_i = kernel.dwk_i = 0; }
+        kernel_hinv(kernel.h_j, &hinv_j, &hinv3_j, &hinv4_j);
+        if(kernel.r < kernel.h_j) {
+            u = kernel.r * hinv_j;
+            kernel_main(u, hinv3_j, hinv4_j, &kernel.wk_j, &kernel.dwk_j, 0);
+        } else { kernel.wk_j = kernel.dwk_j = 0; }
+        kernel.dwk_ij = 0.5 * (kernel.dwk_i + kernel.dwk_j);
+    }
 
     /* Variables expected by sub-includes that are normally in the enclosing scope */
     double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER)*((double)CONDITION_NUMBER_DANGER) - local.ConditionNumber * local.ConditionNumber;
@@ -357,7 +395,7 @@ void hydro_accumulate_neighbor(
     double V_i = precomp.V_i;
     double V_j = P[j].Mass / CellP[j].Density;
     double Face_Area_Norm = 0;
-    Vec3<double> Face_Area_Vec;
+    Vec3<double> Face_Area_Vec = {};
     double face_vel_i = 0, face_vel_j = 0;
     double v_hll = 0;
     int kernel_mode = 0;
@@ -402,7 +440,7 @@ void hydro_accumulate_neighbor(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         particle_vel_j_for_core = ParticleVel_j;
 #endif
-        hydro_core_meshless_compute_pair(local, j, P, CellP, VelPred_j, particle_vel_j_for_core,
+        hydro_core_meshless_compute_pair<IsSubstep>(local, j, P, CellP, VelPred_j, particle_vel_j_for_core,
                                          BPred_j, PhiPred_j,
 #ifdef GENERAL_RELATIVITY
                                          grj,
@@ -416,7 +454,8 @@ void hydro_accumulate_neighbor(
                                          face_vel_i, face_vel_j, face_area_dot_vel,
                                          mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
-                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write);
+                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write,
+                                         cooling_face_replay ? substep_geom : nullptr);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
@@ -424,12 +463,16 @@ void hydro_accumulate_neighbor(
             substep_geom->Face_Area_Vec[0] = Face_Area_Vec[0];
             substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
             substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+            substep_geom->Particle_Size_j  = Particle_Size_j;
+#else
             substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
 #if !defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
             substep_geom->vsig             = kernel.vsig;
             substep_geom->r                = kernel.r;
 #endif
             substep_geom->Particle_Size_j  = Particle_Size_j;
+#endif
             substep_geom->Face_Area_Norm   = Face_Area_Norm;
         }
     }
@@ -464,20 +507,26 @@ void hydro_accumulate_neighbor(
         bhat_mag = bhat.norm_sq();
         if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
     }
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+    if constexpr (!IsSubstep) {
+        if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+            v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+        }
     }
 #else
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-        bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
-        bhat_mag = bhat.norm_sq();
-        if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
-        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+    if constexpr (!IsSubstep) {
+        if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+            bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
+            bhat_mag = bhat.norm_sq();
+            if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
+            v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+        }
     }
 #endif
 #else
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
+    if constexpr (!IsSubstep) {
+        if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+            v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
+        }
     }
 #endif
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
@@ -493,8 +542,9 @@ void hydro_accumulate_neighbor(
     }
 #endif
 
-    /* ---- Physics sub-modules (hydro pass only) ---- */
+    /* ---- Physics sub-modules (hydro pass only; compile-time DCE when IsSubstep == true) ---- */
     Vec3<double> bflux_from_nonideal_effects = {};
+    if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
     int in_impedance_scope = elastic_stress_tensor_force_compute_pair(local, P[j], CellP[j], VelPred_j, kernel, face_velocity_jump, rinv,
                                              Face_Area_Vec, Face_Area_Norm,
@@ -536,7 +586,8 @@ void hydro_accumulate_neighbor(
     chimes_turb_diff_ions_compute_pair(local, P[j], CellP[j], kernel, rinv, Face_Area_Vec, Face_Area_Norm,
                                        face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
     }
-    if(substep_mode != HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {
+    }
+    if(substep_mode != HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!cooling_face_replay || Face_Area_Norm > 0.0)) {
     {
         /* Riemann_out / face_area_dot_vel exist only under !HYDRO_SPH; local
            shims default to zero so the function signature stays the same. */
@@ -582,7 +633,8 @@ void hydro_accumulate_neighbor(
     }
     }
 
-    /* ---- Flux assignment to particle i (hydro pass only) ---- */
+    /* ---- Flux assignment to particle i (hydro pass only; compile-time DCE when IsSubstep == true) ---- */
+    if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     {
@@ -653,6 +705,7 @@ void hydro_accumulate_neighbor(
 #endif
 #endif
     }
+    }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER || substep_first_no_riemann) {return;} /* signal speed and wake-ups are those of the first sub-step (active-active pairs never wake up) */
 
     /* Signal velocity for timestepping. This is an i-side accumulation and
@@ -683,6 +736,7 @@ void hydro_accumulate_neighbor(
        timestep-conditional logic to avoid double-counting when both i and j
        evaluate the same pair. Only the hydro pass moves mass: the transport
        sub-steps re-evaluate the same pairs for their transport fluxes. */
+    if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
@@ -697,6 +751,7 @@ void hydro_accumulate_neighbor(
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-0.5 * dmass_holder));
         }
         /* if dt_i > dt_j: j will handle this pair when it's active */
+    }
     }
 #endif
 
@@ -722,7 +777,7 @@ void hydro_accumulate_neighbor(
  * rt_diffusion_explicit under HYDRO_PAIR_SUBSTEP_CACHED_GEOM is enumerated here
  * so omitted fields cannot compile. */
 struct transport_substep_local {
-#if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
+#if defined(RT_SOLVER_EXPLICIT) && (defined(SHEARING_BOX) || !defined(RT_EVOLVE_FLUX))
     Vec3<MyDouble> Pos;
 #endif
 #ifdef RT_SOLVER_EXPLICIT
@@ -730,6 +785,16 @@ struct transport_substep_local {
 #endif
     MyFloat Mass;
     double dt_hydrostep_i;
+#if defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_FLUX)
+    MyDouble Density;
+    MyDouble Rad_Kappa[N_RT_FREQ_BINS];
+    double tau_c_i[N_RT_FREQ_BINS];
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    struct {
+        Vec3<MyDouble> Rad_E_gamma_ET[N_RT_FREQ_BINS];
+    } Gradients;
+#endif
+#endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(SINK_WIND_SPAWN)
     MyFloat ConditionNumber;
 #endif
@@ -739,7 +804,9 @@ struct transport_substep_local {
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
 #endif
+#ifdef RT_EVOLVE_FLUX
     Vec3<MyDouble> Rad_Flux[N_RT_FREQ_BINS];
+#endif
 #ifdef RT_INFRARED
     MyDouble Radiation_Temperature;
 #endif
@@ -851,11 +918,26 @@ void hydro_accumulate_neighbor_substep_cached(
         NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, P[j].Pos, VelPred_j, -1);
 #endif
         const Vec3<MyDouble> zero_pvel = {};
+#if !defined(RT_EVOLVE_FLUX)
+        struct kernel_hydra k_fld = {};
+        k_fld.dp = local.Pos - P[j].Pos;
+        nearest_xyz(k_fld.dp);
+        const double r2_fld = k_fld.dp.norm_sq();
+        if(!(r2_fld > 0.0)) {return;}
+        k_fld.r = sqrt(r2_fld);
+        const double rinv_fld = 1.0 / k_fld.r;
+        rt_diffusion_explicit_compute_pair_impl(
+            local, j, P, CellP, VelPred_j, zero_pvel,
+            &k_fld, rinv_fld, Face_Area_Vec, geom.Face_Area_Norm,
+            V_i, V_j, Particle_Size_i, geom.Particle_Size_j,
+            geom.half_dfvel, local.tau_c_i, dt_hydrostep, out, &pre);
+#else
         rt_diffusion_explicit_compute_pair_impl(
             local, j, P, CellP, VelPred_j, zero_pvel,
             nullptr, 0.0, Face_Area_Vec, geom.Face_Area_Norm,
             V_i, V_j, Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, nullptr, dt_hydrostep, out, &pre);
+#endif
     }
 #endif
     (void)local; (void)out; (void)V_i; (void)Particle_Size_i; (void)dt_hydrostep; (void)V_j; (void)Face_Area_Vec; (void)pre;

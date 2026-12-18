@@ -1419,7 +1419,8 @@ void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& ar
 extern void transport_gradients_evaluate_gpu(
     struct particle_data *, struct gas_cell_data *,
     int, int *, int, int64_t *, int *, int64_t,
-    int, struct transport_grad_pair_weight *, int64_t, int, int);
+    int, struct transport_grad_pair_weight *, int64_t, int, int,
+    unsigned char *, MyFloat *, int);
 #endif
 
 /* Recompute, for the active gas of the shared symmetric list (gizmo_sym_*, the
@@ -1429,7 +1430,10 @@ extern void transport_gradients_evaluate_gpu(
 void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                        struct transport_grad_pair_weight *grad_weights,
                                        int64_t grad_weight_pairs,
-                                       int run_on_host)
+                                       int run_on_host,
+                                       unsigned char *grad_mask,
+                                       MyFloat *grad_maxdist,
+                                       int grad_maxdist_rows)
 {
     if(!gizmo_sym_any_active_global) {return;}   /* the same answer on every rank */
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -1439,6 +1443,20 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
 #endif
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
     if(n_rows > 0) {
+#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
+        /* Update host-only RT opacities BEFORE transport_gradients_evaluate_gpu so
+         * gradient_transport_finalize_rt_impl reads current Rad_Kappa (exact match to
+         * gradient_transport_finalize ordering). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = gizmo_sym_active_indices[aa];
+            rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
+        }
+        gpu_particles_arena_invalidate();
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows);
+#endif
         const int64_t csr_pairs_now = (n_rows == gizmo_sym_num_active)
             ? gizmo_sym_neighbor_list.total_pairs
             : gizmo_sym_neighbor_list.offsets[n_rows];
@@ -1448,28 +1466,25 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                          gizmo_sym_neighbor_list.neighbors,
                                          csr_pairs_now, transport_sub,
                                          grad_weights, grad_weight_pairs,
-                                         run_on_host, update_gas_and_ir_kappas);
-#if (defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED))
+                                         run_on_host, update_gas_and_ir_kappas,
+                                         grad_mask, grad_maxdist, grad_maxdist_rows);
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
             const int i = gizmo_sym_active_indices[aa];
-#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
-            rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
-#endif
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
             for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
             if(CellP[i].Density > 0 && P[i].Mass > 0) {
                 CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
             }
-#endif
         }
 #endif
     }
     return;
 #else
     (void)grad_weights; (void)grad_weight_pairs; (void)run_on_host;
+    (void)grad_mask; (void)grad_maxdist; (void)grad_maxdist_rows;
     g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
     struct transport_gradient_passer *passer = g_transport_grad_passer.data();
 #ifdef _OPENMP

@@ -48,6 +48,7 @@ void mg_set_common_face_normal(struct Input_vec_Riemann &Riemann_vec, const Vec3
 #endif
 
 
+template <bool IsSubstep = false>
 KOKKOS_INLINE_FUNCTION
 void hydro_core_meshless_compute_pair(
     const struct hydro_data_in &local,
@@ -86,7 +87,8 @@ void hydro_core_meshless_compute_pair(
     int *TimeBinActive_arr,
     int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view,
-    struct particle_data *P_write = nullptr)
+    struct particle_data *P_write = nullptr,
+    const struct transport_substep_pair_geom *cooling_face_in = nullptr)
 {
 #ifndef HYDRO_SPH
     int k;
@@ -131,10 +133,34 @@ void hydro_core_meshless_compute_pair(
     V_j = P[j].Mass / CellP[j].Density;
     s_star_ij = 0;
 
-    double Vi_inv_corr, Vj_inv_corr;
-    compute_finitevol_faces(local, CellP[j], kernel, rinv, r2, V_i, V_j,
-                            Particle_Size_i, Particle_Size_j, cnumcrit2,
-                            Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
+    double Vi_inv_corr = 1.0, Vj_inv_corr = 1.0;
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    if constexpr (IsSubstep) {
+        if(cooling_face_in != nullptr) {
+            if(!(cooling_face_in->Face_Area_Norm > 0.0)) {
+                memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
+#ifdef DIVBCLEANING_DEDNER
+                Riemann_out.phi_normal_mean = Riemann_out.phi_normal_db = 0;
+#endif
+                return;
+            }
+            Face_Area_Vec[0] = cooling_face_in->Face_Area_Vec[0];
+            Face_Area_Vec[1] = cooling_face_in->Face_Area_Vec[1];
+            Face_Area_Vec[2] = cooling_face_in->Face_Area_Vec[2];
+            Face_Area_Norm   = cooling_face_in->Face_Area_Norm;
+        } else {
+            compute_finitevol_faces(local, CellP[j], kernel, rinv, r2, V_i, V_j,
+                                    Particle_Size_i, Particle_Size_j, cnumcrit2,
+                                    Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
+        }
+    } else
+#endif
+    {
+        (void)cooling_face_in;
+        compute_finitevol_faces(local, CellP[j], kernel, rinv, r2, V_i, V_j,
+                                Particle_Size_i, Particle_Size_j, cnumcrit2,
+                                Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
+    }
 
     if(Face_Area_Norm == 0) {
         memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
@@ -628,7 +654,11 @@ void hydro_core_meshless_compute_pair(
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY)
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* transport sub-steps (and sparse wakeup-only passes) under MFM need the solve only for kernel.vsig and S_M */
+    if constexpr (IsSubstep) {
+        return; /* compile-time DCE of hydro de-boost, Fluxes assignment, and entropic EOS switch on MFM transport sub-steps */
+    } else if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY || substep_mode == HYDRO_PAIR_SUBSTEP_COOLING_REPLAY) {
+        return;
+    }
 #endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */
@@ -787,6 +817,7 @@ void hydro_core_meshless_compute_pair(
     (void)CosmicRayPressure_j; (void)Face_Area_Vec; (void)Face_Area_Norm;
     (void)face_vel_i; (void)face_vel_j; (void)face_area_dot_vel;
     (void)mdot_estimated; (void)Riemann_vec; (void)Riemann_out; (void)Fluxes; (void)out; (void)substep_mode;
+    (void)cooling_face_in;
 #endif /* !HYDRO_SPH */
 }
 

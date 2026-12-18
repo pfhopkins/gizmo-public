@@ -1155,6 +1155,9 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
     return 1;
 }
 
+static std::vector<size_t> g_let_rid_off_host;
+static std::vector<int>    g_let_rid_stage_host;
+
 } /* anonymous namespace */
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
@@ -1179,6 +1182,8 @@ extern "C" void gpu_let_install_ring_release(void)
 {
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
+    std::vector<size_t>().swap(g_let_rid_off_host);
+    std::vector<int>().swap(g_let_rid_stage_host);
 }
 
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
@@ -1201,22 +1206,22 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     const int track_rid = (foreign_remote_id_host != NULL && foreign_remote_id_cap > 0);
     /* Stage only this round's installed nodes' remote_ids (O(round_nodes) D2H, zero H2D upload of
      * foreign_remote_id_host) and scatter into foreign_remote_id_host after a clean fence so earlier
-     * rounds' entries stay untouched on the host. */
-    std::vector<size_t> rid_off_host;
-    std::vector<int> rid_stage_host;
+     * rounds' entries stay untouched on the host. Reuse persistent host staging vectors across rounds. */
+    std::vector<size_t> &rid_off_host = g_let_rid_off_host;
+    std::vector<int>    &rid_stage_host = g_let_rid_stage_host;
     size_t rid_total_nodes = 0;
     if(track_rid)
     {
         try
         {
-            rid_off_host.resize((size_t) nblocks);
+            if(rid_off_host.size() < (size_t) nblocks) {rid_off_host.resize((size_t) nblocks);}
             for(int b = 0; b < nblocks; b++)
             {
                 rid_off_host[(size_t) b] = rid_total_nodes;
                 const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
                 if(cnt > 0) {rid_total_nodes += (size_t) cnt;}
             }
-            if(rid_total_nodes > 0) {rid_stage_host.resize(rid_total_nodes);}
+            if(rid_total_nodes > 0 && rid_stage_host.size() < rid_total_nodes) {rid_stage_host.resize(rid_total_nodes);}
         }
         catch(const std::bad_alloc &)
         {
@@ -1394,17 +1399,25 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                 Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
                 Kokkos::deep_copy(exec, rhost, rdev);
                 exec.fence("let_install_rid_readback");
-                for(int b = 0; b < nblocks; b++)
+                if(f_tag)
                 {
-                    const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
-                    const size_t r_base = rid_off_host[(size_t) b];
-                    const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
-                    for(int q = 0; q < cnt; q++)
+                    const int slot_lim = (n_foreign < foreign_remote_id_cap) ? n_foreign : foreign_remote_id_cap;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) if(nblocks > 1 && rid_total_nodes >= 4096)
+#endif
+                    for(int b = 0; b < nblocks; b++)
                     {
-                        const int foreign_slot = slot_start + q;
-                        if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
+                        const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
+                        if(cnt <= 0) {continue;}
+                        const size_t r_base = rid_off_host[(size_t) b];
+                        const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
+                        const int q0 = (slot_start < 0) ? -slot_start : 0;
+                        const int q1 = (slot_start + cnt > slot_lim) ? (slot_lim - slot_start) : cnt;
+                        if(q1 > q0)
                         {
-                            foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
+                            memcpy(foreign_remote_id_host + (slot_start + q0),
+                                   rid_stage_host.data() + (r_base + (size_t) q0),
+                                   (size_t)(q1 - q0) * sizeof(int));
                         }
                     }
                 }

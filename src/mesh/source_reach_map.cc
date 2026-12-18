@@ -95,6 +95,7 @@ struct TopTreeWalkNode {
 };
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<TopTreeWalkNode> g_top_walk;                 /* host-RAM snapshot of replicated top-level tree for build_own_lists() */
+double g_root_build_half_len = 0.0;                      /* build-time root half-length retained after g_top_walk is released */
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
 std::vector<float> g_covered;                            /* per particle slot: its radius at the build, rounded down; -1 = not a member then */
 std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
@@ -1109,6 +1110,7 @@ void build_now(int usable)
 #endif
         std::vector<unsigned char> aborted(g_own.size(), 0);
         const int lists = build_own_lists(per_thread, hv, aborted, t_wall0);
+        g_root_build_half_len = !g_top_walk.empty() ? g_top_walk[0].half_len : 0.0;
         std::vector<TopTreeWalkNode>().swap(g_top_walk);
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         if(ok >= 2) {
@@ -1813,6 +1815,30 @@ long long source_reach_map_own_recv_count(int query_leaf)
     if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}
     const OwnLeaf &own = g_own[(size_t) query_leaf];
     return own.recv_end - own.recv_first;
+}
+
+int source_reach_map_own_leaf_has_active_recv(int leaf, unsigned int type_mask, const SourceReachSplitPrep &prep)
+{
+    if(!g_valid || !prep.valid || g_now_ti != All.Ti_Current || leaf < 0 || leaf >= NTopleaves) {return 1;}
+    const int slot = own_slot(leaf);
+    if(slot < 0 || slot >= (int) g_own.size()) {return 1;}
+    const OwnLeaf &own = g_own[(size_t) slot];
+    for(long long idx = own.recv_first; idx < own.recv_end; idx++) {
+        const SourceReachEntry &e = g_recv[(size_t) idx];
+        const int t_leaf = e.t_leaf;
+        if(t_leaf < 0 || t_leaf >= (int) prep.remote.size()) {return 1;}
+        const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) t_leaf];
+        if(rp.fallback || !(rp.node_h > 0.0)) {continue;}
+        for(int t = 0; t < 6; t++) {
+            if((type_mask & (1u << t)) && (double) e.reach[t] >= 0.0) {return 1;}
+        }
+    }
+    return 0;
+}
+
+double source_reach_map_root_build_half_len(void)
+{
+    return g_valid ? g_root_build_half_len : 0.0;
 }
 
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],

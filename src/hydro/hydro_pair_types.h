@@ -27,10 +27,11 @@
 
 /* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
    the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
-#define HYDRO_PAIR_HYDRO_PASS         0
-#define HYDRO_PAIR_SUBSTEP_FIRST      1
-#define HYDRO_PAIR_SUBSTEP_LATER      2
-#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY 3
+#define HYDRO_PAIR_HYDRO_PASS             0
+#define HYDRO_PAIR_SUBSTEP_FIRST          1
+#define HYDRO_PAIR_SUBSTEP_LATER          2
+#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY    3
+#define HYDRO_PAIR_SUBSTEP_COOLING_REPLAY 4
 /* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
    feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
    mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
@@ -49,13 +50,29 @@
 
 /* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
  * when every enabled transport consumer reads only those cached pair scalars plus
- * current per-cell transport fields (no kernel.dp or rinv). */
+ * current per-cell transport fields (or, for !RT_EVOLVE_FLUX diffusion, canonical
+ * wrapped dp/r computed directly from P[j].Pos). */
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
     !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)) && \
     !defined(RT_EVOLVE_INTENSITIES) && \
-    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
+    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && !defined(RT_M1_SECONDORDER) && (!defined(RT_EVOLVE_FLUX) || defined(RT_ENHANCED_NUMERICAL_DIFFUSION))))
 #define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#endif
+
+/* Under TRANSPORT_SUBCYCLE_COOLING + MFM (where post-cooling Pressure/SoundSpeed require
+ * re-running the Riemann solve on every sub-step), mesh positions, masses, densities,
+ * NV_T, and VelPred are still frozen across all sub-steps: cache the 64-byte finite-volume
+ * face geometry on sub-step 0 and replay it on s > 0 (0-ULP exact, skipping kernel_main,
+ * cbrt(V_j), CellP[j].NV_T loads, compute_finitevol_faces, and zero-area/out-of-radius pairs). */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING) && \
+    defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && !defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION)
+#define HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE 1
+#endif
+
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE)
+static_assert(false, "HYDRO_PAIR_SUBSTEP_CACHED_GEOM and HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE must be mutually exclusive");
 #endif
 
 /* Compact POD caching frozen pair geometry from transport sub-step 0
@@ -63,13 +80,21 @@
  * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
  * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth).
  * Under CRFLUID_EVOLVE_SCATTERINGWAVES, vsig/r are unused and replaced by A_dot_bhat
- * + capped Alfven speeds (72 B). */
-#if !defined(COSMIC_RAY_FLUID)
+ * + capped Alfven speeds (72 B).
+ * Under HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE, caches Face_Area_Vec, Face_Area_Norm
+ * (<0 early-skip sentinel, 0 zero-face sentinel, >0 valid face), and Particle_Size_j
+ * (48 B; face_vel_i/j are recomputed from live VelPred to stay exact if radiation
+ * cooling modifies velocities). */
+#if !defined(COSMIC_RAY_FLUID) && !defined(HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE)
 #define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
 #endif
 struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
-    double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
+    double Face_Area_Norm;   /* 0.0 (or <0.0 cooling early-skip) sentinel */
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    double Particle_Size_j;
+    double pad_;             /* 48-byte alignment */
+#else
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
 #if defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
     double A_dot_bhat;       /* Face_Area_Vec . bhat from sub-step 0 */
@@ -80,8 +105,12 @@ struct transport_substep_pair_geom {
     double r;                /* kernel.r */
 #endif
     double Particle_Size_j;  /* cell size of neighbor j */
+#endif
 };
-#ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+static_assert(sizeof(struct transport_substep_pair_geom) == 48,
+              "Cooling-substep transport_substep_pair_geom must be 48 bytes");
+#elif defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY)
 static_assert(sizeof(struct transport_substep_pair_geom) == 48,
               "RT-only transport_substep_pair_geom must be 48 bytes");
 #elif defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
@@ -104,13 +133,12 @@ static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value
 #define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
 #endif
 
-/* Direct fused Kokkos kernel + cached 24-byte pair weight vector for the
- * transported-fields-only gradient refresh when neither slope-limiter extrema
- * nor in-loop Eddington-tensor differencing is active (covers MFM/MFV CR and
- * first-order M1 RT builds). */
+/* Direct fused Kokkos kernel + cached 24-byte pair weight vector (plus 1-byte
+ * pair mask & MyFloat MaxDistance under GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED)
+ * for the transported-fields-only gradient refresh across MFM/MFV CR, first-order
+ * M1 RT, FLD, and OTVET builds. */
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
-    !defined(GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED) && \
-    !defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    !(defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX))
 #define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
 #endif
 
@@ -244,7 +272,7 @@ struct transport_substep_out {
 #endif
 };
 
-#if defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
 #define TRANSPORT_SUBSTEP_COMPACT_HBM
 /* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
  * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.

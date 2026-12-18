@@ -1469,9 +1469,11 @@ void mode_b_walk_and_export_split(const double pos[3],
 }
 
 int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, double j_reach_scale,
-                                   std::vector<struct GxTopFilterNode> &out)
+                                   std::vector<struct GxTopFilterNode> &out,
+                                   double *srm_root_half_out)
 {
     out.clear();
+    if(srm_root_half_out) {*srm_root_half_out = 0.0;}
 #if defined(BOX_SHEARING) || defined(SHEARING_BOX)
     (void)search_mode; (void)supply_mask; (void)j_reach_scale;
     return -1;
@@ -1490,9 +1492,26 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
     const int oneway = (search_mode == MODE_B_SEARCH_ONEWAY) ? 1 : 0;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     if(!hv && gpu_tree_node_arrays_on_device()) {return -1;}
+    /* When source_reach_map is active for SYMMETRIC discovery, tighten remote leaves' j-side
+     * sym_h to 0 (retaining full sym_h only on fallback leaves) and include own topleaves that
+     * actually receive non-fallback SourceReachEntry records as pass-through leaves. This removes
+     * domain-wide sym_h bloat caused by giant low-density remote cells while staying 100% exact
+     * (zero false negatives; queries outside the root build cube pass via srm_root_half_out). */
+    const SourceReachSplitPrep *srm_prep = nullptr;
+    double srm_root_half = 0.0;
+    if(!oneway && srm_root_half_out && source_reach_map_tests_members()) {
+        const double rhalf = source_reach_map_root_build_half_len();
+        if(rhalf > 0.0) {
+            const SourceReachSplitPrep &sp = source_reach_map_get_split_prep(supply_mask, j_reach_scale);
+            if(sp.valid && (int)sp.remote.size() >= NTopleaves) {
+                srm_prep = &sp;
+                srm_root_half = rhalf;
+            }
+        }
+    }
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
-    static constexpr int MAX_FILTER_NODES = 16384;
+    static constexpr int MAX_FILTER_NODES = 131072;
     static constexpr int MAX_DEPTH = 64;
     bool aborted = false;
 
@@ -1523,7 +1542,7 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
         return true;
     };
 
-    /* Pre-order DFS returning true iff subtree rooted at `no` contains >=1 remote topleaf. */
+    /* Pre-order DFS returning true iff subtree rooted at `no` contains >=1 kept boundary/remote leaf. */
     auto build_rec = [&](auto &&self, int no, int depth) -> bool {
         if(aborted || depth > MAX_DEPTH || (int)out.size() >= MAX_FILTER_NODES) {aborted = true; return false;}
         double center[3] = {0, 0, 0}, nlen = 0.0, nh = 0.0;
@@ -1531,10 +1550,21 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
         if(!node_props(no, center, &nlen, &nh, &child, &sib)) {aborted = true; return false;}
         const int leaf = topleaf_map.topleaf_of(no, tree_base);
         if(leaf >= 0) {
-            if(DomainTask[leaf] == ThisTask) {return false;}
+            if(DomainTask[leaf] == ThisTask) {
+                if(!srm_prep || source_reach_map_own_leaf_has_active_recv(leaf, supply_mask, *srm_prep) == 0) {
+                    return false;
+                }
+                struct GxTopFilterNode fn;
+                fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+                fn.len = nlen; fn.sym_h = 0.0;
+                fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 1;
+                out.push_back(fn);
+                return true;
+            }
             struct GxTopFilterNode fn;
             fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
-            fn.len = nlen; fn.sym_h = nh;
+            fn.len = nlen;
+            fn.sym_h = (srm_prep && !srm_prep->remote[(size_t)leaf].fallback) ? 0.0 : nh;
             fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 1;
             out.push_back(fn);
             return true;
@@ -1548,6 +1578,7 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
 
         bool any_remote = false;
         bool conservative_remote = false;
+        double max_child_sym_h = 0.0;
         int c = child;
         int guard = 0;
         while(c >= 0 && c != sib) {
@@ -1560,7 +1591,19 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
                 int c_child = -1, c_sib = -1;
                 double dummy_c[3], dummy_l = 0, dummy_h = 0;
                 if(!node_props(c, dummy_c, &dummy_l, &dummy_h, &c_child, &c_sib)) {aborted = true; return false;}
-                if(self(self, c, depth + 1)) {any_remote = true;}
+                const size_t child_idx = out.size();
+                if(self(self, c, depth + 1)) {
+                    any_remote = true;
+                    if(srm_prep) {
+                        const struct GxTopFilterNode &ch = out[child_idx];
+                        if(ch.sym_h > max_child_sym_h) {max_child_sym_h = ch.sym_h;}
+                        /* Ensure parent box strictly encloses child box even under differential drift. */
+                        for(int ax = 0; ax < 3; ax++) {
+                            const double need_len = 2.0 * (fabs(ch.center[ax] - out[my_idx].center[ax]) + 0.5 * ch.len);
+                            if(need_len > out[my_idx].len) {out[my_idx].len = need_len;}
+                        }
+                    }
+                }
                 if(aborted) {return false;}
                 c = c_sib;
             } else if(c < pseudo_start) {
@@ -1582,19 +1625,21 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
             out.resize(my_idx + 1);
             out[my_idx].is_remote = 1;
             out[my_idx].nextnode = -1;
+            out[my_idx].sym_h = nh;
             return true;
         }
         if(!any_remote) {
             out.resize(my_idx);
             return false;
         }
+        if(srm_prep) {out[my_idx].sym_h = max_child_sym_h;}
         out[my_idx].nextnode = (int)(my_idx + 1);
         out[my_idx].sibling = (int)out.size();
         return true;
     };
 
     try {
-        out.reserve((size_t)((NTopleaves > 0 && NTopleaves < 4096) ? (NTopleaves * 2) : 1024));
+        out.reserve((size_t)((NTopleaves > 0 && NTopleaves < 65536) ? (NTopleaves * 2) : 1024));
         (void)build_rec(build_rec, tree_base, 0);
     } catch(const std::bad_alloc &) {
         out.clear();
@@ -1604,6 +1649,7 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
         out.clear();
         return -1;
     }
+    if(srm_prep && srm_root_half_out) {*srm_root_half_out = srm_root_half;}
     /* In pre-order DFS flattening, a leaf's next node is i + 1 (or -1 at end), and an internal
      * node's sibling was stamped with its subtree end index (convert == n to -1). */
     const int n = (int)out.size();

@@ -519,6 +519,7 @@ extern "C" {
 void grav_host_tree_ensure_built(int host_candidates);
 const struct GravHostTreeView *grav_host_tree_view_if_ready(void);
 int  grav_host_tree_is_active(void);
+int  grav_host_tree_has_allocated_buffer(void);
 void grav_host_tree_invalidate(void);
 void grav_host_tree_free(void);
 void grav_host_tree_sync_node(int no);

@@ -1755,11 +1755,10 @@ void cooling_parent_routine(void)
                     const double u_scale = UNIT_SPECEGY_IN_CGS;
                     using CoolTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
                     using CoolTeamMem    = CoolTeamPolicy::member_type;
-                    const Kokkos::DefaultExecutionSpace ex_b;
                     try {
                         /* Pass 1: count per-chunk thermal buckets in team shared memory. */
                         Kokkos::parallel_for("cool_bkt_count",
-                            CoolTeamPolicy(ex_b, n_chunks, kTeamSize).set_scratch_size(0, Kokkos::PerTeam(4 * sizeof(int))),
+                            CoolTeamPolicy(exec, n_chunks, kTeamSize).set_scratch_size(0, Kokkos::PerTeam(4 * sizeof(int))),
                             KOKKOS_LAMBDA(const CoolTeamMem &team) {
                                 int *s_cnt = (int *) team.team_shmem().get_shmem(4 * sizeof(int));
                                 const int t = team.team_rank();
@@ -1785,7 +1784,7 @@ void cooling_parent_routine(void)
                                 if(t < 4) {hist[t * n_chunks + c] = s_cnt[t];}
                             });
                         /* Pass 2: exclusive prefix sum over 4 * n_chunks <= 1024 entries. */
-                        Kokkos::parallel_for("cool_bkt_prefix", Kokkos::RangePolicy<>(ex_b, 0, 1),
+                        Kokkos::parallel_for("cool_bkt_prefix", Kokkos::RangePolicy<>(exec, 0, 1),
                             KOKKOS_LAMBDA(const int) {
                                 int running = 0;
                                 const int total_slots = 4 * n_chunks;
@@ -1798,7 +1797,7 @@ void cooling_parent_routine(void)
                         /* Pass 3: order-preserving chunked scatter into g_cool_act_dev. */
                         const size_t sc_bytes = (size_t)(4 + kTeamSize + kTeamSize) * sizeof(int);
                         Kokkos::parallel_for("cool_bkt_scatter",
-                            CoolTeamPolicy(ex_b, n_chunks, kTeamSize).set_scratch_size(0, Kokkos::PerTeam(sc_bytes)),
+                            CoolTeamPolicy(exec, n_chunks, kTeamSize).set_scratch_size(0, Kokkos::PerTeam(sc_bytes)),
                             KOKKOS_LAMBDA(const CoolTeamMem &team) {
                                 int *s_mem = (int *) team.team_shmem().get_shmem(sc_bytes);
                                 int *s_base = s_mem;
@@ -1837,14 +1836,17 @@ void cooling_parent_routine(void)
                                     team.team_barrier();
                                 }
                             });
-                        ex_b.fence("cool_bkt_done");
-                        if(gizmo_gpu_check_last_error("cool_bkt_scatter", n_act_b, 0) == 0) {
+                        char bkt_err[128] = "";
+                        if(peek_gpu_launch_error("cool_bkt_scatter", bkt_err, sizeof(bkt_err), nullptr)) {
+                            /* Pipelined directly into launch_cooling_pair_async on the same exec stream. */
                             cool_map = g_cool_act_dev;
                         } else {
+                            try { exec.fence("cool_bkt_launch_err"); }
+                            catch(...) {}
                             cool_map = g_cool_map_buf;
                         }
                     } catch(...) {
-                        try { ex_b.fence("cool_bkt_err"); }
+                        try { exec.fence("cool_bkt_err"); }
                         catch(...) {
                             gizmo_fatal_hard_exit_reviewed(90009003,
                                 "cooling_parent_routine: bucket sort recovery fence failed",

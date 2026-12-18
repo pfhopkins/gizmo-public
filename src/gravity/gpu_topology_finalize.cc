@@ -1097,6 +1097,11 @@ extern "C" int grav_host_tree_is_active(void)
     return grav_host_tree_view_if_ready() != NULL ? 1 : 0;
 }
 
+extern "C" int grav_host_tree_has_allocated_buffer(void)
+{
+    return (s_ght_nodes != NULL) ? 1 : 0;
+}
+
 extern "C" void grav_host_tree_ensure_built(int host_candidates)
 {
     if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {

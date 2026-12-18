@@ -101,6 +101,11 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
                                      std::vector<int> &out_leaves);
 long long source_reach_map_own_recv_count(int query_leaf);
+/* Conservative per-own-topleaf check for GPU GxTopFilterNode pruning: returns 0 ONLY when
+ * `leaf` is a known owned leaf in the valid map and has zero incoming non-fallback
+ * SourceReachEntry records matching `type_mask`; returns 1 otherwise. */
+int source_reach_map_own_leaf_has_active_recv(int leaf, unsigned int type_mask, const SourceReachSplitPrep &prep);
+double source_reach_map_root_build_half_len(void);
 
 /* Post-density update (force_update_hmax): particle i now has reach `reach` and grows at `growth_rate` (0 if its radius does
  * not drift with the divergence).  1 if the map still covers it -- its radius at the build, grown at that rate since, bounds

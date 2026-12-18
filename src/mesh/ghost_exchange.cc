@@ -2361,16 +2361,18 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         if(ActiveParticleList.size() <= (size_t)INT_MAX) {
             std::vector<struct GxTopFilterNode> top_filter;
             int n_top_filter = 0;
+            double srm_root_half = 0.0;
             if(gizmo_particle_storage_is_device_resident() != 0 && ActiveParticleList.size() >= 4096u) {
                 const double filter_j_scale = spec->j_radius_scale * safety_factor;
-                const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask, filter_j_scale, top_filter);
+                const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask, filter_j_scale, top_filter, &srm_root_half);
                 if(nf > 0) {n_top_filter = nf;}
             }
             gpu_q_ok = gizmo_gpu_build_queries_from_active(
                 ActiveParticleList.data(), (int)ActiveParticleList.size(),
                 request_mask, safety_factor,
                 &local_queries, &n_local_queries, &q_bad,
-                (n_top_filter > 0) ? top_filter.data() : NULL, n_top_filter);
+                (n_top_filter > 0) ? top_filter.data() : NULL, n_top_filter,
+                (n_top_filter > 0) ? srm_root_half : 0.0);
         }
         if(!gpu_q_ok) {
             int shadow_n = 0;

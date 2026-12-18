@@ -209,7 +209,8 @@ const ModeBTopleafMap &mode_b_topleaf_map_current(void);
  * mode_b_walk_and_export(), pruning pure-local subtrees. Returns >0 node count when valid,
  * or -1 when unavailable/disabled/empty (caller skips filter). */
 int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, double j_reach_scale,
-                                   std::vector<struct GxTopFilterNode> &out);
+                                   std::vector<struct GxTopFilterNode> &out,
+                                   double *srm_root_half_out = nullptr);
 
 /* Compact read-only host-DRAM mirror of local tree nodes, Nextnode[], and Father[] for
  * Mode-B host tree walks and host hmaxupdate when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places

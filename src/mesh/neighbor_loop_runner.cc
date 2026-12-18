@@ -9022,6 +9022,42 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
     (void)gizmo_gpu_check_last_error("nlr_mode_d_export", n, 0);
 }
 
+/* Dual exclusive scan over active_nodes[] and active_envelope_scan[] in a single pass,
+ * returning both totals directly to host without a separate bound scan, totals kernel, or D2H copy. */
+struct ModeDDualScanVal {
+    long long nodes;
+    long long bound;
+    KOKKOS_INLINE_FUNCTION ModeDDualScanVal() : nodes(0), bound(0) {}
+    KOKKOS_INLINE_FUNCTION ModeDDualScanVal(long long n, long long b) : nodes(n), bound(b) {}
+    KOKKOS_INLINE_FUNCTION void operator+=(const ModeDDualScanVal &rhs) {
+        nodes += rhs.nodes;
+        bound += rhs.bound;
+    }
+};
+
+struct ModeDDualScanFunctor {
+    using value_type = ModeDDualScanVal;
+    const int *active_nodes;
+    long long *active_node_scan;
+    long long *active_envelope_scan;
+    int        n;
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v.nodes = 0; v.bound = 0; }
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
+        dst.nodes += src.nodes;
+        dst.bound += src.bound;
+    }
+    KOKKOS_INLINE_FUNCTION void operator()(int i, value_type &sum, const bool last) const {
+        const long long vn = (i < n) ? (long long) active_nodes[i] : 0LL;
+        const long long vb = (i < n) ? active_envelope_scan[i] : 0LL;
+        if(last) {
+            active_node_scan[i]     = sum.nodes;
+            active_envelope_scan[i] = sum.bound;
+        }
+        sum.nodes += vn;
+        sum.bound += vb;
+    }
+};
+
 /* An exclusive scan of n counts into out[0..n], out[n] the total. */
 template <class Count, class Total>
 static void mode_d_exclusive_scan(const Count *counts, Total *out, int n)
@@ -9104,19 +9140,12 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         ModeDExportStep<MODE_D_EXPORT_COUNT> count;
         count.topo = topo; count.out.nodes = L.active_nodes; count.out.envelope_bound = L.active_envelope_scan;
         mode_d_export_walk(count, snapshot, N, tree, flags + MODE_D_FLAG_WALK);
-        mode_d_exclusive_scan(L.active_nodes, L.active_node_scan, N);
-        long long *bound = L.active_envelope_scan;
-        Kokkos::parallel_scan("mode_d_bound_scan", Kokkos::RangePolicy<>(0, N + 1), KOKKOS_LAMBDA(int i, long long &sum, const bool last) {
-            const long long v = (i < N) ? bound[i] : 0;
-            if(last) {bound[i] = sum;}
-            sum += v;
-        });
         {
-            long long *info = L.round_info; const long long *nscan = L.active_node_scan;
-            Kokkos::parallel_for("mode_d_totals", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
-                info[MODE_D_ROUND_TOTAL_BOUND] = bound[N]; info[MODE_D_ROUND_TOTAL_RECORDS] = nscan[N];
-            });
-            mode_d_copy_to_host(totals, L.round_info + MODE_D_ROUND_TOTAL_BOUND, sizeof(totals));
+            ModeDDualScanVal dual_tot;
+            const ModeDDualScanFunctor scan_fn{L.active_nodes, L.active_node_scan, L.active_envelope_scan, N};
+            Kokkos::parallel_scan("mode_d_dual_scan", Kokkos::RangePolicy<>(0, N + 1), scan_fn, dual_tot);
+            totals[0] = dual_tot.bound;
+            totals[1] = dual_tot.nodes;
             gizmo_gpu_check_last_error("nlr_mode_d_build_and_totals", N);
         }
         const long long want = (totals[0] < L.plan.arena_capacity_limit) ? totals[0] : L.plan.arena_capacity_limit;
@@ -9525,10 +9554,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             if(!X.errors_seen() && n_rec > 0) {
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
+                mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
+                if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
+                if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
             }
-            mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
-            if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
-            if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
         a_begin = a_end;
         /* the round's end: everyone done, or a stop raised anywhere */
@@ -9695,28 +9724,18 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                 drv.mode_a_cached_gnl[sg] = gpu_neighbor_list_t{};
             }
         } else {
-        const size_t radii_oversized_bytes = (size_t) n_compacted * sizeof(double);
-        double *radii_oversized_uvm = (double *) nlr_shared_alloc_bytes(radii_oversized_bytes, "modea_radii");
-        if (radii_oversized_uvm != NULL) {
-        for (int k = 0; k < n_compacted; k++) radii_oversized_uvm[k] = radii_buffered_host_build[k];
-
         gpu_ngb_list_build(drv.ctx.P, drv.ctx.num_total,
                            active_particle_indices_host_build.data(), n_compacted,
                            Spec::search_mode,
                            (int)sgr.j_type_bitmask,
                            &drv.mode_a_cached_gnl[sg], sidx,
-                           1.0, radii_oversized_uvm, nullptr, Spec::loop_name,
+                           1.0, radii_buffered_host_build.data(), nullptr, Spec::loop_name,
                            nlr_spec_symmetric_j_radius_scale<Spec>(),
                            Spec::radius_policy);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_oversized_uvm);
         /* A build that ran out of memory hands back the empty list and has already
          * asked for the stop. Its row index is absent, which is exactly what the
          * kernel below reads first, so the CSR must not be marked valid. */
         listed = (drv.mode_a_cached_gnl[sg].d_active != nullptr);
-        } else {
-            nlr_stop_no_staging_memory(Spec::loop_name, "the oversized per-active search radii",
-                                       radii_oversized_bytes);
-        }
         }   /* list built here */
         if (listed) {
 

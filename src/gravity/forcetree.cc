@@ -909,6 +909,13 @@ let_build_attempt:
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         if(!not_whole_tree_any && pseudo_ok) {
             mode_b_host_tree_build();
+            /* When host-resident storage has already engaged GravHostTreeView on an earlier
+             * step, refresh it eagerly on every rank in parallel right after treebuild so the
+             * first post-build tiny-N host gravity walk does not serialize rank-by-rank packs
+             * into treeimbal. Never allocates new pinned memory on runs without host walks. */
+            if(!gizmo_particle_storage_is_device_resident() && grav_host_tree_has_allocated_buffer()) {
+                grav_host_tree_ensure_built(32);
+            }
         }
         if(preserve_shadow && !not_whole_tree_any && pseudo_ok) {
             host_walk_shadow_validate_count(ghost_get_num_local());

@@ -654,6 +654,9 @@ static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
+static unsigned char *g_substep_grad_mask = NULL;
+static MyFloat *g_substep_grad_maxdist = NULL;
+static int g_substep_grad_maxdist_rows = 0;
 static int g_substep_run_on_host = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
 static int *g_level_gradient_neighbors = nullptr;
@@ -700,13 +703,17 @@ static void transport_substep_cache_release(void)
     hydro_substep_dev_cache_release();
     if(g_substep_run_on_host) {
         if(g_substep_grad_weights) {free(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+        if(g_substep_grad_mask)    {free(g_substep_grad_mask);    g_substep_grad_mask = NULL;}
+        if(g_substep_grad_maxdist) {free(g_substep_grad_maxdist); g_substep_grad_maxdist = NULL;}
         if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
         if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
     } else {
-        if(g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig) {
+        if(g_substep_grad_weights || g_substep_grad_mask || g_substep_grad_maxdist || (g_substep_geom_active && g_substep_geom) || g_substep_vsig) {
             gizmo_gpu_fence_device();
         }
         if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+        if(g_substep_grad_mask)    {gizmo_gpu_free_device_unfenced(g_substep_grad_mask);    g_substep_grad_mask = NULL;}
+        if(g_substep_grad_maxdist) {gizmo_gpu_free_device_unfenced(g_substep_grad_maxdist); g_substep_grad_maxdist = NULL;}
         g_substep_geom = NULL;
         if(g_substep_geom_dev_pool &&
            (size_t)g_substep_geom_dev_cap * sizeof(struct transport_substep_pair_geom) > GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES) {
@@ -717,6 +724,7 @@ static void transport_substep_cache_release(void)
         if(g_substep_vsig) {gizmo_gpu_free_device_unfenced(g_substep_vsig); g_substep_vsig = NULL;}
     }
     g_substep_grad_weight_pairs = 0;
+    g_substep_grad_maxdist_rows = 0;
     g_substep_geom_pairs = 0;
     g_substep_geom_active = 0;
     g_substep_run_on_host = 0;
@@ -798,10 +806,8 @@ static void transport_substep_cache_acquire(void)
     size_t prior_cache_bytes = 0;
     (void)n_pairs_later; (void)staging_overflow; (void)substep_staging; (void)prior_cache_bytes;
 
-#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) || defined(HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE)
     if(All.Transport_Subcycle_N > 1) {
-#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
-    {
         struct GeomAcqGuard {
             int &flag;
             explicit GeomAcqGuard(int &f) : flag(f) { flag = 1; }
@@ -868,14 +874,12 @@ static void transport_substep_cache_acquire(void)
         }
     }
 #endif
-#ifdef GALSF
-    if(!g_substep_geom_active) {
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
+    if(All.Transport_Subcycle_N > 1 && !g_substep_geom_active) {
         transport_substep_vsig_acquire();
         if(g_substep_vsig && !g_substep_run_on_host && pairs <= max_sz / sizeof(double)) {
             prior_cache_bytes = pairs * sizeof(double);
         }
-    }
-#endif
     }
 #endif
 
@@ -883,7 +887,20 @@ static void transport_substep_cache_acquire(void)
     if(All.Transport_Subcycle_N > 1) {
         const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
         int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_w) ? 1 : 0;
-        const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_grad_pair_weight));
+        const size_t nbytes_w = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_grad_pair_weight));
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+        const size_t nbytes_m = overflow ? 0 : (size_t)n_pairs_later;
+        const size_t nbytes_d = (n_rows_later > 0) ? ((size_t)n_rows_later * sizeof(MyFloat)) : 0;
+#else
+        const size_t nbytes_m = 0;
+        const size_t nbytes_d = 0;
+#endif
+        size_t nbytes = nbytes_w;
+        if(!overflow && (nbytes_m > max_sz - nbytes || nbytes_d > max_sz - (nbytes + nbytes_m))) {
+            overflow = 1;
+        } else {
+            nbytes += nbytes_m + nbytes_d;
+        }
         size_t req_bytes = 0;
         if(!overflow) {
             if(nbytes > max_sz - substep_staging || nbytes + substep_staging > max_sz - prior_cache_bytes) {
@@ -898,23 +915,48 @@ static void transport_substep_cache_acquire(void)
             if(n_pairs_later == 0) {
                 got = 1;
             } else if(g_substep_run_on_host) {
-                g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(nbytes);
+                g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(nbytes_w);
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+                if(g_substep_grad_weights) {g_substep_grad_mask = (unsigned char *) malloc(nbytes_m);}
+                if(g_substep_grad_mask && nbytes_d > 0) {g_substep_grad_maxdist = (MyFloat *) malloc(nbytes_d);}
+                got = (g_substep_grad_weights != NULL && g_substep_grad_mask != NULL && (nbytes_d == 0 || g_substep_grad_maxdist != NULL)) ? 1 : 0;
+#else
                 got = (g_substep_grad_weights != NULL) ? 1 : 0;
+#endif
             } else if(gizmo_device_has_room(req_bytes, 0.5)) {
                 g_substep_grad_weights = (struct transport_grad_pair_weight *)
-                    gizmo_gpu_alloc_device(nbytes, "transport_grad_weights");
+                    gizmo_gpu_alloc_device(nbytes_w, "transport_grad_weights");
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+                if(g_substep_grad_weights) {
+                    g_substep_grad_mask = (unsigned char *) gizmo_gpu_alloc_device(nbytes_m, "transport_grad_mask");
+                }
+                if(g_substep_grad_mask && nbytes_d > 0) {
+                    g_substep_grad_maxdist = (MyFloat *) gizmo_gpu_alloc_device(nbytes_d, "transport_grad_maxdist");
+                }
+                got = (g_substep_grad_weights != NULL && g_substep_grad_mask != NULL && (nbytes_d == 0 || g_substep_grad_maxdist != NULL)) ? 1 : 0;
+#else
                 got = (g_substep_grad_weights != NULL) ? 1 : 0;
+#endif
             }
         }
         int all_got = 0;
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {
             g_substep_grad_weight_pairs = n_pairs_later;
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+            g_substep_grad_maxdist_rows = (n_pairs_later > 0) ? n_rows_later : 0;
+#endif
             if(!g_substep_run_on_host) {prior_cache_bytes += nbytes;}
-        } else if(g_substep_grad_weights) {
-            if(g_substep_run_on_host) {free(g_substep_grad_weights);}
-            else                      {gizmo_gpu_free_device(g_substep_grad_weights);}
-            g_substep_grad_weights = NULL;
+        } else {
+            if(g_substep_run_on_host) {
+                if(g_substep_grad_weights) {free(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+                if(g_substep_grad_mask)    {free(g_substep_grad_mask);    g_substep_grad_mask = NULL;}
+                if(g_substep_grad_maxdist) {free(g_substep_grad_maxdist); g_substep_grad_maxdist = NULL;}
+            } else {
+                if(g_substep_grad_weights) {gizmo_gpu_free_device(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+                if(g_substep_grad_mask)    {gizmo_gpu_free_device(g_substep_grad_mask);    g_substep_grad_mask = NULL;}
+                if(g_substep_grad_maxdist) {gizmo_gpu_free_device(g_substep_grad_maxdist); g_substep_grad_maxdist = NULL;}
+            }
         }
     }
 #endif
@@ -1713,7 +1755,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(!g_transport_substep_flush_failed) {
         hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
                                           g_substep_grad_weights, g_substep_grad_weight_pairs,
-                                          g_substep_run_on_host);
+                                          g_substep_run_on_host,
+                                          g_substep_grad_mask, g_substep_grad_maxdist,
+                                          g_substep_grad_maxdist_rows);
         tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_grad);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     }
@@ -1774,6 +1818,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    else if(transport_sub > 0 && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) {
+        substep_mode = HYDRO_PAIR_SUBSTEP_COOLING_REPLAY;
+    }
+#endif
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     else if(transport_sub > 0) {
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
@@ -1849,7 +1898,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             : (struct hydro_data_out *) mymalloc("transport_hydro_out",
                 (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
-        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_COOLING_REPLAY) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
             hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);
@@ -1912,7 +1961,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_now);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
-        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_COOLING_REPLAY) {
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
         }
