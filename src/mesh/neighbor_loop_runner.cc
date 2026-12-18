@@ -1166,6 +1166,7 @@ struct ModeBNeighborIndexCache {
     std::vector<size_t> row_offsets;
     std::vector<int> pair_slots;
     std::vector<int> unique_indices;
+    size_t last_local_pairs = 0;
 
     int find_slot(int j) const
     {
@@ -1179,9 +1180,10 @@ struct ModeBNeighborIndexCache {
     }
 
     template<typename GetCandSpan>
-    bool build(int n, int local_count, const GetCandSpan& get_cands)
+    bool build(int n, int local_count, const GetCandSpan& get_cands, bool allow_gpu_pack = false)
     {
-        if(n < 16 || local_count <= 0) {return false;}
+        last_local_pairs = 0;
+        if(n < (allow_gpu_pack ? 1 : 16) || local_count <= 0) {return false;}
         size_t total_pairs = 0;
         for(int aa = 0; aa < n; ++aa) {total_pairs += (size_t)std::max(0, get_cands(aa).second);}
         if(total_pairs < 4096u) {return false;}
@@ -1227,7 +1229,10 @@ struct ModeBNeighborIndexCache {
             }
         }
         row_offsets[n] = pair_slots.size();
-        const bool reuse_ok = !unique_indices.empty() && local_pairs >= 2 * unique_indices.size();
+        last_local_pairs = local_pairs;
+        const bool host_reuse_ok = (n >= 16) && !unique_indices.empty() && local_pairs >= 2 * unique_indices.size();
+        const bool gpu_gather_ok = allow_gpu_pack && unique_indices.size() >= 1024u;
+        const bool reuse_ok = host_reuse_ok || gpu_gather_ok;
         if(!reuse_ok && table.capacity() > ((size_t)1 << 16)) {
             std::vector<HashSlot>().swap(table);
             std::vector<int>().swap(pair_slots);
@@ -1276,9 +1281,9 @@ struct ModeBNeighborEntries {
             const bool grow_entries = dev_entries.extent(0) < unique.size();
             const size_t bytes = unique.size() * ((grow_indices ? sizeof(int) : 0) + (grow_entries ? sizeof(Entry) : 0));
             if(bytes && !gizmo_device_has_room(bytes, 0.5)) {return nullptr;}
-            GIZMO_GPU_ENSURE_ALL_FRESH();
             const Exec exec;
             try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
                 if(pinned.extent(0) < unique.size()) {
                     pinned = decltype(pinned)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_entries"), count);
                 }
@@ -1565,20 +1570,21 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
         }
         /* The shared cache must stay outside OpenMP regions, including serialized ones.
          * Keep ForceSerialReference local epochs without a retained snapshot on the direct evaluator. */
-        if(N >= 2 && eval_policy != EvalOMPPolicy::ForceSerialReference &&
+        if(N >= 1 && eval_policy != EvalOMPPolicy::ForceSerialReference &&
 #ifdef _OPENMP
            !omp_in_parallel() && omp_get_level() == 0 &&
 #endif
            ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
             auto& cache = mode_b_neighbor_indices;
             auto& entries = mode_b_neighbor_entries<Entry>;
+            const bool allow_gpu_pack = !gizmo_gpu_default_space_is_host();
             const Entry *packed = nullptr;
             try {
-                if(cache.build(N, std::min(ghost_get_num_local(), ctx.num_total), get_cands)) {
+                if(cache.build(N, std::min(ghost_get_num_local(), ctx.num_total), get_cands, allow_gpu_pack)) {
                     const auto& unique = cache.unique_indices;
                     const int count = (int)unique.size();
                     packed = entries.template pack_device<Spec>(ctx, unique);
-                    if(!packed && count > 0) {
+                    if(!packed && count > 0 && N >= 16 && cache.last_local_pairs >= 2 * unique.size()) {
                         if(entries.host.size() < unique.size()) {entries.host.resize(count);}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(eval_policy == EvalOMPPolicy::AllowProduction && gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, count))

@@ -277,7 +277,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             vrel = (fabs(vrel_dot) / sqrt(bmag2)) / scalars.common.cf_atime;
         }
 #endif
-        const struct gas_cell_data *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
+        const Cell *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
         double vbound = sink_vesc_gpu(neighbor_particle, kc_ptr, active.mass, dr_code, ags_h_i);
         if(vrel < vbound) {
             double local_sink_radius = scalars.sink_radius_grav;
@@ -354,9 +354,11 @@ struct SinkEnv1Spec {
     using AccumData     = struct sink_env_gpu_out;
     using DeviceContext = SinkEnv1DeviceContext;        /* file-scope struct above */
 
-#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
-    /* Capture and disk estimators use the live gas and particle methods. The cached
-     * path covers the environment sums and flag writes with this compact input. */
+#if (SINK_GRAVACCRETION != 8)
+    /* Compact cached neighbor input for Mode B host walks over HBM-resident particles
+     * (including SINK_GRAVCAPTURE_GAS / FIRE_BHS / STARFORGE builds). Captures every
+     * P[j]/CellP[j] field read by sink_env1_pair_kernel and sink capture helpers so one
+     * coalesced GPU gather replaces scattered CPU->HBM C2C pointer chases. */
     struct ModeBCacheEntry {
         Vec3<MyDouble> Pos, Vel;
         MyDouble Mass;
@@ -365,10 +367,49 @@ struct SinkEnv1Spec {
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         MyIDType ID;
 #endif
+#ifdef SINK_GRAVCAPTURE_GAS
+        MyIDType SwallowID;
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+        MyFloat ForceSoftening;
+        MyFloat NumNgb;
+        KOKKOS_INLINE_FUNCTION double Get_Particle_Size() const {
+#if (NUMDIMS == 1)
+            return 2.00000 * KernelRadius / NumNgb;
+#elif (NUMDIMS == 2)
+            return 1.77245 * KernelRadius / NumNgb;
+#else
+            return 1.61199 * KernelRadius / NumNgb;
+#endif
+        }
+#endif
+#if defined(GRAIN_FLUID) && (defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS))
+        MyFloat Gas_Density;
+#endif
+#if defined(MAGNETIC) && defined(GRAIN_LORENTZFORCE)
+        Vec3<MyFloat> Gas_B;
+#endif
+#endif
         struct Gas {
             MyDouble InternalEnergy;
 #ifdef SINK_OUTPUT_MOREINFO
             MyFloat Sfr;
+#endif
+#ifdef SINK_GRAVCAPTURE_GAS
+            MyDouble Density;
+            MyDouble Pressure;
+            MyFloat Gamma;
+#ifdef MAGNETIC
+            MyDouble Mass;
+            Vec3<MyFloat> BPred;
+#endif
+            KOKKOS_INLINE_FUNCTION double Alfven_speed() const {
+#ifdef MAGNETIC
+                double fac = Density / Mass;
+                double bmag = ((BPred * fac) * All.cf_a2inv).norm_sq();
+                if(bmag > 0) {return sqrt(bmag / (MIN_REAL_NUMBER + Density * All.cf_a3inv));}
+#endif
+                return 0;
+            }
 #endif
         } gas;
         bool has_gas;
@@ -378,7 +419,7 @@ struct SinkEnv1Spec {
     struct NeighborData {
         struct particle_data *neighbor_particle;   /* live j-side write target */
         const struct gas_cell_data *neighbor_cell;
-#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+#if (SINK_GRAVACCRETION != 8)
         const ModeBCacheEntry *cached = nullptr;
 #endif
     };
@@ -506,7 +547,7 @@ struct SinkEnv1Spec {
         return neighbor;
     }
 
-#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+#if (SINK_GRAVACCRETION != 8)
     KOKKOS_INLINE_FUNCTION
     static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
     {
@@ -519,11 +560,34 @@ struct SinkEnv1Spec {
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         entry.ID = pj.ID;
 #endif
+#ifdef SINK_GRAVCAPTURE_GAS
+        entry.SwallowID = pj.SwallowID;
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+        entry.ForceSoftening = pj.ForceSoftening;
+        entry.NumNgb = pj.NumNgb;
+#endif
+#if defined(GRAIN_FLUID) && (defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS))
+        entry.Gas_Density = pj.Gas_Density;
+#endif
+#if defined(MAGNETIC) && defined(GRAIN_LORENTZFORCE)
+        entry.Gas_B = pj.Gas_B;
+#endif
+#endif
         entry.has_gas = ctx.CellP && pj.Type == 0;
         if(entry.has_gas) {
-            entry.gas.InternalEnergy = ctx.CellP[j].InternalEnergy;
+            const auto& cj = ctx.CellP[j];
+            entry.gas.InternalEnergy = cj.InternalEnergy;
 #ifdef SINK_OUTPUT_MOREINFO
-            entry.gas.Sfr = ctx.CellP[j].Sfr;
+            entry.gas.Sfr = cj.Sfr;
+#endif
+#ifdef SINK_GRAVCAPTURE_GAS
+            entry.gas.Density = cj.Density;
+            entry.gas.Pressure = cj.Pressure;
+            entry.gas.Gamma = cj.Gamma;
+#ifdef MAGNETIC
+            entry.gas.Mass = cj.Mass;
+            entry.gas.BPred = cj.BPred;
+#endif
 #endif
         }
     }
@@ -555,7 +619,7 @@ struct SinkEnv1Spec {
                             NoScatter& /*scatter*/,
                             const CallScalars& cs)
     {
-#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+#if (SINK_GRAVACCRETION != 8)
         if(const auto *entry = neighbor.cached) {
             evaluate_neighbor(active, *entry, entry->has_gas ? &entry->gas : nullptr,
                               neighbor.neighbor_particle, accum, cs);

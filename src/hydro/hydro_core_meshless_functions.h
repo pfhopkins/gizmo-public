@@ -542,8 +542,10 @@ void hydro_core_meshless_compute_pair(
 
 #ifdef GENERAL_RELATIVITY
 #define HYDRO_CORE_RIEMANN_SOLVER(ptl) gr_riemann_solver(Riemann_vec, &Riemann_out, n_unit, gr_limiter)
+#elif defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(EOS_ELASTIC)
+#define HYDRO_CORE_RIEMANN_SOLVER(ptl) Riemann_solver<IsSubstep>(Riemann_vec, &Riemann_out, n_unit, (ptl))
 #else
-#define HYDRO_CORE_RIEMANN_SOLVER(ptl) Riemann_solver(Riemann_vec, &Riemann_out, n_unit, (ptl))
+#define HYDRO_CORE_RIEMANN_SOLVER(ptl) Riemann_solver<false>(Riemann_vec, &Riemann_out, n_unit, (ptl))
 #endif
     HYDRO_CORE_RIEMANN_SOLVER(press_tot_limiter);
     if((Riemann_out.P_M < 0) || (isnan(Riemann_out.P_M)) || (Riemann_out.P_M > 1.4 * press_tot_limiter))

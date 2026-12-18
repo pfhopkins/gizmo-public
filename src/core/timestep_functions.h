@@ -1215,7 +1215,7 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 /* These builds use host-only physics, shared state or a non-idempotent update
  * before the integer-timeline checks. Keep their full host assignment. */
 #if !defined(FORCE_EQUAL_TIMESTEPS) \
-    && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
+    && !defined(CBE_INTEGRATOR_OWN_MESH) \
     && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_TIMESTEP_DEVICE_SUPPORTED
@@ -1501,16 +1501,49 @@ static KOKKOS_INLINE_FUNCTION double timestep_radiation_transport(int p, double 
 }
 #endif
 
+#ifdef SUPER_TIMESTEP_DIFFUSION
+/* Host-evaluated super-timestepping stage denominators shared verbatim with device kernels so
+ * host and GPU never disagree by 1 ULP across libm cos() implementations. */
+struct SuperTimestepDenoms {
+    static constexpr int N_SUBSTEPS = 5;
+    double denom[N_SUBSTEPS];
+};
+static inline SuperTimestepDenoms make_super_timestep_denoms(void)
+{
+    SuperTimestepDenoms s = {};
+    const double nu_substeps = 0.04;
+    for(int j = 0; j < SuperTimestepDenoms::N_SUBSTEPS; ++j) {
+        const double j_p_super = (double)(j + 1);
+        s.denom[j] = (nu_substeps + 1.0) + (nu_substeps - 1.0) * cos(M_PI * (2.0 * j_p_super - 1.0) / (2.0 * (double)SuperTimestepDenoms::N_SUBSTEPS));
+    }
+    return s;
+}
+#endif
+
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
                                       double dt_displacement, double dt_turb_driving,
-                                      particle_data *pp, gas_cell_data *cell)
+                                      particle_data *pp, gas_cell_data *cell
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                                      , uint64_t active_bins_mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                                      , SuperTimestepDenoms super_denoms
+#endif
+#endif
+                                      )
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     (void) dt_turb_driving;
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    (void) active_bins_mask;
+#endif
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
+#if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
+    const int old_super_j = (pp[p].Type == 0) ? cell[p].Super_Timestep_j : 0;
+    const MyFloat old_super_dt = (pp[p].Type == 0) ? cell[p].Super_Timestep_Dt_Explicit : (MyFloat)0;
+#endif
 #ifdef TRANSPORT_SUBCYCLE
     if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = MAX_REAL_NUMBER;}
 #endif
@@ -2212,13 +2245,22 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef SUPER_TIMESTEP_DIFFUSION
             /* now use the timestep information above to limit the super-stepping timestep */
             {
-                int N_substeps = 5; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
-                double nu_substeps = 0.04; /*!< damping parameter (0<nu<1), optimal behavior around ~1/sqrt[N_substeps] */
+                const int N_substeps = SuperTimestepDenoms::N_SUBSTEPS; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
+#ifndef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                static const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
 
                 /*!< pre-calculate the multipliers needed for the super-timestep sub-step */
                 if(cell[p].Super_Timestep_j == 0) {cell[p].Super_Timestep_Dt_Explicit = dt_superstep_explicit;} // reset dt_explicit //
-                double j_p_super = (double)(cell[p].Super_Timestep_j + 1);
-                double dt_superstep = cell[p].Super_Timestep_Dt_Explicit / ((nu_substeps+1) + (nu_substeps-1) * cos(M_PI * (2*j_p_super - 1) / (2*(double)N_substeps)));
+                const int j_idx = cell[p].Super_Timestep_j;
+                double dt_superstep = 0.0;
+                if(j_idx >= 0 && j_idx < N_substeps) {
+                    dt_superstep = cell[p].Super_Timestep_Dt_Explicit / super_denoms.denom[j_idx];
+                } else {
+                    const double nu_substeps = 0.04;
+                    const double j_p_super = (double)(j_idx + 1);
+                    dt_superstep = cell[p].Super_Timestep_Dt_Explicit / ((nu_substeps+1) + (nu_substeps-1) * cos(M_PI * (2*j_p_super - 1) / (2*(double)N_substeps)));
+                }
 
                 double dt_touse = dt_superstep;
                 if((dt <= dt_superstep)||(cell[p].Super_Timestep_j > 0))
@@ -2238,12 +2280,17 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     if(ti_step>=TIMEBASE) {ti_step=TIMEBASE-1;}
                     while(ti_min > ti_step) {ti_min >>= 1;}  /* make it a power 2 subdivision */
                     ti_step = ti_min;
-                    /* now turn it into a timebin */
-                    int bin = get_timestep_bin(ti_step);
+                    /* now turn it into a timebin (ti_step is a power of 2 in [2, TIMEBASE/2]) */
+                    int bin = 0;
+                    for(integertime ts_bin = ti_step; ts_bin > 1; ts_bin >>= 1) {++bin;}
                     int binold = pp[p].TimeBin;
                     if(bin > binold)  /* timestep wants to increase: check whether it wants to move into a valid timebin */
                     {
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                        while(((active_bins_mask >> bin) & 1ULL) == 0 && bin > binold) {bin--;} /* make sure the new step is synchronized */
+#else
                         while(TimeBinActive[bin] == 0 && bin > binold) {bin--;} /* make sure the new step is synchronized */
+#endif
                     }
                     /* now convert this -back- to a physical timestep */
                     double dt_allowed = GET_INTEGERTIME_FROM_TIMEBIN(bin) * unit_integertime_in_physical(-1, pp);
@@ -2350,6 +2397,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         if(dt > dt_star) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             pp[p].TimestepDilationFactor = old_dilation;
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+            if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
 #endif
             return -1;
         }
@@ -2523,6 +2573,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
 #endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
+#endif
         return -1;  /* replay this particle on the host for the diagnostic and stop policy */
 #else
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
@@ -2586,6 +2639,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
 #endif
         return -1;
 #else

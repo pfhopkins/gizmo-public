@@ -642,6 +642,10 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
      * reductions in HII_heating_singledomain(). */
     gpu_neighbor_list_t gnl = {};
     gpu_hii_filtered_cands_t hii_filtered = {};
+    struct HiiFilteredGuard {
+        gpu_hii_filtered_cands_t *ptr;
+        ~HiiFilteredGuard() { gpu_ngb_filter_hii_free(ptr); }
+    } hii_filtered_guard{&hii_filtered};
     int used_gpu_filter = 0;
     int arena_acquired = 0;
     try {
@@ -673,7 +677,8 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
              * to raw D2H copy for tiny pair counts or host-only Kokkos builds. */
             /* Tracking an ionized cell is equivalent to the shared eligibility check
              * when the stored delay is positive, including in CHIMES. */
-            if(gnl.total_pairs >= 4096 && gizmo_particle_storage_is_device_resident()) {
+            if(gnl.total_pairs >= 4096 &&
+               (gizmo_particle_storage_is_device_resident() || gizmo_gpu_memory_is_host_coherent())) {
                 const double delay_cap = 10. / UNIT_TIME_IN_MYR;
                 const bool positive_delays = std::all_of(src.begin(), src.end(), [delay_cap](const HIISourcePrep& a) {
                     return (MyFloat)DMIN(a.dt, delay_cap) > 0;
@@ -686,11 +691,23 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
             }
         }
         const int64_t *cand_offsets = used_gpu_filter ? hii_filtered.offsets : gnl.offsets;
-        if(!used_gpu_filter && gnl.total_pairs > 0) {
-            gnl_neighbors_host.resize((size_t)gnl.total_pairs);
-            gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+        int64_t        cand_total   = used_gpu_filter ? hii_filtered.total_cands : gnl.total_pairs;
+        if(!used_gpu_filter && cand_total > 0) {
+            if(gizmo_controlled_stop_local_reason() != NULL) {
+                /* Filter requested a controlled stop on a faulted GPU context; do not issue a new
+                 * raw CSR device-to-host copy that could throw before the collective HII reduction. */
+                cand_total = 0;
+            } else {
+                try {
+                    gnl_neighbors_host.resize((size_t)gnl.total_pairs);
+                    gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+                } catch(const std::exception &) {
+                    gizmo_request_controlled_stop(90001021, "hii_gpu_path: raw CSR copy failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    cand_total = 0;
+                }
+            }
         }
-        const int64_t  cand_total   = used_gpu_filter ? hii_filtered.total_cands : gnl.total_pairs;
 
         /* Prepare per-source candidates in parallel across OpenMP threads into per-thread
          * flat arenas (avoiding num_src heap allocations), then run the sequential greedy
@@ -730,8 +747,17 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                         const int nl_n = (int) (nl_end - nl_start);
                         auto& span = prepared[(size_t) aa];
                         if(used_gpu_filter) {
-                            span.count = hii_prepare_source_cands_flat(src[aa], hii_filtered.cands + nl_start, nl_n);
-                            span.valid = span.count >= 0;
+                            const signed char st = hii_filtered.row_status ? hii_filtered.row_status[aa] : (signed char)0;
+                            if(st > 0) {
+                                span.count = nl_n;
+                                span.valid = 1;
+                            } else if(st < 0) {
+                                span.count = -1;
+                                span.valid = 0;
+                            } else {
+                                span.count = hii_prepare_source_cands_flat(src[aa], hii_filtered.cands + nl_start, nl_n);
+                                span.valid = span.count >= 0;
+                            }
                         } else {
                             hii_prepare_source_cands_flat(src[aa], gnl_neighbors_host.data() + nl_start, nl_n,
                                                           local_count, uion, tid, thr_arenas[(size_t) tid], span);
@@ -759,8 +785,15 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                 /* Supply the untouched CSR row for qsort ties and the legacy non-finite-density
                  * check. Copy the raw CSR only when preparation actually needs that fallback. */
                 if(gnl_neighbors_host.empty()) {
-                    gnl_neighbors_host.resize((size_t)gnl.total_pairs);
-                    gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+                    if(gizmo_controlled_stop_local_reason() != NULL) {break;}
+                    try {
+                        gnl_neighbors_host.resize((size_t)gnl.total_pairs);
+                        gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+                    } catch(const std::exception &) {
+                        gizmo_request_controlled_stop(90001021, "hii_gpu_path: fallback raw CSR copy failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                        break;
+                    }
                 }
                 const int64_t begin = gnl.offsets[aa], end = gnl.offsets[aa + 1];
                 cand_buf.clear();

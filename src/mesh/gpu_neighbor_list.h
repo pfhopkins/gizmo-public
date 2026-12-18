@@ -386,9 +386,11 @@ struct gpu_hii_cand_t {
 static_assert(sizeof(gpu_hii_cand_t) == 32, "HII candidate transfer layout");
 
 struct gpu_hii_filtered_cands_t {
-    int64_t        *offsets; /* host [num_src + 1] */
-    gpu_hii_cand_t *cands;   /* host [total_cands], in original walk order */
+    int64_t        *offsets;    /* host [num_src + 1] */
+    gpu_hii_cand_t *cands;      /* host [total_cands], exact r2 <= R_for_NL^2 */
+    signed char    *row_status; /* host [num_src]: 1=ready/sorted, 0=needs host sort, -1=density tie fallback */
     int64_t         total_cands;
+    int             borrowed_pool;
 };
 
 /* Returns 1 for a device-filtered list of local, initially eligible gas cells.

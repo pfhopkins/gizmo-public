@@ -3041,8 +3041,12 @@ struct GpuGravPacketWalk {
                 }
                 team.team_barrier();
                 if(t == 0) {ctr[DEVICE_PACKET_CTR_RECORDS] = 0;}
+                team.team_barrier();
             }
-            team.team_barrier();
+            /* trav.round_boundary() and the flush block above both end with team_barrier(),
+             * so ctr[FAILED], ctr[DONE], and ctr[RECORDS] are already published to all lanes.
+             * The trailing barrier is the required WAR guard before any lane re-enters walk()
+             * and writes ctr[FAILED] / ctr[RECORDS] for the next round. */
             if(ctr[DEVICE_PACKET_CTR_FAILED]) {break;}
             if(ctr[DEVICE_PACKET_CTR_DONE]) {break;}
             team.team_barrier();

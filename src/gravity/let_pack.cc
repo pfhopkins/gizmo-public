@@ -3579,6 +3579,12 @@ pack_oom_bail:
 static struct LETPackContext *g_pack_dest = NULL;
 static int g_pack_dest_n = 0;
 
+/* Prior-build per-own-topleaf packed work estimate (keyed on exact own_topleaves layout) so run
+ * splitting balances nuclear-zoom hot core leaves instead of raw particle count alone. */
+static std::vector<long long> g_let_topleaf_work;
+static std::vector<int>       g_let_topleaf_work_leaves;
+static int g_let_topleaf_work_ntopleaves = 0;
+
 /* A run of own top leaves packed for one destination, kept until the destination's runs are joined. */
 struct LETPackRun {
     int dest, k0, k1, n, hcnt, hcap, failed, leased_pool;
@@ -3615,11 +3621,17 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         memset(nd + g_pack_dest_n, 0, (size_t)(n_dest_in - g_pack_dest_n) * sizeof(struct LETPackContext));
         g_pack_dest = nd; g_pack_dest_n = n_dest_in;
     }
-    /* runs per destination: about four per worker over the subset, never more than the top leaves; split by particle
-     * count so the runs carry similar work */
-    int per_dest = (4 * n_workers + n_dest_in - 1) / n_dest_in;
+    /* runs per destination: about eight per worker over the subset, never more than the top leaves;
+     * split by prior-build per-topleaf packed work (falling back to particle count) so nuclear-zoom
+     * hot core leaves balance evenly across OpenMP workers without changing wire order. */
+    int per_dest = (8 * n_workers + n_dest_in - 1) / n_dest_in;
     if(per_dest > n_own) {per_dest = n_own;}
     if(per_dest < 1) {per_dest = 1;}
+    const bool have_prior_work = (!optional_split && n_own > 0 &&
+                                  g_let_topleaf_work_ntopleaves == NTopleaves &&
+                                  (int) g_let_topleaf_work.size() == n_own &&
+                                  (int) g_let_topleaf_work_leaves.size() == n_own &&
+                                  memcmp(g_let_topleaf_work_leaves.data(), own_topleaves, (size_t) n_own * sizeof(int)) == 0);
     std::vector<long long> weight_prefix;
     std::vector<int> bounds;
     std::vector<struct LETPackRun> runs;
@@ -3630,7 +3642,10 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         for(int k = 0; k < n_own; k++)
         {
             const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
-            weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
+            const long long w_np = (np > 0) ? (long long) np : 1LL;
+            const long long w = (have_prior_work && g_let_topleaf_work[(size_t) k] > 0)
+                                    ? g_let_topleaf_work[(size_t) k] : w_np;
+            weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + w;
         }
         bounds.assign((size_t) per_dest + 1, 0);
         bounds[(size_t) per_dest] = n_own;
@@ -3752,6 +3767,31 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->cover_max_depth = own_max_depth;
         pk->cover_balanced_off = own_balanced_off;
         pk->last_open_leaf = own_hint;
+    }
+
+    if(!optional_split)
+    {
+        try
+        {
+            g_let_topleaf_work.assign((size_t) n_own, 0LL);
+            for(long long u = 0; u < n_runs; u++)
+            {
+                const LETPackRun &x = runs[(size_t) u];
+                if(x.failed || x.k1 <= x.k0) {continue;}
+                const long long span = (long long)(x.k1 - x.k0);
+                const long long rec_w = (long long) x.n + 1LL;
+                const long long per_leaf = (rec_w + span - 1LL) / span;
+                for(int k = x.k0; k < x.k1; k++) {g_let_topleaf_work[(size_t) k] += per_leaf;}
+            }
+            g_let_topleaf_work_leaves.assign(own_topleaves, own_topleaves + n_own);
+            g_let_topleaf_work_ntopleaves = NTopleaves;
+        }
+        catch(const std::bad_alloc &)
+        {
+            g_let_topleaf_work.clear();
+            g_let_topleaf_work_leaves.clear();
+            g_let_topleaf_work_ntopleaves = 0;
+        }
     }
 
     /* Prefix sums over each destination's contiguous runs determine the disjoint copy ranges. */

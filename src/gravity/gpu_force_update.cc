@@ -722,7 +722,18 @@ finish_mpi:
  * ========================================================================= */
 namespace {
 
-using DeviceBuffer = std::unique_ptr<void, decltype(&gizmo_gpu_free_device)>;
+void gpu_force_update_safe_free_device(void *ptr)
+{
+    if(!ptr) {return;}
+    try {
+        gizmo_gpu_free_device(ptr);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90001020, "gpu_force_update: DeviceBuffer free fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+using DeviceBuffer = std::unique_ptr<void, decltype(&gpu_force_update_safe_free_device)>;
 
 /* Rank-local scratch failures may fall back. Drain the default execution space
  * before unwinding allocations that a submitted kernel could still reference. */
@@ -739,7 +750,7 @@ void scan_recover(const char *site)
 DeviceBuffer scan_active_indices(int count, const char *label)
 {
     const size_t bytes = (size_t) count * sizeof(int);
-    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gizmo_gpu_free_device);
+    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gpu_force_update_safe_free_device);
     if(active && !gizmo_gpu_copy_to_device_staged(active.get(), ActiveParticleList.data(), bytes)) {active.reset();}
     return active;
 }
@@ -787,13 +798,17 @@ bool gpu_timestep_assignment_takes(long count)
 
 bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving)
 {
-#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+#if defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED) && !defined(SUPER_TIMESTEP_DIFFUSION)
     const size_t bytes = (size_t) count * sizeof(TimestepBinEntry);
     if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
     auto active = scan_active_indices(count, "timestep_active_indices");
     if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gizmo_gpu_free_device);
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
@@ -822,7 +837,7 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
 #endif
             if(uses_host_physics) {bins_out[j] = {-1, 0, 0}; return;}
             double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask);
             bins_out[j] = raw < 0 ? TimestepBinEntry{-1, 0, 0}
                                   : timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
         });
@@ -868,13 +883,17 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     const size_t flg_b = (size_t) count * sizeof(unsigned char);
     if(!gizmo_device_has_room(idx_b + 2u * ev_b + flg_b + 64u, 0.5)) {return false;}
 
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
     auto active = scan_active_indices(count, "timestep_inplace_act");
     if(!active) {return false;}
-    DeviceBuffer d_tmp_buf(gizmo_gpu_alloc_device(ev_b, "timestep_ev_tmp"), gizmo_gpu_free_device);
-    DeviceBuffer d_out_buf(d_tmp_buf ? gizmo_gpu_alloc_device(ev_b, "timestep_ev_out") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_need_buf(d_out_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ev_need") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ev_meta") : nullptr, gizmo_gpu_free_device);
+    DeviceBuffer d_tmp_buf(gizmo_gpu_alloc_device(ev_b, "timestep_ev_tmp"), gpu_force_update_safe_free_device);
+    DeviceBuffer d_out_buf(d_tmp_buf ? gizmo_gpu_alloc_device(ev_b, "timestep_ev_out") : nullptr, gpu_force_update_safe_free_device);
+    DeviceBuffer d_need_buf(d_out_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ev_need") : nullptr, gpu_force_update_safe_free_device);
+    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ev_meta") : nullptr, gpu_force_update_safe_free_device);
     if(!d_meta_buf) {return false;}
 
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
@@ -897,6 +916,9 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     bool ok = false;
     TimestepChangeEvent *h_events = nullptr;
 
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
     try {
         Kokkos::deep_copy(exec,
                           Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2),
@@ -933,7 +955,11 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
             }
 #endif
             double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                                                      , super_denoms
+#endif
+                                                      );
             if(raw < 0) {
                 d_need[j] = 1;
                 d_tmp[j] = {i, -1, -1, 0, 2, 0.0};
@@ -1092,8 +1118,8 @@ bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
 
     int *d_idx = NULL;
     GpuHmaxParticle *d_out = NULL;
-    DeviceBuffer tmp_idx(NULL, gizmo_gpu_free_device);
-    DeviceBuffer tmp_out(NULL, gizmo_gpu_free_device);
+    DeviceBuffer tmp_idx(NULL, gpu_force_update_safe_free_device);
+    DeviceBuffer tmp_out(NULL, gpu_force_update_safe_free_device);
     struct HmaxGatherGuard {
         bool &flag;
         bool active;
@@ -1194,7 +1220,7 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
     if(!gpu_domain_takes(count) || !gizmo_device_has_room(2 * bytes, 0.5)) {return false;}
     auto active = scan_active_indices(count, "rt_source_active_indices");
     if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gizmo_gpu_free_device);
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     int *selected = static_cast<int *>(output.get());

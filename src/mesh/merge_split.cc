@@ -373,17 +373,7 @@ void merge_and_split_particles(void)
     long long MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split;   /* summed over ranks */
     (void)dummy; (void)numngb_inbox; (void)startnode; (void)n; /* may go unused on modern path */
     Gas_split=0; n_particles_merged=0; n_particles_split=0; n_particles_gas_split=0; MPI_n_particles_merged=0; MPI_n_particles_split=0; MPI_n_particles_gas_split=0;
-    Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
-
-    // TO: need initialization
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (i = 0; i < NumPart; i++) {
-      Ptmp[i].flag = 0;
-      Ptmp[i].target_index = -1;
-      Ptmp[i].target_share = -1;
-    }
+    Ptmp = NULL;
 
     /* Indices flagged for a merge or a split, appended in the order the candidate
      * loop below visits them. The apply loop walks this instead of every local
@@ -425,12 +415,22 @@ void merge_and_split_particles(void)
         /* A star can only merge with a partner inside STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS times the larger of the
            two softenings, so a star's candidates need be searched no further than that times the largest star softening
            anywhere: the pairs found and the partner chosen are the same as with the full kernel, the list far shorter in a
-           dense cluster, where the kernel spans thousands of stars. */
+           dense cluster, where the kernel spans thousands of stars.
+           Run unconditionally across ranks before any per-rank zero-candidate shortcut so the collective MPI_Allreduce matches. */
         double star_merger_search_radius = 0;
-        for(int ip = 0; ip < NumPart; ip++) {if(P[ip].Type == 4) {double eps = ForceSoftening_KernelRadius(ip); if(eps > star_merger_search_radius) {star_merger_search_radius = eps;}}}
+        if(!gizmo_gpu_merge_split_max_star_softening(&star_merger_search_radius)) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:star_merger_search_radius) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
+            for(int ip = 0; ip < NumPart; ip++) {if(P[ip].Type == 4) {double eps = ForceSoftening_KernelRadius(ip); if(eps > star_merger_search_radius) {star_merger_search_radius = eps;}}}
+        }
         MPI_Allreduce(MPI_IN_PLACE, &star_merger_search_radius, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         star_merger_search_radius *= STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS * (1. + 1.e-6);   /* slack: the pair test, not the search, decides the boundary */
 #endif
+
+        int gpu_has_cand = 1;
+        const int skip_host_scan = (NumPart <= 0) || (gizmo_gpu_merge_split_has_any_candidate(&gpu_has_cand) && gpu_has_cand == 0);
+        if(!skip_host_scan) {
 #ifdef _OPENMP
         int ms_nthreads = omp_get_max_threads();
 #else
@@ -509,8 +509,20 @@ void merge_and_split_particles(void)
             ms_src_radii.insert(ms_src_radii.end(), ms_rad_thread[t].begin(), ms_rad_thread[t].end());
             ms_src_kind.insert(ms_src_kind.end(), ms_kind_thread[t].begin(), ms_kind_thread[t].end());
         }
+        } /* !skip_host_scan */
 
         int num_src = (int)ms_src_idx.size();
+        if (num_src > 0) {
+            Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (i = 0; i < NumPart; i++) {
+                Ptmp[i].flag = 0;
+                Ptmp[i].target_index = -1;
+                Ptmp[i].target_share = -1;
+            }
+        }
         ms_flagged.reserve((size_t)num_src);
         ms_split_nearest_distance.reserve((size_t)num_src);
         gpu_neighbor_list_t gnl = {};
@@ -821,7 +833,8 @@ void merge_and_split_particles(void)
         host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
                                                 NumPart + n_particles_split);
     }
-    myfree(Ptmp);
+    if(Ptmp) {myfree(Ptmp);}
+    gizmo_exit_bad_stop_if_requested("merge_and_split:boxwrap");
     
     {
         long long local[3] = {n_particles_merged, n_particles_split, n_particles_gas_split}, total[3];

@@ -35,9 +35,10 @@ static bool sink_gas_is_available_for_accretion(const Particle& neighbor, MyIDTy
 #endif
 }
 
+template<typename Particle, typename Cell = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
-static double sink_vesc_gpu(const struct particle_data& kp_j,
-                            const struct gas_cell_data *kc_j,
+static double sink_vesc_gpu(const Particle& kp_j,
+                            const Cell *kc_j,
                             double mass_i, double r_code, double sink_softening)
 {
     double cs_to_add = 10. / UNIT_VEL_IN_KMS;
@@ -64,8 +65,9 @@ static double sink_vesc_gpu(const struct particle_data& kp_j,
 /* Free-fall time of a gas element onto a sink, for gravitational capture. The environment pass keeps the shortest one over all
  * sinks and the feed pass captures only for the sink that set it, so both evaluate it here. The element's size is the larger of
  * its kernel radius and its gravitational softening: the scale of the softened force between the two. */
+template<typename Particle>
 KOKKOS_INLINE_FUNCTION
-static double sink_capture_freefall_time(const struct particle_data& kp_j, double r_code, double ags_h_i, double mass_i, double sink_radius_grav)
+static double sink_capture_freefall_time(const Particle& kp_j, double r_code, double ags_h_i, double mass_i, double sink_radius_grav)
 {
     double soft_j = kp_j.ForceSoftening;
     if(soft_j <= 0) {soft_j = sink_radius_grav;}
@@ -74,9 +76,10 @@ static double sink_capture_freefall_time(const struct particle_data& kp_j, doubl
 }
 
 
+template<typename Particle, typename Cell = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
-static int sink_check_boundedness_gpu(const struct particle_data& kp_j,
-                                      const struct gas_cell_data *kc_j,
+static int sink_check_boundedness_gpu(const Particle& kp_j,
+                                      const Cell *kc_j,
                                       double vrel, double vesc,
                                       double dr_code, double sink_radius)
 {

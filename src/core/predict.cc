@@ -412,6 +412,7 @@ void move_particles(integertime time1)
 void do_box_wrapping(bool refresh_unchanged_shadow)
 {
     if(NumPart <= 0) {return;}
+    if(gizmo_gpu_do_box_wrapping()) {return;}
 #ifdef _OPENMP
     const int wrap_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #pragma omp parallel for schedule(dynamic, wrap_chunk)
