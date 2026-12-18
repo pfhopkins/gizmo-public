@@ -544,7 +544,6 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
     if(err_new < 0) {T_bracket_errneg = temp_guess;} else {T_bracket_errpos = temp_guess;}
     temp = prefac_fun * T_0;
 
-    int converged = 0;
     do
     {
         prefac_fun_old = prefac_fun;
@@ -568,7 +567,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
             if(bracket_sign > 0) {T_bracket_max=T_bracket_errpos; T_bracket_min=T_bracket_errneg;} else {T_bracket_max=T_bracket_errneg; T_bracket_min=T_bracket_errpos;}
         }
 
-        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) { converged = 1; break; }
+        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) { goto converged; }
         fac = (prefac_fun-prefac_fun_old)*T_0 / (temp_old-temp_old_old);
 
         if(fac > 1) {fac = 1;}
@@ -590,18 +589,22 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
         if(iter > (MAXITER - 10)) {printf("-> temp_next/new/old/oldold=%g/%g/%g/%g ne=%g mu=%g rho=%g iter=%d target=%d err_new/prev=%g/%g gamma_minus_1_mu_new/prev=%g/%g Brackets: Error_bracket_positive=%g Error_bracket_negative=%g T_bracket_Min/Max=%g/%g fac_for_SecantDT=%g \n", temp,temp_new,temp_old,temp_old_old,*ne_guess, (*mu_guess) ,rho,iter,target,err_new,err_old,prefac_fun,prefac_fun_old,T_bracket_errpos,T_bracket_errneg,T_bracket_min,T_bracket_max,fac);}
 #endif
 #if defined(RT_INFRARED)
-        if(!(fabs(temp - temp_old) > 1e-3 * temp)) { converged = 1; break; }
+        if(!(fabs(temp - temp_old) > 1e-3 * temp)) { goto converged; }
 #else
         if(!((fabs(temp - temp_old) > 0.25 * temp) ||
              ((fabs(temp - temp_old) > 0.1 * temp) && (temp > 20.)) ||
              ((fabs(temp - temp_old) > 0.05 * temp) && (temp > 200.)) ||
              ((fabs(temp - temp_old) > 0.01 * temp) && (temp > 200.) && (iter<100)) ||
-             ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter<10)))) { converged = 1; break; }
+             ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter<10)))) { goto converged; }
 #endif
     }
     while(iter < MAXITER);
-    if(!converged) {printf("failed to converge in convert_u_to_temp(): u_input= %g rho_input=%g n_elec_input=%g temp=%g temp_old=%g iter=%d target=%d ID=%ld\n", u_input, rho_input, *ne_guess, temp, temp_old, iter, target, (long)(long long)target); endrun(12);}
+    // Keep the failure path on loop exhaustion. ROCm 7.0.2 can read a stale
+    // per-lane convergence flag after divergent exits from this loop.
+    printf("failed to converge in convert_u_to_temp(): u_input= %g rho_input=%g n_elec_input=%g temp=%g temp_old=%g iter=%d target=%d ID=%ld\n", u_input, rho_input, *ne_guess, temp, temp_old, iter, target, (long)(long long)target);
+    endrun(12);
 
+converged:
     if(temp<=0) temp=pow(10.0,tables->cooling->Tmin);
     if(log10(temp)<tables->cooling->Tmin) temp=pow(10.0,tables->cooling->Tmin);
     return temp;
